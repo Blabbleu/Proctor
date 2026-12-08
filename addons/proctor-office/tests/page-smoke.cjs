@@ -144,6 +144,8 @@ async function main() {
     await page.getByText("Gateway usage",{exact:true}).waitFor();
     await page.getByRole("button",{name:"Signal House",exact:true}).click();
     await page.getByText("Engineering", { exact: true }).first().waitFor();
+    // The static map can render before the asynchronous live-floor query resolves.
+    if (data.active.length) await page.getByRole('button', {name: new RegExp('Inspect ' + data.active[0].id)}).first().waitFor();
     assert.equal(
       await page.locator("[data-sprite]").count(),
       data.active.length,
