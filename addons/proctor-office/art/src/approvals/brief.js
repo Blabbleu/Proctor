@@ -32,7 +32,7 @@ function briefFields(card){
 }
 function ApprovalBrief({card,children}){
  const names={What:'Requested decision',Why:'Evidence',Risk:'Risk',Asked:'Requested at'};
- const status=card.state==='open'?'Needs approval':card.state==='consumed'?(card.action==='approve'?'Approved':'Denied'):label(card.state);
+ const status=card.state==='open'?'Needs approval':card.state==='consumed'?(card.action==='approve'?'Approved':card.action==='deny'?'Denied':'Outcome unverified'):label(card.state);
  const candidates=candidateRows(card.cands);
  return h('article',{className:'pb-sheet'},
   h('header',{className:'pb-header'},h('div',{className:'pb-byline'},h('span',null,card.project),h('span',{className:'pb-id'},card.aid),h('span',{className:'pb-status'},status)),h('h3',null,card.title)),

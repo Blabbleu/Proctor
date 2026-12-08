@@ -1,0 +1,16 @@
+.po-floor-caption {color:var(--soft);font-size:12px;line-height:1.4;margin:8px 0}
+.po {
+  --ink: var(--foreground, #e8e8e4);
+  --soft: var(--ui-text-secondary, #b0b3ad);
+  --dim: var(--ui-text-tertiary, #91958e);
+  --line: var(--ui-stroke-secondary, #50534f);
+  --acc: var(--ui-accent, var(--accent, #d9af6e));
+  --ground: var(--background, #191b1e);
+  --sheet: color-mix(in srgb, var(--ground) 95%, var(--ink));
+  --tint: color-mix(in srgb, var(--ground) 89%, var(--acc));
+  --space-1: 4px; --space-2: 8px; --space-3: 12px; --space-4: 16px;
+  --radius-sm: 3px; --radius-md: 6px;
+  --type-small: 12px; --type-body: 16px;
+  --state-preparing: #d89999; --state-implementing: #f1b978; --state-validating: #8ac7ba; --state-repairing: #f1b978; --state-publishing: #d89999;
+  --room-engineering: #f1b978; --room-research: #b3a4d5; --room-verification: #8ac7ba; --room-operations: #d89999;
+}

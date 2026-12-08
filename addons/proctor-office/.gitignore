@@ -1,2 +1,4 @@
-/art/signal-house.png
+__pycache__/
+*.pyc
 /node_modules/
+qa/

@@ -1,0 +1,904 @@
+{
+  "instance": {
+    "key": "rich-fixture",
+    "unit": "proctor-supervisor.service",
+    "status": "running"
+  },
+  "projects": [
+    {
+      "id": "atlas",
+      "name": "Atlas",
+      "registered": true,
+      "enabled": true,
+      "roles": [
+        "frontend",
+        "backend"
+      ],
+      "checks": [
+        "unit",
+        "integration"
+      ],
+      "states": {
+        "preparing": 1,
+        "implementing": 0,
+        "validating": 1,
+        "repairing": 0,
+        "publishing": 1,
+        "queued": 0,
+        "waiting_quota": 1,
+        "ready_for_review": 0,
+        "failed": 1,
+        "succeeded": 0
+      },
+      "total": 5,
+      "requests": 12,
+      "cost_usd": 0.45,
+      "branch": "main",
+      "harness": "agent",
+      "task_model": "sonnet"
+    },
+    {
+      "id": "beacon",
+      "name": "Beacon",
+      "registered": true,
+      "enabled": true,
+      "roles": [
+        "frontend",
+        "backend"
+      ],
+      "checks": [
+        "unit",
+        "integration"
+      ],
+      "states": {
+        "preparing": 0,
+        "implementing": 1,
+        "validating": 0,
+        "repairing": 1,
+        "publishing": 0,
+        "queued": 1,
+        "waiting_quota": 0,
+        "ready_for_review": 1,
+        "failed": 0,
+        "succeeded": 1
+      },
+      "total": 5,
+      "requests": 19,
+      "cost_usd": 0.66,
+      "branch": "main",
+      "harness": "agent",
+      "task_model": "opus"
+    },
+    {
+      "id": "canvas",
+      "name": "Canvas",
+      "registered": true,
+      "enabled": true,
+      "roles": [
+        "frontend",
+        "backend"
+      ],
+      "checks": [
+        "unit",
+        "integration"
+      ],
+      "states": {
+        "preparing": 1,
+        "implementing": 0,
+        "validating": 1,
+        "repairing": 0,
+        "publishing": 1,
+        "queued": 0,
+        "waiting_quota": 1,
+        "ready_for_review": 0,
+        "failed": 1,
+        "succeeded": 0
+      },
+      "total": 5,
+      "requests": 26,
+      "cost_usd": 0.87,
+      "branch": "main",
+      "harness": "agent",
+      "task_model": "codex"
+    },
+    {
+      "id": "delta",
+      "name": "Delta",
+      "registered": true,
+      "enabled": true,
+      "roles": [
+        "frontend",
+        "backend"
+      ],
+      "checks": [
+        "unit",
+        "integration"
+      ],
+      "states": {
+        "preparing": 0,
+        "implementing": 1,
+        "validating": 0,
+        "repairing": 1,
+        "publishing": 0,
+        "queued": 1,
+        "waiting_quota": 0,
+        "ready_for_review": 1,
+        "failed": 0,
+        "succeeded": 1
+      },
+      "total": 5,
+      "requests": 33,
+      "cost_usd": 1.08,
+      "branch": "main",
+      "harness": "agent",
+      "task_model": "gemini"
+    },
+    {
+      "id": "ember",
+      "name": "Ember",
+      "registered": true,
+      "enabled": false,
+      "roles": [
+        "frontend",
+        "backend"
+      ],
+      "checks": [
+        "unit",
+        "integration"
+      ],
+      "states": {
+        "preparing": 1,
+        "implementing": 0,
+        "validating": 1,
+        "repairing": 0,
+        "publishing": 1,
+        "queued": 0,
+        "waiting_quota": 1,
+        "ready_for_review": 0,
+        "failed": 1,
+        "succeeded": 0
+      },
+      "total": 5,
+      "requests": 40,
+      "cost_usd": 1.29,
+      "branch": "main",
+      "harness": "agent",
+      "task_model": "sonnet"
+    },
+    {
+      "id": "forge",
+      "name": "Forge",
+      "registered": false,
+      "enabled": true,
+      "roles": [
+        "frontend",
+        "backend"
+      ],
+      "checks": [
+        "unit",
+        "integration"
+      ],
+      "states": {
+        "preparing": 0,
+        "implementing": 1,
+        "validating": 0,
+        "repairing": 1,
+        "publishing": 0,
+        "queued": 1,
+        "waiting_quota": 0,
+        "ready_for_review": 1,
+        "failed": 0,
+        "succeeded": 1
+      },
+      "total": 5,
+      "requests": 47,
+      "cost_usd": null,
+      "branch": "main",
+      "harness": "agent",
+      "task_model": "opus"
+    }
+  ],
+  "runs": [
+    {
+      "id": "j-rich-000",
+      "project": "atlas",
+      "title": "Improve keyboard navigation",
+      "role": "frontend",
+      "state": "preparing",
+      "model": "sonnet",
+      "harness": "agent",
+      "round": 0,
+      "created_at": 1796700000,
+      "updated_at": 1796701200,
+      "started_at": 1796700300,
+      "goal": "Make the operator workflow easier to inspect and maintain.",
+      "acceptance": [
+        "Preserve existing behavior",
+        "Cover changes with automated tests"
+      ],
+      "department": "Engineering",
+      "step": "worker",
+      "events": [],
+      "cursor": 1000
+    },
+    {
+      "id": "j-rich-001",
+      "project": "beacon",
+      "title": "Validate gateway routing",
+      "role": "backend",
+      "state": "implementing",
+      "model": "opus",
+      "harness": "agent",
+      "round": 1,
+      "created_at": 1796698130,
+      "updated_at": 1796699330,
+      "started_at": 1796698430,
+      "goal": "Make the operator workflow easier to inspect and maintain.",
+      "acceptance": [
+        "Preserve existing behavior",
+        "Cover changes with automated tests"
+      ],
+      "department": "Engineering",
+      "step": "worker",
+      "events": [],
+      "cursor": 999
+    },
+    {
+      "id": "j-rich-002",
+      "project": "canvas",
+      "title": "Audit worker lifecycle",
+      "role": "reviewer",
+      "state": "validating",
+      "model": "codex",
+      "harness": "agent",
+      "round": 2,
+      "created_at": 1796696260,
+      "updated_at": 1796697460,
+      "started_at": 1796696560,
+      "goal": "Make the operator workflow easier to inspect and maintain.",
+      "acceptance": [
+        "Preserve existing behavior",
+        "Cover changes with automated tests"
+      ],
+      "department": "Engineering",
+      "step": "worker",
+      "events": [],
+      "cursor": 998
+    },
+    {
+      "id": "j-rich-003",
+      "project": "delta",
+      "title": "Repair build pipeline",
+      "role": "frontend",
+      "state": "repairing",
+      "model": "gemini",
+      "harness": "agent",
+      "round": 3,
+      "created_at": 1796694390,
+      "updated_at": 1796695590,
+      "started_at": 1796694690,
+      "goal": "Make the operator workflow easier to inspect and maintain.",
+      "acceptance": [
+        "Preserve existing behavior",
+        "Cover changes with automated tests"
+      ],
+      "department": "Engineering",
+      "step": "worker",
+      "events": [],
+      "cursor": 997
+    },
+    {
+      "id": "j-rich-004",
+      "project": "ember",
+      "title": "Review release safeguards",
+      "role": "backend",
+      "state": "publishing",
+      "model": "sonnet",
+      "harness": "agent",
+      "round": 0,
+      "created_at": 1796692520,
+      "updated_at": 1796693720,
+      "started_at": 1796692820,
+      "goal": "Make the operator workflow easier to inspect and maintain.",
+      "acceptance": [
+        "Preserve existing behavior",
+        "Cover changes with automated tests"
+      ],
+      "department": "Engineering",
+      "step": "worker",
+      "events": [],
+      "cursor": 996
+    },
+    {
+      "id": "j-rich-005",
+      "project": "forge",
+      "title": "Improve keyboard navigation",
+      "role": "reviewer",
+      "state": "queued",
+      "model": "opus",
+      "harness": "agent",
+      "round": 1,
+      "created_at": 1796690650,
+      "updated_at": 1796691850,
+      "started_at": 1796690950,
+      "goal": "Make the operator workflow easier to inspect and maintain.",
+      "acceptance": [
+        "Preserve existing behavior",
+        "Cover changes with automated tests"
+      ],
+      "department": "Engineering",
+      "step": "worker",
+      "events": [],
+      "cursor": 995
+    },
+    {
+      "id": "j-rich-006",
+      "project": "atlas",
+      "title": "Validate gateway routing",
+      "role": "frontend",
+      "state": "waiting_quota",
+      "model": "codex",
+      "harness": "agent",
+      "round": 2,
+      "created_at": 1796688780,
+      "updated_at": 1796689980,
+      "started_at": 1796689080,
+      "goal": "Make the operator workflow easier to inspect and maintain.",
+      "acceptance": [
+        "Preserve existing behavior",
+        "Cover changes with automated tests"
+      ],
+      "department": "Engineering",
+      "step": "worker",
+      "events": [],
+      "cursor": 994
+    },
+    {
+      "id": "j-rich-007",
+      "project": "beacon",
+      "title": "Audit worker lifecycle",
+      "role": "backend",
+      "state": "ready_for_review",
+      "model": "gemini",
+      "harness": "agent",
+      "round": 3,
+      "created_at": 1796686910,
+      "updated_at": 1796688110,
+      "started_at": 1796687210,
+      "goal": "Make the operator workflow easier to inspect and maintain.",
+      "acceptance": [
+        "Preserve existing behavior",
+        "Cover changes with automated tests"
+      ],
+      "department": "Engineering",
+      "step": "worker",
+      "events": [],
+      "cursor": 993
+    },
+    {
+      "id": "j-rich-008",
+      "project": "canvas",
+      "title": "Repair build pipeline",
+      "role": "reviewer",
+      "state": "failed",
+      "model": "sonnet",
+      "harness": "agent",
+      "round": 0,
+      "created_at": 1796685040,
+      "updated_at": 1796686240,
+      "started_at": 1796685340,
+      "goal": "Make the operator workflow easier to inspect and maintain.",
+      "acceptance": [
+        "Preserve existing behavior",
+        "Cover changes with automated tests"
+      ],
+      "department": "Engineering",
+      "step": "worker",
+      "events": [],
+      "cursor": 992
+    },
+    {
+      "id": "j-rich-009",
+      "project": "delta",
+      "title": "Review release safeguards",
+      "role": "frontend",
+      "state": "succeeded",
+      "model": "opus",
+      "harness": "agent",
+      "round": 1,
+      "created_at": 1796683170,
+      "updated_at": 1796684370,
+      "started_at": 1796683470,
+      "goal": "Make the operator workflow easier to inspect and maintain.",
+      "acceptance": [
+        "Preserve existing behavior",
+        "Cover changes with automated tests"
+      ],
+      "department": "Engineering",
+      "step": "worker",
+      "events": [],
+      "cursor": 991
+    },
+    {
+      "id": "j-rich-010",
+      "project": "ember",
+      "title": "Improve keyboard navigation",
+      "role": "backend",
+      "state": "preparing",
+      "model": "codex",
+      "harness": "agent",
+      "round": 2,
+      "created_at": 1796681300,
+      "updated_at": 1796682500,
+      "started_at": 1796681600,
+      "goal": "Make the operator workflow easier to inspect and maintain.",
+      "acceptance": [
+        "Preserve existing behavior",
+        "Cover changes with automated tests"
+      ],
+      "department": "Engineering",
+      "step": "worker",
+      "events": [],
+      "cursor": 990
+    },
+    {
+      "id": "j-rich-011",
+      "project": "forge",
+      "title": "Validate gateway routing",
+      "role": "reviewer",
+      "state": "implementing",
+      "model": "gemini",
+      "harness": "agent",
+      "round": 3,
+      "created_at": 1796679430,
+      "updated_at": 1796680630,
+      "started_at": 1796679730,
+      "goal": "Make the operator workflow easier to inspect and maintain.",
+      "acceptance": [
+        "Preserve existing behavior",
+        "Cover changes with automated tests"
+      ],
+      "department": "Engineering",
+      "step": "worker",
+      "events": [],
+      "cursor": 989
+    },
+    {
+      "id": "j-rich-012",
+      "project": "atlas",
+      "title": "Audit worker lifecycle",
+      "role": "frontend",
+      "state": "validating",
+      "model": "sonnet",
+      "harness": "agent",
+      "round": 0,
+      "created_at": 1796677560,
+      "updated_at": 1796678760,
+      "started_at": 1796677860,
+      "goal": "Make the operator workflow easier to inspect and maintain.",
+      "acceptance": [
+        "Preserve existing behavior",
+        "Cover changes with automated tests"
+      ],
+      "department": "Engineering",
+      "step": "worker",
+      "events": [],
+      "cursor": 988
+    },
+    {
+      "id": "j-rich-013",
+      "project": "beacon",
+      "title": "Repair build pipeline",
+      "role": "backend",
+      "state": "repairing",
+      "model": "opus",
+      "harness": "agent",
+      "round": 1,
+      "created_at": 1796675690,
+      "updated_at": 1796676890,
+      "started_at": 1796675990,
+      "goal": "Make the operator workflow easier to inspect and maintain.",
+      "acceptance": [
+        "Preserve existing behavior",
+        "Cover changes with automated tests"
+      ],
+      "department": "Engineering",
+      "step": "worker",
+      "events": [],
+      "cursor": 987
+    },
+    {
+      "id": "j-rich-014",
+      "project": "canvas",
+      "title": "Review release safeguards",
+      "role": "reviewer",
+      "state": "publishing",
+      "model": "codex",
+      "harness": "agent",
+      "round": 2,
+      "created_at": 1796673820,
+      "updated_at": 1796675020,
+      "started_at": 1796674120,
+      "goal": "Make the operator workflow easier to inspect and maintain.",
+      "acceptance": [
+        "Preserve existing behavior",
+        "Cover changes with automated tests"
+      ],
+      "department": "Engineering",
+      "step": "worker",
+      "events": [],
+      "cursor": 986
+    },
+    {
+      "id": "j-rich-015",
+      "project": "delta",
+      "title": "Improve keyboard navigation",
+      "role": "frontend",
+      "state": "queued",
+      "model": "gemini",
+      "harness": "agent",
+      "round": 3,
+      "created_at": 1796671950,
+      "updated_at": 1796673150,
+      "started_at": 1796672250,
+      "goal": "Make the operator workflow easier to inspect and maintain.",
+      "acceptance": [
+        "Preserve existing behavior",
+        "Cover changes with automated tests"
+      ],
+      "department": "Engineering",
+      "step": "worker",
+      "events": [],
+      "cursor": 985
+    },
+    {
+      "id": "j-rich-016",
+      "project": "ember",
+      "title": "Validate gateway routing",
+      "role": "backend",
+      "state": "waiting_quota",
+      "model": "sonnet",
+      "harness": "agent",
+      "round": 0,
+      "created_at": 1796670080,
+      "updated_at": 1796671280,
+      "started_at": 1796670380,
+      "goal": "Make the operator workflow easier to inspect and maintain.",
+      "acceptance": [
+        "Preserve existing behavior",
+        "Cover changes with automated tests"
+      ],
+      "department": "Engineering",
+      "step": "worker",
+      "events": [],
+      "cursor": 984
+    },
+    {
+      "id": "j-rich-017",
+      "project": "forge",
+      "title": "Audit worker lifecycle",
+      "role": "reviewer",
+      "state": "ready_for_review",
+      "model": "opus",
+      "harness": "agent",
+      "round": 1,
+      "created_at": 1796668210,
+      "updated_at": 1796669410,
+      "started_at": 1796668510,
+      "goal": "Make the operator workflow easier to inspect and maintain.",
+      "acceptance": [
+        "Preserve existing behavior",
+        "Cover changes with automated tests"
+      ],
+      "department": "Engineering",
+      "step": "worker",
+      "events": [],
+      "cursor": 983
+    },
+    {
+      "id": "j-rich-018",
+      "project": "atlas",
+      "title": "Repair build pipeline",
+      "role": "frontend",
+      "state": "failed",
+      "model": "codex",
+      "harness": "agent",
+      "round": 2,
+      "created_at": 1796666340,
+      "updated_at": 1796667540,
+      "started_at": 1796666640,
+      "goal": "Make the operator workflow easier to inspect and maintain.",
+      "acceptance": [
+        "Preserve existing behavior",
+        "Cover changes with automated tests"
+      ],
+      "department": "Engineering",
+      "step": "worker",
+      "events": [],
+      "cursor": 982
+    },
+    {
+      "id": "j-rich-019",
+      "project": "beacon",
+      "title": "Review release safeguards",
+      "role": "backend",
+      "state": "succeeded",
+      "model": "gemini",
+      "harness": "agent",
+      "round": 3,
+      "created_at": 1796664470,
+      "updated_at": 1796665670,
+      "started_at": 1796664770,
+      "goal": "Make the operator workflow easier to inspect and maintain.",
+      "acceptance": [
+        "Preserve existing behavior",
+        "Cover changes with automated tests"
+      ],
+      "department": "Engineering",
+      "step": "worker",
+      "events": [],
+      "cursor": 981
+    },
+    {
+      "id": "j-rich-020",
+      "project": "canvas",
+      "title": "Improve keyboard navigation",
+      "role": "reviewer",
+      "state": "preparing",
+      "model": "sonnet",
+      "harness": "agent",
+      "round": 0,
+      "created_at": 1796662600,
+      "updated_at": 1796663800,
+      "started_at": 1796662900,
+      "goal": "Make the operator workflow easier to inspect and maintain.",
+      "acceptance": [
+        "Preserve existing behavior",
+        "Cover changes with automated tests"
+      ],
+      "department": "Engineering",
+      "step": "worker",
+      "events": [],
+      "cursor": 980
+    },
+    {
+      "id": "j-rich-021",
+      "project": "delta",
+      "title": "Validate gateway routing",
+      "role": "frontend",
+      "state": "implementing",
+      "model": "opus",
+      "harness": "agent",
+      "round": 1,
+      "created_at": 1796660730,
+      "updated_at": 1796661930,
+      "started_at": 1796661030,
+      "goal": "Make the operator workflow easier to inspect and maintain.",
+      "acceptance": [
+        "Preserve existing behavior",
+        "Cover changes with automated tests"
+      ],
+      "department": "Engineering",
+      "step": "worker",
+      "events": [],
+      "cursor": 979
+    },
+    {
+      "id": "j-rich-022",
+      "project": "ember",
+      "title": "Audit worker lifecycle",
+      "role": "backend",
+      "state": "validating",
+      "model": "codex",
+      "harness": "agent",
+      "round": 2,
+      "created_at": 1796658860,
+      "updated_at": 1796660060,
+      "started_at": 1796659160,
+      "goal": "Make the operator workflow easier to inspect and maintain.",
+      "acceptance": [
+        "Preserve existing behavior",
+        "Cover changes with automated tests"
+      ],
+      "department": "Engineering",
+      "step": "worker",
+      "events": [],
+      "cursor": 978
+    },
+    {
+      "id": "j-rich-023",
+      "project": "forge",
+      "title": "Repair build pipeline",
+      "role": "reviewer",
+      "state": "repairing",
+      "model": "gemini",
+      "harness": "agent",
+      "round": 3,
+      "created_at": 1796656990,
+      "updated_at": 1796658190,
+      "started_at": 1796657290,
+      "goal": "Make the operator workflow easier to inspect and maintain.",
+      "acceptance": [
+        "Preserve existing behavior",
+        "Cover changes with automated tests"
+      ],
+      "department": "Engineering",
+      "step": "worker",
+      "events": [],
+      "cursor": 977
+    },
+    {
+      "id": "j-rich-024",
+      "project": "atlas",
+      "title": "Review release safeguards",
+      "role": "frontend",
+      "state": "publishing",
+      "model": "sonnet",
+      "harness": "agent",
+      "round": 0,
+      "created_at": 1796655120,
+      "updated_at": 1796656320,
+      "started_at": 1796655420,
+      "goal": "Make the operator workflow easier to inspect and maintain.",
+      "acceptance": [
+        "Preserve existing behavior",
+        "Cover changes with automated tests"
+      ],
+      "department": "Engineering",
+      "step": "worker",
+      "events": [],
+      "cursor": 976
+    },
+    {
+      "id": "j-rich-025",
+      "project": "beacon",
+      "title": "Improve keyboard navigation",
+      "role": "backend",
+      "state": "queued",
+      "model": "opus",
+      "harness": "agent",
+      "round": 1,
+      "created_at": 1796653250,
+      "updated_at": 1796654450,
+      "started_at": 1796653550,
+      "goal": "Make the operator workflow easier to inspect and maintain.",
+      "acceptance": [
+        "Preserve existing behavior",
+        "Cover changes with automated tests"
+      ],
+      "department": "Engineering",
+      "step": "worker",
+      "events": [],
+      "cursor": 975
+    },
+    {
+      "id": "j-rich-026",
+      "project": "canvas",
+      "title": "Validate gateway routing",
+      "role": "reviewer",
+      "state": "waiting_quota",
+      "model": "codex",
+      "harness": "agent",
+      "round": 2,
+      "created_at": 1796651380,
+      "updated_at": 1796652580,
+      "started_at": 1796651680,
+      "goal": "Make the operator workflow easier to inspect and maintain.",
+      "acceptance": [
+        "Preserve existing behavior",
+        "Cover changes with automated tests"
+      ],
+      "department": "Engineering",
+      "step": "worker",
+      "events": [],
+      "cursor": 974
+    },
+    {
+      "id": "j-rich-027",
+      "project": "delta",
+      "title": "Audit worker lifecycle",
+      "role": "frontend",
+      "state": "ready_for_review",
+      "model": "gemini",
+      "harness": "agent",
+      "round": 3,
+      "created_at": 1796649510,
+      "updated_at": 1796650710,
+      "started_at": 1796649810,
+      "goal": "Make the operator workflow easier to inspect and maintain.",
+      "acceptance": [
+        "Preserve existing behavior",
+        "Cover changes with automated tests"
+      ],
+      "department": "Engineering",
+      "step": "worker",
+      "events": [],
+      "cursor": 973
+    },
+    {
+      "id": "j-rich-028",
+      "project": "ember",
+      "title": "Repair build pipeline",
+      "role": "backend",
+      "state": "failed",
+      "model": "sonnet",
+      "harness": "agent",
+      "round": 0,
+      "created_at": 1796647640,
+      "updated_at": 1796648840,
+      "started_at": 1796647940,
+      "goal": "Make the operator workflow easier to inspect and maintain.",
+      "acceptance": [
+        "Preserve existing behavior",
+        "Cover changes with automated tests"
+      ],
+      "department": "Engineering",
+      "step": "worker",
+      "events": [],
+      "cursor": 972
+    },
+    {
+      "id": "j-rich-029",
+      "project": "forge",
+      "title": "Review release safeguards",
+      "role": "reviewer",
+      "state": "succeeded",
+      "model": "opus",
+      "harness": "agent",
+      "round": 1,
+      "created_at": 1796645770,
+      "updated_at": 1796646970,
+      "started_at": 1796646070,
+      "goal": "Make the operator workflow easier to inspect and maintain.",
+      "acceptance": [
+        "Preserve existing behavior",
+        "Cover changes with automated tests"
+      ],
+      "department": "Engineering",
+      "step": "worker",
+      "events": [],
+      "cursor": 971
+    }
+  ],
+  "approvals": [
+    {
+      "card_id": "c0",
+      "project": "atlas",
+      "aid": "A1",
+      "digest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "title": "Approve release candidate",
+      "body": "## Owner decision\n- **What:** Review the candidate.\n- **Why:** Checks passed.\n- **Risk:** Verify the rollout.",
+      "cands": "[]",
+      "state": "open",
+      "updated_at": 1796700000
+    },
+    {
+      "card_id": "c1",
+      "project": "beacon",
+      "aid": "A2",
+      "digest": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "title": "Review database migration",
+      "body": "## Owner decision\n- **What:** Review the candidate.\n- **Why:** Checks passed.\n- **Risk:** Verify the rollout.",
+      "cands": "[]",
+      "state": "open",
+      "updated_at": 1796699000
+    },
+    {
+      "card_id": "c2",
+      "project": "canvas",
+      "aid": "A3",
+      "digest": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+      "title": "Authorize accessibility changes",
+      "body": "## Owner decision\n- **What:** Review the candidate.\n- **Why:** Checks passed.\n- **Risk:** Verify the rollout.",
+      "cands": "[]",
+      "state": "open",
+      "updated_at": 1796698000
+    }
+  ],
+  "models": [
+    "sonnet",
+    "opus",
+    "codex",
+    "gemini"
+  ]
+}
