@@ -1,0 +1,45 @@
+# Proctor for Hermes Desktop
+
+One sidebar entry, **Proctor**, with five views:
+
+- **Runs:** searchable full history, project and state filters, keyset pagination, run goals and acceptance criteria, branch/commit identity, role, harness, worker attempts, supervisor checks, paginated logs, per-model worker/review requests and estimated cost.
+- **Approvals:** Needs approval, Approved work (confirmed owner receipts), and Other history. Each card includes its project, scope and referenced job candidates. Desktop and Discord share the same receipt; neither merges a job. On the default profile with the matching swe-discord-approvals integration, a root-owned, non-group/world-writable `/etc/swe-pilot/desktop-approval-owner` containing the exact verified Basic dashboard user ID allows only that account to record decisions. No other run controls are enabled by this marker. Treat shared sign-in credentials as shared authority; leave unbound on a shared account. Text decisions without a confirmed card receipt are not inferred as approvals.
+- **Projects:** includes registered projects with no jobs, plus ledger-only historical projects. Pick a project to see its configured checks, roles, default routing and runs. A configured model is not evidence of which model a particular run used.
+- **Usage:** recorded gateway requests and list-price estimates per project, not an invoice. Missing usage is unknown, not zero dollars.
+- **Signal House:** the furnished pixel office, including its separate, read-only demo. Workers represent active job phases, not private transcripts. A ready-for-review state does not imply an unmerged branch or a pending approval.
+
+The unified package keeps the `proctor-office` ID and `/proctor-office` route so an existing installation upgrades in place. Install `plugin.yaml`, `__init__.py`, `dashboard/` and `desktop/plugin.js` under `$HERMES_HOME/plugins/proctor-office/` on the gateway; enable with `hermes plugins enable proctor-office --no-allow-tool-override`. On a separate Desktop machine install the Desktop-only release from [Blabbleu/proctor-office](https://github.com/Blabbleu/proctor-office) via **Capabilities → Plugins → Install from Git → Desktop**. Updating the gateway does not replace the PC’s local renderer. No new port or supervisor restart.
+
+## Operator controls
+
+Inspection works immediately on a readable ledger. For **New run** and **Cancel run**, the authenticated gateway must see the local systemd supervisor running with its standard database open and have access to the service CLI. A host administrator must explicitly opt in by creating a root-owned, non-group/world-writable regular file:
+
+```sh
+# Choose ONLY the installation you want controlled by authenticated Hermes clients.
+sudo install -o root -g root -m 0644 /dev/null /etc/proctor/desktop-actions.enabled
+# Legacy swe-pilot uses /etc/swe-pilot/desktop-actions.enabled instead.
+```
+
+Remove that marker to disable actions. This is an installation-wide capability, not a per-user ACL: enable only on a trusted operator gateway. There are no browser-supplied commands, DB paths, shell arguments, or configuration editors. Browser controls ask for confirmation. The backend pins instance and project, checks a scoped action ticket, invokes the installed CLI as the service user (never root), and reads back the receipt from the selected ledger. Submit uses `orch submit` for orchestrated projects (including its normal gates) and idempotent `submit` otherwise. No force, custom model/harness, quota refresh, retry-with-branch-cleanup, merge, publishing, registry edits, or service controls are exposed. On ambiguous failures, inspect the ledger before retrying. Archived or custom ledgers are always read-only.
+
+Discovery checks `proctor-supervisor.service` and `swe-supervisor.service`; `PROCTOR_OFFICE_DB` may point at a stored ledger for inspection. Latest runs and logs refresh while visible. Only bounded human-readable event messages and selected metadata are exposed. Pattern-based masking is best effort; use the same access restrictions you would use for Proctor itself.
+
+## Development
+
+Edit `art/`, not `desktop/plugin.js`. The build redraws the original floor illustration and embeds it, the CSS, and the vendored Markdown parser with its license notice into the single Hermes entry point.
+
+From this directory, with Python 3.13 and Node 24:
+
+```sh
+python -m pip install -r requirements-test.txt
+python art/build.py
+git diff --exit-code -- desktop/plugin.js
+python -m unittest discover -s tests -v
+npm ci
+npx --no-install playwright-core install --with-deps chromium
+npm test
+```
+
+After an intentional UI change, commit the regenerated bundle together with its sources. CI's diff check rejects stale bundles. The browser suite uses synthetic data; backend write tests use disposable ledgers. `CHROME` can point to an existing Chromium executable for a local smoke test.
+
+**Desktop releases:** copy `desktop/plugin.js` from a tested commit to the [public Desktop distribution repo](https://github.com/Blabbleu/proctor-office) as root-level `plugin.js`; include only the renderer, README, and license notices. Verify the released blob matches the tested bundle. CI has read-only permissions: it never publishes to the distribution repo or deploys the gateway.

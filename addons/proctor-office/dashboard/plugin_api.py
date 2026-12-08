@@ -1,0 +1,415 @@
+"""Proctor console: read-only ledger views and opt-in, scoped CLI job actions."""
+import json
+import pwd
+import secrets
+import stat
+import tomllib
+from contextlib import contextmanager
+from fastapi import Request
+from pydantic import BaseModel, Field, ConfigDict
+import hashlib
+import os
+import subprocess
+from itertools import islice
+import re
+import sqlite3
+import time
+from contextlib import closing
+from pathlib import Path
+
+from fastapi import APIRouter, HTTPException, Query
+
+router = APIRouter()
+ACTIVE = ('implementing', 'repairing', 'preparing', 'validating', 'publishing')
+WAITING = ('queued', 'waiting_quota')
+
+UNITS = [('proctor-supervisor.service', Path('/var/lib/proctor/db/proctor.db')),
+         ('swe-supervisor.service', Path('/var/lib/swe-pilot/db/swe.db'))]
+
+def service_ledgers(units):
+    """Only inspect supervisor PIDs vouched for by the local system manager.
+    Match the open database, not worker command lines, secrets or network ports.
+    """
+    names=dict(units)
+    try:
+        res=subprocess.run(['/usr/bin/systemctl','show','--no-pager','-p','Id,MainPID,ActiveState,SubState',*names],
+                           stdin=subprocess.DEVNULL,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,
+                           text=True,timeout=1.2,env={'PATH':'/usr/bin:/bin','LC_ALL':'C'})
+    except (OSError,subprocess.TimeoutExpired):return {}
+    found={}
+    for block in res.stdout.strip().split('\n\n'):
+        entry=dict(line.split('=',1) for line in block.splitlines() if '=' in line)
+        unit=entry.get('Id','');pid=entry.get('MainPID','')
+        if unit not in names or entry.get('ActiveState')!='active' or entry.get('SubState')!='running' or not pid.isdecimal() or int(pid)<1:continue
+        db=None
+        try:
+            with os.scandir(f'/proc/{pid}/fd') as fds:
+                for fd in islice(fds,2048):
+                    try:path=Path(os.readlink(fd.path))
+                    except OSError:continue
+                    if path.is_absolute() and path.name==names[unit].name and path.parent.name=='db' and path.is_file():
+                        db=path;break
+        except OSError:pass
+        found[unit]=(True,db)
+    return found
+
+def resolve_instance(units,services,override):
+    candidates=[]
+    for unit,default in units:
+        running,opened=services.get(unit,(False,None));p=opened or default
+        if override is not None and p.absolute()!=override.absolute():continue
+        if p.is_file():candidates.append((0 if running and opened else 1 if running else 2,unit,p))
+    if candidates:
+        rank,unit,path=min(candidates,key=lambda v:v[0]);status=('running','unit-active','stored')[rank]
+    elif override is not None and override.is_file():path,unit,status=override,None,'stored'
+    else:return None,dict(unit=None,status='not-detected',key='none')
+    st=path.stat();key=hashlib.sha256(f'{path.absolute()}:{st.st_dev}:{st.st_ino}'.encode()).hexdigest()[:20]
+    return path,dict(unit=unit,status=status,key=key)
+
+def discover():
+    override=os.environ.get('PROCTOR_OFFICE_DB');root=os.environ.get('PROCTOR_STATE')
+    return resolve_instance(UNITS,service_ledgers(UNITS),Path(override) if override else Path(root)/'db/proctor.db' if root else None)
+
+def department(state, role):
+    if state in ('preparing', 'publishing'):
+        return 'Operations'
+    if state == 'validating':
+        return 'Verification'
+    return 'Research' if role.lower() == 'research' else 'Engineering'
+
+def snapshot(path):
+    groups = {}
+    with closing(sqlite3.connect(path.absolute().as_uri() + '?mode=ro', uri=True, timeout=1)) as db:
+        db.row_factory = sqlite3.Row
+        db.execute('PRAGMA query_only=ON')
+        db.execute('PRAGMA trusted_schema=OFF')
+        db.execute('BEGIN')
+        for group, states, invert, limit in [('active', ACTIVE, False, 96), ('waiting', WAITING, False, 24), ('recent', ACTIVE+WAITING, True, 18)]:
+            marks = ','.join('?' for _ in states)
+            sql = f"""SELECT id, project, substr(title,1,200) title, state, substr(step,1,80) step,
+                       substr(model,1,100) model, harness, round, created_at,
+                       CASE WHEN json_valid(meta) THEN substr(json_extract(meta,'$.role'),1,64) END AS role
+                       FROM jobs WHERE state {'NOT IN' if invert else 'IN'} ({marks})
+                       ORDER BY coalesce(finished_at,started_at,created_at) DESC,id LIMIT ?"""
+            rows = list(db.execute(sql, (*states,limit+1)))
+            groups[group+'_more'] = len(rows)>limit
+            desks = []
+            for row in rows[:limit]:
+                desk = dict(row)
+                desk['role'] = desk['role'] or ''
+                desk['department'] = department(desk['state'],desk['role'])
+                desk['events'] = [dict(e) for e in db.execute('SELECT ts,substr(kind,1,48) kind FROM events WHERE job_id=? ORDER BY id DESC LIMIT 6',(desk['id'],))]
+                desks.append(desk)
+            groups[group] = desks
+    return dict(groups, observed_at=time.time())
+
+@router.get('/floor')
+def floor():
+    try:
+        path,instance=discover()
+        if path is None:return dict(instance=instance,active=[],recent=[],waiting=[],observed_at=time.time())
+        return dict(snapshot(path),instance=instance)
+    except (sqlite3.Error, OSError) as exc:
+        raise HTTPException(503, 'Cannot read the Proctor job database. Check its location, schema and read permissions.') from exc
+
+# Return human-readable supervisor messages only. Never fetch the structured
+# event payload, worker transcripts, environment, check output or bundles.
+_SENSITIVE = re.compile(r'(?i)(?:-----BEGIN [^\n]*PRIVATE KEY|\b(?:bearer|basic)\s+[A-Za-z0-9_+/=.-]+|\b(?:[\w-]*(?:token|secret|password|api[_-]?key)|authorization|cookie)[\s\x22\x27]*[:=]|\b(?:sk-|gh[pousr]_|github_pat_|AKIA)[a-zA-Z0-9_-]{8,}|://[^\s/@]+:[^\s/@]+@)')
+
+def clean_message(text):
+    if _SENSITIVE.search(text):
+        return '[Sensitive log message hidden]'
+    return ''.join(c for c in text if c in '\n\t' or c.isprintable())[:1000] + ('…' if len(text)>1000 else '')
+
+@router.get('/jobs/{job_id}')
+def job_detail(job_id: str, instance: str | None = None, before: int | None = Query(None, gt=0, le=9223372036854775807)):
+    if not re.fullmatch(r'[\w-]{1,96}',job_id, re.ASCII):
+        raise HTTPException(404,'Unknown job')
+    try:
+        path,current=discover()
+        if instance is not None and instance != current['key']:raise HTTPException(409,'Instance changed; reopen the job from the current floor.')
+        if path is None:raise HTTPException(503,'No supervisor ledger found')
+        with closing(sqlite3.connect(path.absolute().as_uri()+'?mode=ro',uri=True,timeout=1)) as db:
+            db.row_factory=sqlite3.Row
+            db.execute('PRAGMA query_only=ON'); db.execute('PRAGMA trusted_schema=OFF'); db.execute('BEGIN')
+            row=db.execute("""SELECT id,project,substr(title,1,180) title,substr(goal,1,1001) goal,substr(acceptance,1,8000) acceptance,
+                   state,substr(step,1,80) step,substr(reason,1,1001) reason,substr(model,1,100) model,harness,round,
+                   base_branch,base_commit,candidate_commit,cancel_requested,started_at,finished_at,created_at,
+                   CASE WHEN json_valid(meta) THEN substr(json_extract(meta,'$.role'),1,64) END role FROM jobs WHERE id=?""",(job_id,)).fetchone()
+            if row is None: raise HTTPException(404,'Unknown job')
+            sums='count(*) requests, sum(cost_usd) cost_usd, sum(input) input, sum(output) output, sum(cache_read) cache_read, sum(cache_write) cache_write'
+            usage=dict(db.execute(f'SELECT {sums} FROM usage WHERE job_id=?',(job_id,)).fetchone())
+            models=[dict(m) for m in db.execute(f"""SELECT substr(model,1,100) model, CASE WHEN path='/review' THEN 'review' ELSE 'worker' END lane,
+                       {sums} FROM usage WHERE job_id=? GROUP BY model,lane ORDER BY max(id) DESC LIMIT 32""",(job_id,))]
+            sql='SELECT id,ts,substr(kind,1,48) kind,substr(msg,1,1001) message FROM events WHERE job_id=?'
+            params=(job_id,) if before is None else (job_id,before)
+            events=[dict(e) for e in db.execute(sql+(' AND id<?' if before is not None else '')+' ORDER BY id DESC LIMIT 51',params)]
+            older=events[49]['id'] if len(events)>50 else None
+            events=events[:50]
+            for e in events:e['message']=clean_message(e['message'])
+            job=dict(row)
+            for k in ('goal','reason','title'):job[k]=clean_message(job[k] or '')
+            try:criteria=json.loads(job['acceptance'] or '[]')
+            except ValueError:criteria=[]
+            job['acceptance']=[clean_message(s) for s in criteria[:24] if isinstance(s,str)] if isinstance(criteria,list) else []
+            checks=[dict(r) for r in db.execute('SELECT stage,name,status,required,exit_code,duration,commit_sha FROM checks WHERE job_id=? ORDER BY id DESC LIMIT 101',(job_id,))]
+            attempts=[dict(r) for r in db.execute('SELECT seq,kind,round,status,exit_code,started_at,ended_at FROM attempts WHERE job_id=? ORDER BY seq DESC LIMIT 51',(job_id,))]
+            return dict(job=job,usage=usage,models=models,events=events,older_before=older,checks=checks[:100],checks_more=len(checks)>100,attempts=attempts[:50],attempts_more=len(attempts)>50)
+    except (sqlite3.Error,OSError) as exc:
+        raise HTTPException(503,'Job log and usage ledger unavailable.') from exc
+
+# Fixed local installations only. An archive can be inspected, never controlled.
+LAYOUT = {'swe-supervisor.service': (Path('/etc/swe-pilot'), '/usr/local/bin/swe', 'swe'),
+          'proctor-supervisor.service': (Path('/etc/proctor'), '/usr/local/bin/proctor', 'proctor')}
+PROJECT = re.compile(r'[a-z0-9][a-z0-9-]{0,40}')
+JOB = re.compile(r'j[0-9]{4}-[0-9a-f]{6}')
+
+def installation(path, inst):
+    unit = inst.get('unit')
+    return LAYOUT.get(unit) if path is not None and dict(UNITS).get(unit) == path else None
+
+def registry(layout):
+    if not layout: return {}
+    result = {}
+    for file in sorted((layout[0]/'projects').glob('*/project.toml')):
+        pid = file.parent.name
+        if not PROJECT.fullmatch(pid) or file.is_symlink() or file.parent.is_symlink(): continue
+        try:
+            if file.stat().st_size > 256_000: continue
+            with file.open('rb') as f: p = tomllib.load(f)
+            if p.get('id') != pid: continue
+            cfg = p.get('harness', {}); orch = p.get('orchestrator', {})
+            result[pid] = dict(name=str(p.get('name') or pid)[:180], registered=True, enabled=bool(p.get('enabled',True)),
+                branch=str(p.get('base_branch') or '')[:128], harness=cfg.get('default'), model=cfg.get('default_model'),
+                task_model=orch.get('task_model'), orchestrated=bool(orch.get('enabled',False)), roles=sorted(p.get('roles',{}))[:80],
+                checks=[str(c.get('name',''))[:80] for c in p.get('checks',[])[:80]])
+        except (OSError, ValueError, AttributeError, TypeError): continue
+    return result
+
+def can_control(path, inst, layout):
+    if not layout or inst['status'] != 'running' or not os.access(layout[1], os.X_OK): return False
+    try:
+        marker = (layout[0]/'desktop-actions.enabled').lstat(); owner=pwd.getpwnam(layout[2])
+        return stat.S_ISREG(marker.st_mode) and marker.st_uid==0 and not (marker.st_mode & 0o022) and os.geteuid() in (0,owner.pw_uid)
+    except (OSError,KeyError): return False
+
+@contextmanager
+def ledger(path):
+    try:
+        with closing(sqlite3.connect(path.absolute().as_uri()+'?mode=ro',uri=True,timeout=1)) as db:
+            db.row_factory=sqlite3.Row
+            db.execute('PRAGMA query_only=ON');db.execute('PRAGMA trusted_schema=OFF');db.execute('BEGIN')
+            yield db
+    except sqlite3.Error as exc: raise HTTPException(503,'Supervisor ledger unavailable') from exc
+
+def pinned(key):
+    path,inst=discover()
+    if key!=inst['key']:raise HTTPException(409,'Supervisor changed. Refresh before continuing.')
+    if path is None:raise HTTPException(503,'No local supervisor ledger detected')
+    return path,inst
+
+@router.get('/console')
+def console():
+    path,inst=discover(); layout=installation(path,inst); reg=registry(layout); states={}; projects={}
+    def project(pid):
+        return projects.setdefault(pid, dict(id=pid,name=pid,registered=False,total=0,states={},requests=0,cost_usd=None) | reg.get(pid,{}))
+    for pid in reg: project(pid)
+    if path:
+        with ledger(path) as db:
+            for pid,state,n in db.execute('SELECT project,state,count(*) FROM jobs GROUP BY project,state'):
+                p=project(pid);p['total']+=n;p['states'][state]=n;states[state]=states.get(state,0)+n
+            for pid,n,cost in db.execute('SELECT j.project,count(*),sum(u.cost_usd) FROM usage u JOIN jobs j ON j.id=u.job_id GROUP BY j.project'):
+                p=project(pid);p['requests']=n;p['cost_usd']=cost
+    controls=can_control(path,inst,layout)
+    return dict(instance=inst,ticket=action_ticket(inst) if controls else None,projects=sorted(projects.values(),key=lambda p:p['id']), states=states, controls=controls, observed_at=time.time())
+
+@router.get('/runs')
+def runs(instance:str,project:str=Query('',max_length=96),state:str=Query('',max_length=64),q:str=Query('',max_length=120),before:int|None=Query(None,gt=0,le=9223372036854775807)):
+    path,_=pinned(instance); where=[];args=[]
+    for field,value in [('project',project),('state',state)]:
+        if value: where.append(field+'=?');args.append(value)
+    if q: where.append('(instr(lower(title),lower(?))>0 OR instr(id,?)>0)');args.extend([q,q])
+    if before is not None:where.append('rowid<?');args.append(before)
+    sql='SELECT rowid cursor,id,project,substr(title,1,180) title,state,harness,model,created_at,cancel_requested FROM jobs'
+    with ledger(path) as db:
+        rows=[dict(r) for r in db.execute(sql+(' WHERE '+' AND '.join(where) if where else '')+' ORDER BY rowid DESC LIMIT 41',args)]
+    return dict(rows=rows[:40],next=rows[39]['cursor'] if len(rows)>40 else None)
+
+# Browser clients must have read the authenticated view before an action. Neither
+# the browser nor a job gets to choose an executable, state path, uid or provider.
+_SECRET=secrets.token_bytes(32)
+def action_ticket(inst):
+    import hmac
+    return hmac.new(_SECRET,inst['key'].encode(),'sha256').hexdigest()
+
+class Action(BaseModel):
+    model_config=ConfigDict(extra='forbid')
+    project:str=Field(pattern=r'^[a-z0-9][a-z0-9-]{0,40}$')
+    instance:str=Field(min_length=1,max_length=64)
+    ticket:str=Field(default='', max_length=128)
+
+class Submit(Action):
+    title:str=Field(min_length=1,max_length=120)
+    goal:str=Field(min_length=15,max_length=4000)
+    accept:list[str]=Field(min_length=1,max_length=12)
+    key:str=Field(pattern=r'^[a-f0-9-]{36}$')
+    role:str=Field(default='',max_length=64)
+
+class Cancel(Action):
+    job:str=Field(pattern=r'^j[0-9]{4}-[0-9a-f]{6}$')
+
+def authorize(action,request):
+    path,inst=pinned(action.instance);layout=installation(path,inst)
+    if not can_control(path,inst,layout):raise HTTPException(403,'This supervisor is in inspection mode.')
+    if request.headers.get('content-type','').split(';')[0].strip().lower()!='application/json' or not secrets.compare_digest(action.ticket.encode(),action_ticket(inst).encode()):
+        raise HTTPException(403,'Refresh the console and confirm again.')
+    return path,layout
+
+def run_cli(layout,argv):
+    acct=pwd.getpwnam(layout[2]); drop=os.geteuid()==0
+    try:
+        result=subprocess.run([layout[1],*argv],cwd='/',stdin=subprocess.DEVNULL,capture_output=True,text=True,
+            timeout=20,env={'HOME':acct.pw_dir,'USER':acct.pw_name,'PATH':'/usr/local/bin:/usr/bin:/bin','LC_ALL':'C.UTF-8','PYTHONNOUSERSITE':'1'},user=acct.pw_uid if drop else None,group=acct.pw_gid if drop else None,extra_groups=[] if drop else None)
+    except (OSError,subprocess.TimeoutExpired) as e:raise HTTPException(503,'Command outcome not confirmed. Refresh before retrying.') from e
+    if result.returncode:raise HTTPException(409,'Proctor refused the action. Check project policy, capacity and job status.')
+    return result.stdout
+
+@router.post('/actions/submit')
+def submit(action:Submit,request:Request):
+    path,layout=authorize(action,request); project=registry(layout).get(action.project)
+    if not project or not project['enabled']:raise HTTPException(409,'Project is no longer enabled.')
+    title,goal=action.title.strip(),action.goal.strip();accept=[s.strip() for s in action.accept]
+    if not title or len(goal)<15 or any(not s or len(s)>1000 for s in accept) or sum(map(len,accept))<10 or any('\x00' in s for s in (title,goal,*accept)):
+        raise HTTPException(422,'Provide a title, a scoped goal and concrete acceptance criteria.')
+    if action.role and action.role not in project['roles']:raise HTTPException(422,'Unknown project role')
+    opts=['--title='+title]+['--accept='+s for s in accept]+(['--role='+action.role] if action.role else [])
+    if project['orchestrated']:args=['--json','orch','submit',action.project,'--goal='+goal,*opts]
+    else:args=['--json','submit',*opts,'--key=desktop-'+action.key,'--',action.project,goal]
+    output=run_cli(layout,args)
+    try:jid=json.loads(output)['id']
+    except (KeyError,ValueError,TypeError):raise HTTPException(503,'Submission outcome unknown; refresh the run list.')
+    if not isinstance(jid,str) or not JOB.fullmatch(jid):raise HTTPException(503,'Invalid CLI receipt; refresh the run list.')
+    path,_=pinned(action.instance)
+    with ledger(path) as db: row=db.execute('SELECT id,state FROM jobs WHERE id=? AND project=?',(jid,action.project)).fetchone()
+    if not row:raise HTTPException(503,'Cannot confirm the submitted run in this ledger.')
+    return dict(row)
+
+@router.post('/actions/cancel')
+def cancel(action:Cancel,request:Request):
+    path,layout=authorize(action,request)
+    with ledger(path) as db:row=db.execute('SELECT state,cancel_requested FROM jobs WHERE id=? AND project=?',(action.job,action.project)).fetchone()
+    if not row or row['state'] not in ACTIVE+WAITING:raise HTTPException(409,'Run is no longer active or queued in this project.')
+    if not row['cancel_requested']:run_cli(layout,['cancel',action.job])
+    path,_=pinned(action.instance)
+    with ledger(path) as db:row=db.execute('SELECT id,state,cancel_requested FROM jobs WHERE id=? AND project=?',(action.job,action.project)).fetchone()
+    if not row or not (row['cancel_requested'] or row['state']=='cancelled'):raise HTTPException(503,'Cancellation request not confirmed.')
+    return dict(row)
+
+# The existing owner-card service is the source of durable receipts. Only its
+# default-profile, same-ledger installation is supported; never cross profiles.
+def approval_paths(path, inst):
+    from hermes_constants import get_hermes_home
+    layout=installation(path,inst); home=Path(get_hermes_home())
+    if not layout or inst.get('unit')!='swe-supervisor.service' or home!=Path(pwd.getpwuid(0).pw_dir)/'.hermes':
+        raise HTTPException(503,'No owner approval integration for this ledger/profile.')
+    cards=home/'plugin-data/swe-discord-approvals/approvals.db'
+    cfg=layout[0]/'discord-approvals.json'
+    try: settings=json.loads(cfg.read_text())
+    except (OSError,ValueError): raise HTTPException(503,'Approval integration unavailable.')
+    if Path(settings.get('state_dir','/var/lib/swe-pilot'))/'db/swe.db'!=path or Path(settings.get('hermes_home',home))!=home or Path(settings.get('data_dir') or cards.parent)!=cards.parent or not cards.is_file():
+        raise HTTPException(503,'Approval store does not match this installation.')
+    return cards,layout[0]
+
+def owner_access(request, etc, inst):
+    session=getattr(request.state,'session',None)
+    if inst.get('status')!='running' or getattr(session,'provider',None)!='basic': return False
+    try:
+        with os.fdopen(os.open(etc/'desktop-approval-owner',os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK),'rb') as f:
+            st=os.fstat(f.fileno()); owner=f.read(257) if stat.S_ISREG(st.st_mode) and st.st_uid==0 and not st.st_mode&0o022 else b''
+        return 0<len(owner)<=256 and bool(owner.strip()) and secrets.compare_digest(owner.strip(),session.user_id.encode())
+    except (OSError,AttributeError): return False
+
+@router.get('/approvals')
+def approvals(request:Request,instance:str,group:str=Query('pending',pattern='^(pending|approved|other)$'),before:int|None=Query(None,gt=0)):
+    path,inst=pinned(instance); cards,etc=approval_paths(path,inst); owner=owner_access(request,etc,inst)
+    bucket="CASE WHEN c.state='open' AND r.action IS NULL THEN 'pending' WHEN c.state='consumed' AND r.action='approve' THEN 'approved' ELSE 'other' END"
+    with ledger(cards) as db:
+        totals=dict(db.execute('SELECT '+bucket+' AS bucket,count(*) FROM cards c LEFT JOIN receipts r USING(card_id) GROUP BY bucket'))
+        sql='SELECT c.rowid AS cursor,c.card_id,c.project,c.aid,c.digest,substr(c.title,1,180) title,substr(c.body,1,8001) body,substr(c.cands,1,8001) cands,c.state,r.action,c.updated_at FROM cards c LEFT JOIN receipts r USING(card_id) WHERE '+bucket+'=?'
+        rows=[dict(r) for r in db.execute(sql+(' AND c.rowid<?' if before else '')+' ORDER BY c.rowid DESC LIMIT 31',([group,before] if before else [group]))]
+    return dict(rows=rows[:30],next=rows[29]['cursor'] if len(rows)>30 else None,counts=totals,can_decide=owner,ticket=approval_ticket(inst) if owner else None)
+
+def approval_ticket(inst):return action_ticket(dict(key='owner-approval:'+inst['key']))
+
+class OwnerDecision(Action):
+    card:str=Field(pattern=r'^[A-Za-z0-9_-]{1,64}$')
+    aid:str=Field(pattern=r'^A[0-9]{1,12}$')
+    digest:str=Field(pattern=r'^[a-f0-9]{64}$')
+    decision:str=Field(pattern=r'^(approve|deny)$')
+
+def approval_root(path):return path.parent.parent/'orch'
+
+@contextmanager
+def project_lock(root,pid):
+    import fcntl
+    flags=os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW
+    try:
+        with closing_fd(os.open(root,flags)) as rootfd, closing_fd(os.open(pid,flags,dir_fd=rootfd)) as d, closing_fd(os.open('.lock',os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK,dir_fd=d)) as lock:
+            if not stat.S_ISREG(os.fstat(lock).st_mode): raise HTTPException(409,'Invalid project lock.')
+            fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB);yield d
+    except BlockingIOError:raise HTTPException(409,'Project is busy. Refresh and try again.')
+
+@contextmanager
+def closing_fd(fd):
+    try:yield fd
+    finally:os.close(fd)
+
+def scoped_text(d,name):
+    with os.fdopen(os.open(name,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK,dir_fd=d),'rb') as f:
+        st=os.fstat(f.fileno());
+        if not stat.S_ISREG(st.st_mode) or st.st_nlink!=1 or st.st_size>512000:raise HTTPException(409,'Cannot verify current approval scope.')
+        b=f.read(512001)
+        if len(b)>512000:raise HTTPException(409,'Cannot verify current approval scope.')
+        return b.decode('utf8')
+
+def verify_scope(d,path,a,decisions):
+    blocks=re.split(r'(?m)(?=^## )',scoped_text(d,'pending.md'))
+    matches=[b for b in blocks if re.match(r'^## '+re.escape(a.aid)+r'\b',b)]
+    if len(matches)!=1 or re.search(r'\b(?:approv\w*|den(?:y|ied)|reject\w*)\s+'+re.escape(a.aid)+r'\b',decisions,re.I):raise HTTPException(409,'Request changed, was already answered, or is no longer pending.')
+    lines=matches[0].splitlines()
+    while lines and not lines[-1].strip():lines.pop()
+    raw='\n'.join(lines); jobs=sorted(set(re.findall(r'\bj\d{3,}-[0-9a-f]{4,12}\b',raw)));cands=[]
+    with ledger(path) as db:
+        for jid in jobs:
+            row=db.execute('SELECT candidate_commit FROM jobs WHERE id=? AND project=?',(jid,a.project)).fetchone()
+            if not row:raise HTTPException(409,'Referenced job unavailable in this project.')
+            cands.append([jid,row[0]])
+    raw_hash=hashlib.sha256(json.dumps([a.project,a.aid,raw,cands],ensure_ascii=False,separators=(',',':')).encode()).hexdigest()
+    if raw_hash!=a.digest:raise HTTPException(409,'Request or candidate changed; review the current card.')
+
+@router.post('/approvals/decide')
+def decide(a:OwnerDecision,request:Request):
+    import uuid
+    path,inst=pinned(a.instance);cards,etc=approval_paths(path,inst)
+    if not owner_access(request,etc,inst) or request.headers.get('content-type','').split(';')[0]!='application/json' or not secrets.compare_digest(a.ticket.encode(),approval_ticket(inst).encode()):raise HTTPException(403,'Owner sign-in and a fresh approval view required.')
+    layout=installation(path,inst)
+    if not layout:raise HTTPException(409,'Unknown installation.')
+    p=registry(layout).get(a.project,{})
+    if not p.get('enabled') or not p.get('orchestrated'):raise HTTPException(409,'Project no longer enabled.')
+    try:
+        with project_lock(approval_root(path),a.project) as d, closing(sqlite3.connect(cards.absolute().as_uri()+'?mode=rw',uri=True,timeout=2)) as db:
+            db.execute('PRAGMA trusted_schema=OFF');db.execute('BEGIN IMMEDIATE')
+            row=db.execute('SELECT c.state,r.action,length(c.body),length(c.cands) FROM cards c LEFT JOIN receipts r USING(card_id) WHERE c.card_id=? AND c.aid=? AND c.project=? AND c.digest=?',(a.card,a.aid,a.project,a.digest)).fetchone()
+            if row and row[:2]==('consumed',a.decision):return dict(recorded=True,card=a.card,decision=a.decision)
+            if not row or row[:2]!=('open',None) or row[2]>8000 or row[3]>8000:raise HTTPException(409,'Card no longer actionable. Refresh approvals.')
+            verify_scope(d,path,a,scoped_text(d,'decisions.md'));rid=uuid.uuid4().hex;now=time.time()
+            db.execute("UPDATE cards SET state='claimed', updated_at=? WHERE card_id=?",(now,a.card));db.execute('INSERT INTO receipts(receipt_id,card_id,action,actor_id,created_at) VALUES(?,?,?,?,?)',(rid,a.card,a.decision,'desktop:basic-owner',now));db.commit()
+            marker=f'<!-- swa-receipt={rid} action={a.decision} -->';stamp=time.strftime('%Y-%m-%dT%H:%M:%SZ',time.gmtime(now));entry=f'\n## {stamp} (owner, Hermes Desktop)\n{a.decision} {a.aid}\nproject={a.project} scope={a.digest} card={a.card}\n{marker}\n'
+            acct=pwd.getpwnam(layout[2]);drop=os.geteuid()==0
+            script=Path(__file__).with_name('decision_writer.py').read_text()
+            subprocess.run(['/usr/bin/python3','-I','-S','-c',script,str(d)],input=json.dumps({'entry':entry}),text=True,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,pass_fds=(d,),cwd='/',env={'LC_ALL':'C.UTF-8'},timeout=8,user=acct.pw_uid if drop else None,group=acct.pw_gid if drop else None,extra_groups=[] if drop else None,check=True)
+            if marker not in scoped_text(d,'decisions.md').splitlines():raise HTTPException(503,'Decision not confirmed; refresh before retrying.')
+            db.execute("UPDATE cards SET state='consumed',display_synced=0,updated_at=? WHERE card_id=? AND state='claimed'",(time.time(),a.card));db.commit()
+            if db.execute('SELECT state FROM cards WHERE card_id=?',(a.card,)).fetchone()!=('consumed',):raise HTTPException(503,'Receipt not confirmed.')
+            return dict(recorded=True,card=a.card,decision=a.decision)
+    except (OSError,UnicodeError,sqlite3.Error,subprocess.SubprocessError):raise HTTPException(503,'Approval not confirmed. Refresh history before retrying.')

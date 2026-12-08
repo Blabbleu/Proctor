@@ -33,6 +33,10 @@ The demo exercises real task-intake and policy code against temporary local stat
 
 The GitHub Actions workflow defines the offline checks for Python 3.11–3.13. A workflow file is not a claim that hosted CI has already run.
 
+## Hermes Desktop
+
+[Proctor Office](addons/proctor-office/README.md) is the optional Desktop console for runs, checks, approvals, and Signal House. The add-on includes its gateway backend and a prebuilt `desktop/plugin.js`; installing the Python CLI alone does not install the console. Get the ready-to-install renderer from the [Proctor Office Desktop release repository](https://github.com/Blabbleu/proctor-office).
+
 ## Architecture
 
 ```mermaid
