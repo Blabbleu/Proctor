@@ -180,6 +180,16 @@ async function main() {
       assert.ok(await page.evaluate(n=>window.testCanvasPaints>n,hidden),'canvas repaints after visibility resumes');
     }
     await page.getByText("Engineering", { exact: true }).first().waitFor();
+    // A wide, short host pane must show the bottom rooms without scrolling.
+    await page.setViewportSize({width:1700,height:1030});
+    const frameStyle = await page.addStyleTag({content:'main {height:780px;overflow:auto}'});
+    await page.evaluate(()=>{scrollTo(0,0);document.querySelectorAll('main,.pc,.po').forEach(el=>el.scrollTop=0)});
+    await page.evaluate(()=>new Promise(r=>requestAnimationFrame(()=>requestAnimationFrame(r))));
+    const bounds = await page.locator('.po-map-wrap').evaluate(el=>({bottom:el.getBoundingClientRect().bottom,limit:Math.min(innerHeight,document.querySelector('main').getBoundingClientRect().bottom)}));
+    assert.ok(bounds.bottom<=bounds.limit+1,`floor bottom ${bounds.bottom} exceeds pane bottom ${bounds.limit}`);
+    if (process.env.FIT_SHOT) await page.screenshot({path:process.env.FIT_SHOT,clip:{x:0,y:0,width:1700,height:780}});
+    await frameStyle.evaluate(el=>el.remove());
+    await page.setViewportSize({width:930,height:790});
     // The static map can render before the asynchronous live-floor query resolves.
     if (data.active.length) await page.getByRole('button', {name: new RegExp('Inspect ' + data.active[0].id)}).first().waitFor();
     await page.getByRole('button',{name:'Pause ambient'}).click();

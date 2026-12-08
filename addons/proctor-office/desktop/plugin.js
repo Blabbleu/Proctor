@@ -654,8 +654,9 @@ const ID = "proctor-office",
 /* Signal House v3: canvas building + SVG overlay for workers, rooms and labels. */
 .po-stage {background:#0b0c10; cursor:grab; overscroll-behavior:contain}
 .po-stage:active {cursor:grabbing}
-.po-canvas {padding:0; min-width:max(100%, 640px)}
-.po-canvas.zoom {width:200%; min-width:1280px}
+.po-canvas {padding:0; min-width:0; width:min(100%, calc(var(--floor-fit-height, 60vh) * 960 / 556)); margin-inline:auto; transition:none}
+.po-canvas.zoom {width:200%; min-width:1280px; margin:0}
+.po-stage:has(.po-canvas.zoom) {max-height:var(--floor-fit-height, 60vh)}
 .po-map-wrap {position:relative; aspect-ratio:960 / 556}
 .po-world {position:absolute; inset:0; width:100%; height:100%; display:block; image-rendering:pixelated; image-rendering:crisp-edges}
 .po-canvas svg.po-overlay {position:absolute; inset:0; width:100%; height:100%; min-height:0; overflow:visible}
@@ -1350,6 +1351,27 @@ function FloorMap({data, dept, chooseRoom, selected, select, zoom, deck, moving,
   const placements = [];
   const wrap = useRef(null), stage = useRef(null), drag = useRef(null), dragged = useRef(false), [mapWidth, setMapWidth] = useState(WORLD_W);
   useLayoutEffect(() => { const obs = new ResizeObserver(entries => setMapWidth(entries[0].contentRect.width)); obs.observe(wrap.current); return () => obs.disconnect(); }, []);
+  useLayoutEffect(() => {
+    const el = stage.current, limits = [];
+    for (let p = el.parentElement; p && p !== document.documentElement; p = p.parentElement) {
+      if (/^(auto|scroll|hidden|clip)$/.test(getComputedStyle(p).overflowY)) limits.push(p);
+    }
+    const fit = () => {
+      // Measure from the unscrolled layout so scrolling the page never enlarges the map.
+      let top = el.getBoundingClientRect().top, room = Infinity;
+      for (const pane of limits) {
+        top += pane.scrollTop;
+        room = Math.min(room, pane.getBoundingClientRect().top + pane.clientTop + pane.clientHeight - top);
+      }
+      room = Math.min(room, window.innerHeight - top - (limits.includes(document.scrollingElement) ? 0 : window.scrollY));
+      el.style.setProperty('--floor-fit-height', Math.max(120, Math.floor(room) - 12) + 'px');
+    };
+    fit();
+    const observer = new ResizeObserver(fit);
+    for (const node of [...limits, el.parentElement.previousElementSibling, el.closest('.po')?.querySelector('.po-head')]) if (node) observer.observe(node);
+    window.addEventListener('resize', fit);
+    return () => { observer.disconnect(); window.removeEventListener('resize', fit); };
+  }, []);
   ROOMS.forEach((room, i) => {
     const cap = room.desks.length, jobs = room.id === 'lounge' ? data.waiting : data.active.filter(j => roomFor(j) === room);
     if (!cap) return;
@@ -3103,7 +3125,7 @@ function Page({ ctx }) {
 export default {
   id: ID,
   name: "Proctor",
-  version: "1.2.0",
+  version: "1.2.1",
   register(ctx) {
     ctx.register({
       id: "page",
