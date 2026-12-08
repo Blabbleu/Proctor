@@ -213,7 +213,7 @@ class Mock(Adapter):
 
     def parse(self, out_dir):
         res = {"session_id": "mock", "result": None, "is_error": False, "subtype": "mock", "events": 0}
-        for line in (read_small(out_dir / "worker.jsonl") or "").splitlines():
+        for line in (read_small(out_dir / "worker.jsonl", 50_000_000) or "").splitlines():
             try:
                 ev = json.loads(line)
             except ValueError:

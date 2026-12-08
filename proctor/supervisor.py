@@ -16,6 +16,7 @@ import secrets
 import shutil
 import signal
 import datetime
+import tempfile
 import subprocess
 import sys
 import time
@@ -25,12 +26,54 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from proctor import db, harness  # noqa: E402
 from proctor.common import (ACTIVE, APP, STATE, TERMINAL, ProjectError, db_meta_role, iso, load_project,  # noqa: E402
                               load_settings, now, path_protected, provider_for, read_small, role_paths,
-                              role_violations, tail_text)
+                              role_violations, tail_text, read_regular_bytes)
 from proctor.broker import quota_block_reason, remaining_allowance  # noqa: E402
 
 log = logging.getLogger("proctor-supervisor")
 RUNNER = APP.parent / "runner"
 STOP = False
+
+
+def collect_worker_output(out, art, round_no):
+    """Snapshot bounded worker output into a trusted artifacts directory."""
+    specs = {
+        'worker.jsonl': (f'worker-r{round_no}.jsonl', 50_000_000, False),
+        'worker.stderr': (f'worker-r{round_no}.stderr', 200_000, True),
+        'checkpoint.log': (f'worker-r{round_no}.checkpoint.log', 200_000, False),
+        'report.json': (f'worker-r{round_no}.report.json', 200_000, False),
+    }
+    # Remove all same-round results first, even if a later read or parse fails.
+    for name, _, _ in specs.values():
+        (art / name).unlink(missing_ok=True)
+    states = {}
+    for source, (name, limit, tail) in specs.items():
+        try:
+            data = read_regular_bytes(out / source, limit, tail=tail)
+        except FileNotFoundError:
+            states[source] = 'missing'
+            continue
+        except OSError:
+            states[source] = 'unreadable'
+            continue
+        if source == 'report.json':
+            try:
+                report = json.loads(data.decode('utf-8', 'replace'))
+                if not isinstance(report, dict):
+                    raise ValueError('report is not an object')
+            except (ValueError, RecursionError):
+                states[source] = 'invalid'
+                continue
+        fd, temp = tempfile.mkstemp(prefix='.worker-output-', dir=art)
+        try:
+            with os.fdopen(fd, 'wb') as fh:
+                os.fchmod(fh.fileno(), 0o660)
+                fh.write(data)
+            os.replace(temp, art / name)
+        finally:
+            if os.path.exists(temp):
+                os.unlink(temp)
+        states[source] = 'collected'
+    return states
 
 
 class Blocked(Exception):
@@ -706,32 +749,34 @@ class Supervisor:
         jd = self.jdir(job["id"])
         out = jd / "out" / f"worker-r{job['round']}"
         adapter = harness.ADAPTERS[job["harness"]]
-        parsed = adapter.parse(out)
         art = self.mkdir(jd / "artifacts")
-        shutil.copyfile(out / "worker.jsonl", art / f"worker-r{job['round']}.jsonl") if (out / "worker.jsonl").exists() else None
-        (art / f"worker-r{job['round']}.stderr").write_text(tail_text(out / "worker.stderr", 200_000))
-        ck = read_small(out / "checkpoint.log", 200_000)
-        if ck:
-            with open(art / "checkpoints.log", "a") as fh:
-                fh.write(f"--- round {job['round']}\n{ck}\n")
-        report = {}
-        raw = read_small(out / "report.json", 200_000)
-        if raw:
+        collected = collect_worker_output(out, art, job['round'])
+        # Adapters retain their parse(out_dir) interface, but see the same
+        # bounded trusted snapshot that was archived, never the worker tree.
+        with tempfile.TemporaryDirectory(prefix='.worker-parse-', dir=art) as tmp:
+            if collected['worker.jsonl'] == 'collected':
+                data = read_regular_bytes(art / f"worker-r{job['round']}.jsonl", 50_000_000)
+                (Path(tmp) / 'worker.jsonl').write_bytes(data)
             try:
-                report = json.loads(raw)
-                if not isinstance(report, dict):
-                    report = {}
-            except ValueError:
-                report = {"status": "unparseable"}
+                parsed = adapter.parse(Path(tmp))
+            except (ValueError, TypeError, AttributeError, RecursionError):
+                (art / f"worker-r{job['round']}.jsonl").unlink(missing_ok=True)
+                collected['worker.jsonl'] = 'invalid'
+                parsed = {'is_error': True, 'subtype': 'unparseable'}
+        report = {}
+        if collected['report.json'] == 'collected':
+            report = json.loads(read_regular_bytes(art / f"worker-r{job['round']}.report.json", 200_000).decode('utf-8', 'replace'))
+        elif collected['report.json'] == 'invalid':
+            report = {"status": "unparseable"}
         attempt = job["current_attempt"]
         if parsed.get("session_id") and adapter.resumable and job["harness"] != "mock":
             self.upd(job["id"], session_id=parsed["session_id"])
         self.conn.execute("UPDATE attempts SET note=? WHERE id=?",
                           (json.dumps({k: parsed.get(k) for k in ("subtype", "is_error", "reported_cost_usd", "num_turns", "events")}), attempt))
         job = db.job(self.conn, job["id"])
-        self.set_meta(job, report=report, worker=parsed)
+        self.set_meta(job, report=report, worker=parsed, worker_output=collected)
         self.ev(job["id"], "worker", f"worker exited {exit_code} ({parsed.get('subtype')}); report status {report.get('status')}",
-                reported_cost=parsed.get("reported_cost_usd"))
+                reported_cost=parsed.get("reported_cost_usd"), output_collection=collected)
         blocks = self.conn.execute("SELECT kind, reason FROM gateway_blocks WHERE attempt_id=? ORDER BY id DESC LIMIT 1",
                                    (attempt,)).fetchone()
         patch = self.export(job, tag=f"round{job['round']}")
