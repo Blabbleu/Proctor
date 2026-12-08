@@ -34,6 +34,27 @@ function FloorMap({data, dept, chooseRoom, selected, select, zoom, deck, moving,
   const placements = [];
   const wrap = useRef(null), stage = useRef(null), drag = useRef(null), dragged = useRef(false), [mapWidth, setMapWidth] = useState(WORLD_W);
   useLayoutEffect(() => { const obs = new ResizeObserver(entries => setMapWidth(entries[0].contentRect.width)); obs.observe(wrap.current); return () => obs.disconnect(); }, []);
+  useLayoutEffect(() => {
+    const el = stage.current, limits = [];
+    for (let p = el.parentElement; p && p !== document.documentElement; p = p.parentElement) {
+      if (/^(auto|scroll|hidden|clip)$/.test(getComputedStyle(p).overflowY)) limits.push(p);
+    }
+    const fit = () => {
+      // Measure from the unscrolled layout so scrolling the page never enlarges the map.
+      let top = el.getBoundingClientRect().top, room = Infinity;
+      for (const pane of limits) {
+        top += pane.scrollTop;
+        room = Math.min(room, pane.getBoundingClientRect().top + pane.clientTop + pane.clientHeight - top);
+      }
+      room = Math.min(room, window.innerHeight - top - (limits.includes(document.scrollingElement) ? 0 : window.scrollY));
+      el.style.setProperty('--floor-fit-height', Math.max(120, Math.floor(room) - 12) + 'px');
+    };
+    fit();
+    const observer = new ResizeObserver(fit);
+    for (const node of [...limits, el.parentElement.previousElementSibling, el.closest('.po')?.querySelector('.po-head')]) if (node) observer.observe(node);
+    window.addEventListener('resize', fit);
+    return () => { observer.disconnect(); window.removeEventListener('resize', fit); };
+  }, []);
   ROOMS.forEach((room, i) => {
     const cap = room.desks.length, jobs = room.id === 'lounge' ? data.waiting : data.active.filter(j => roomFor(j) === room);
     if (!cap) return;
