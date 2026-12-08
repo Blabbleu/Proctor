@@ -1,0 +1,65 @@
+name: Publish Desktop renderer
+on:
+  workflow_run:
+    workflows: [Offline checks, Proctor Office]
+    types: [completed]
+    branches: [main]
+permissions:
+  actions: read
+  contents: read
+concurrency:
+  group: publish-proctor-office-main
+  cancel-in-progress: false
+jobs:
+  publish:
+    if: github.repository == 'Blabbleu/Proctor' && github.event.workflow_run.head_repository.full_name == github.repository && github.event.workflow_run.event == 'push' && github.event.workflow_run.conclusion == 'success'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    environment: desktop-publish
+    env:
+      GH_TOKEN: ${{ github.token }}
+      SOURCE_SHA: ${{ github.event.workflow_run.head_sha }}
+    steps:
+      # Never execute source code or extract artifacts in this credentialed job.
+      - name: Check both main CI results and fetch the verified blob
+        id: gate
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$SOURCE_SHA" =~ ^[0-9a-f]{40}$ ]]
+          if [[ "$(gh api repos/Blabbleu/Proctor/git/ref/heads/main --jq .object.sha)" != "$SOURCE_SHA" ]]; then
+            echo 'Superseded source commit'; exit 0
+          fi
+          for workflow in ci.yml proctor-office.yml; do
+            result=$(gh api "repos/Blabbleu/Proctor/actions/workflows/$workflow/runs?branch=main&event=push&head_sha=$SOURCE_SHA&per_page=1" --jq '.workflow_runs[0].conclusion // "pending"')
+            if [[ "$result" != success ]]; then echo "$workflow: $result; not publishing"; exit 0; fi
+          done
+          endpoint="repos/Blabbleu/Proctor/contents/addons/proctor-office/desktop/plugin.js?ref=$SOURCE_SHA"
+          gh api -H 'Accept: application/vnd.github.raw+json' "$endpoint" > "$RUNNER_TEMP/tested-plugin.js"
+          [[ "$(git hash-object "$RUNNER_TEMP/tested-plugin.js")" == "$(gh api "$endpoint" --jq .sha)" ]]
+          echo 'ready=true' >> "$GITHUB_OUTPUT"
+      - name: Publish only plugin.js when its bytes change
+        if: steps.gate.outputs.ready == 'true'
+        env:
+          DEPLOY_KEY: ${{ secrets.DESKTOP_RELEASE_DEPLOY_KEY }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          git clone --depth=1 --branch main --single-branch https://github.com/Blabbleu/proctor-office.git release
+          cd release
+          [[ -f plugin.js && ! -L plugin.js ]]
+          if cmp -s "$RUNNER_TEMP/tested-plugin.js" plugin.js; then echo 'Already published'; exit 0; fi
+          install -m 0644 "$RUNNER_TEMP/tested-plugin.js" plugin.js
+          git add -- plugin.js
+          [[ "$(git diff --cached --name-only)" == plugin.js ]]
+          git -c user.name='github-actions[bot]' -c user.email='41898282+github-actions[bot]@users.noreply.github.com' commit -m "Publish Desktop renderer from Proctor $SOURCE_SHA"
+          if [[ "$(gh api repos/Blabbleu/Proctor/git/ref/heads/main --jq .object.sha)" != "$SOURCE_SHA" ]]; then echo 'Superseded before push'; exit 0; fi
+          umask 077
+          keydir=$(mktemp -d)
+          trap 'rm -f "$keydir/key" "$keydir/hosts"; rmdir "$keydir"' EXIT
+          printf '%s\n' "$DEPLOY_KEY" > "$keydir/key"
+          unset DEPLOY_KEY
+          printf '%s\n' 'github.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl' > "$keydir/hosts"
+          export GIT_SSH_COMMAND="ssh -F /dev/null -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile=$keydir/hosts -i $keydir/key"
+          git push git@github.com:Blabbleu/proctor-office.git HEAD:refs/heads/main
+          test "$(gh api repos/Blabbleu/proctor-office/contents/plugin.js --jq .sha)" = "$(git hash-object plugin.js)"
