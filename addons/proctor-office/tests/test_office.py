@@ -1,11 +1,13 @@
 from contextlib import closing, contextmanager
 import importlib.util
+import os
 import sqlite3
 import tempfile
 import unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
+PROCTOR_SOURCE = Path(os.environ.get('PROCTOR_SOURCE', ROOT.parents[1]))
 
 @contextmanager
 def writable_db(path):
@@ -22,7 +24,7 @@ class Office(unittest.TestCase):
         spec.loader.exec_module(module)
         with tempfile.TemporaryDirectory() as d:
             db = Path(d) / 'proctor.db'
-            schema = (ROOT.parents[1] / 'proctor/db.py').read_text().split('SCHEMA = """', 1)[1].split('"""', 1)[0]
+            schema = (PROCTOR_SOURCE / 'proctor/db.py').read_text().split('SCHEMA = """', 1)[1].split('"""', 1)[0]
             with writable_db(db) as c:
                 c.executescript(schema)
                 c.execute('INSERT INTO jobs(id,project,title,goal,acceptance,harness,state,created_at,meta) VALUES(?,?,?,?,?,?,?,?,?)', ('j1','demo','Fix layout','private goal','[]','codex','implementing',1,'{"role":"frontend"}'))
@@ -61,7 +63,7 @@ class Office(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             db=Path(d)/'store.db'
             with writable_db(db) as c:
-                schema=(ROOT.parents[1]/'proctor/db.py').read_text().split('SCHEMA = """',1)[1].split('"""',1)[0];c.executescript(schema)
+                schema=(PROCTOR_SOURCE/'proctor/db.py').read_text().split('SCHEMA = """',1)[1].split('"""',1)[0];c.executescript(schema)
                 for jid in ('a','b'):
                     c.execute('INSERT INTO jobs(id,project,title,goal,acceptance,harness,state,created_at,model) VALUES(?,?,?,?,?,?,?,?,?)',(jid,'app','Fix layout','secret goal','[]','codex','implementing',1,'assigned'))
                 for k in range(52):

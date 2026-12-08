@@ -71,7 +71,7 @@ async function main() {
     await page.exposeFunction("read", (p,o) => {
       if(consoleDenied && p==="/console") throw Error("HTTP 403 forbidden [private diagnostic detail]");
       if(online && p==="/console")return {instance:data.instance,ticket:"fixture-control",controls:true,states:{implementing:1},projects:[{id:"app",name:"Fixture project",roles:["frontend"],total:1,states:{implementing:1},registered:true,enabled:true,checks:["unit"],requests:1,cost_usd:0.125}]};
-      if(online && p.startsWith('/approvals?')){const group=new URL(p,'https://t.invalid').searchParams.get('group');return {counts:{pending:+!decided,approved:+decided},rows:(group===(decided?'approved':'pending'))?[{card_id:'c1',project:'app',aid:'A7',digest:'a'.repeat(64),title:'Owner fixture',body:'## A7 — Owner fixture\n- **What:** Accept **only this candidate** after `node --test`.\n- **Why:** The baseline failed; the candidate passed.\n- **Risk:** Keep the existing checks. Do not merge.\n- **Asked:** 2026-12-07T23:42:12Z',cands:JSON.stringify([['j0101-abcdef','0123456789abcdef0123456789abcdef01234567']]),state:decided?'consumed':'open',action:decided?'approve':null,updated_at:1,...(preview||{})}]:[],can_decide:true,ticket:'owner-only'};}
+      if(online && p.startsWith('/approvals?')){const group=new URL(p,'https://t.invalid').searchParams.get('group');if(group==='other')return {counts:{other:1},rows:[{card_id:'unverified',project:'app',aid:'A8',digest:'b'.repeat(64),title:'Unverified fixture',body:'No receipt',state:'consumed',action:null,updated_at:1}],can_decide:false};return {counts:{pending:+!decided,approved:+decided},rows:(group===(decided?'approved':'pending'))?[{card_id:'c1',project:'app',aid:'A7',digest:'a'.repeat(64),title:'Owner fixture',body:'## A7 — Owner fixture\n- **What:** Accept **only this candidate** after `node --test`.\n- **Why:** The baseline failed; the candidate passed.\n- **Risk:** Keep the existing checks. Do not merge.\n- **Asked:** 2026-12-07T23:42:12Z',cands:JSON.stringify([['j1207-835cba','03d15e5b0a70ee24940a34c62e11192c9b9288ad']]),state:decided?'consumed':'open',action:decided?'approve':null,updated_at:1,...(preview||{})}]:[],can_decide:true,ticket:'owner-only'};}
       if(online && p==='/approvals/decide'){assert.equal(o.method,'POST');assert.equal(o.body.ticket,'owner-only');assert.equal(o.body.card,'c1');assert.equal(o.body.decision,'approve');decided=true;return {recorded:true,card:'c1',decision:'approve'};}
       if(online && p.startsWith("/runs?")) return {rows:[{...fixtureJob,project:"app"}],next:null};
       if(online && p==="/actions/submit") {assert.equal(o.method,"POST");assert.equal(o.body.project,"app");assert.equal(o.body.ticket,"fixture-control");submitted++;return {id:"j1207-123abc",state:"queued"};}
@@ -119,12 +119,21 @@ async function main() {
       "<style>:root{--background:#191b1e;--foreground:#e2e2de;--ui-text-secondary:#b1b4b0;--ui-text-tertiary:#949891;--ui-accent:#d9af6e;--ui-stroke-secondary:#505351;--card:#25282b}body{background:var(--background);color:var(--foreground);font:14px system-ui;margin:0}button{font:inherit;color:inherit;background:var(--card)}</style><main></main>",
     );
     await page.addScriptTag({ content: built.outputFiles[0].text });
+    await page.evaluate(()=>{ const original=CanvasRenderingContext2D.prototype.fillRect; window.testCanvasPaints=0; CanvasRenderingContext2D.prototype.fillRect=function(...args){if(this.canvas.classList.contains('po-world')) window.testCanvasPaints++; return original.apply(this,args)}; });
     await page.getByRole("heading",{name:"Proctor"}).waitFor({timeout:2500});
-    await page.getByRole('button',{name:'Approvals',exact:true}).click({timeout:10000});
+    await page.getByRole('tab',{name:'Runs',exact:true}).focus();
+    await page.keyboard.press('ArrowRight');
+    assert.equal(await page.getByRole('tab',{name:'Approvals',exact:true}).getAttribute('aria-selected'), 'true');
+    await page.getByRole('tab',{name:'Approvals',exact:true}).click({timeout:10000});
     if(preview){await page.getByRole('button').filter({hasText:preview.title}).click();const sheet=page.locator('article.pb-sheet');await page.setViewportSize({width:1040,height:1550});await sheet.scrollIntoViewIfNeeded();await sheet.screenshot({path:process.env.BRIEF_SHOT});await page.setViewportSize({width:390,height:844});assert.ok(await sheet.evaluate(el=>el.scrollWidth<=el.clientWidth+1));assert.equal(decided,false);console.log('PASS recorded card, desktop and mobile, no decision sent');return;}
-    await page.getByRole('button',{name:/Owner fixture/}).click();const brief=page.locator('article').filter({has:page.getByRole('heading',{name:'Owner fixture',exact:true})});await brief.locator('strong').filter({hasText:'only this candidate'}).waitFor({timeout:2000});assert.equal(await brief.locator('code').filter({hasText:'node --test'}).count(),1);assert.ok(!(await brief.innerText()).includes('**What:**'));assert.equal(await brief.getByRole('heading',{name:'Risk',exact:true}).count(),1);assert.ok((await brief.innerText()).includes('0123456789abcdef0123456789abcdef01234567'));if(process.env.BRIEF_SHOT) await brief.screenshot({path:process.env.BRIEF_SHOT});await page.setViewportSize({width:390,height:844});assert.ok(await brief.evaluate(el=>el.scrollWidth<=el.clientWidth+1));await page.setViewportSize({width:930,height:790});await page.getByRole('button',{name:'Approve request',exact:true}).click();assert.equal(decided,false);await page.getByRole('button',{name:'Confirm approval',exact:true}).click();await page.getByText(/Recorded approval/).waitFor();await page.getByRole('button',{name:/^Approved work/}).click();await page.getByRole('button',{name:/Owner fixture/}).waitFor();assert.equal(decided,true);
-    await page.getByRole("button",{name:"Projects",exact:true}).click();
+    assert.equal(await page.getByRole('tab',{name:/^Needs approval/}).getAttribute('aria-selected'),'true');
+    await page.getByRole('button',{name:/Owner fixture/}).click();const brief=page.locator('article').filter({has:page.getByRole('heading',{name:'Owner fixture',exact:true})});await brief.locator('strong').filter({hasText:'only this candidate'}).waitFor({timeout:2000});assert.equal(await brief.locator('code').filter({hasText:'node --test'}).count(),1);assert.ok(!(await brief.innerText()).includes('**What:**'));assert.equal(await brief.getByRole('heading',{name:'Risk',exact:true}).count(),1);assert.ok((await brief.innerText()).includes('03d15e5b0a70ee24940a34c62e11192c9b9288ad'));if(process.env.BRIEF_SHOT) await brief.screenshot({path:process.env.BRIEF_SHOT});await page.setViewportSize({width:390,height:844});assert.ok(await brief.evaluate(el=>el.scrollWidth<=el.clientWidth+1));await page.setViewportSize({width:930,height:790});await page.getByRole('button',{name:'Approve request',exact:true}).click();assert.equal(decided,false);await page.getByRole('button',{name:'Confirm approval',exact:true}).click();await page.getByText(/Recorded approval/).waitFor();await page.getByRole('tab',{name:/^Approved work/}).click();await page.getByRole('button',{name:/Owner fixture/}).waitFor();assert.equal(decided,true);
+    await page.getByRole('tab',{name:/^Other history/}).click();
+    await page.getByRole('button',{name:/Unverified fixture/}).click();
+    assert.equal(await page.locator('.pb-status').textContent(),'Outcome unverified');
+    await page.getByRole("tab",{name:"Projects",exact:true}).click();
     await page.getByRole("button",{name:/Fixture project/}).click();
+    await page.getByRole('heading',{name:'Project configuration'}).waitFor();
     await page.locator('.pc-run').first().click();
     await page.getByRole('button',{name:'Checks & attempts'}).click();await page.getByText('layout check',{exact:true}).waitFor();
     await page.getByRole('button',{name:'Logs & usage'}).click();await page.getByText('actual-test-model',{exact:true}).waitFor();
@@ -133,6 +142,7 @@ async function main() {
     await page.getByRole('button',{name:'← Run list'}).click();
     if(process.env.CONSOLE_SHOT) await page.screenshot({path:process.env.CONSOLE_SHOT});
     await page.getByRole("button",{name:"New run",exact:true}).click();
+    assert.equal(await page.getByRole('dialog',{name:'New development run'}).count(),1);
     await page.getByLabel("Title",{exact:true}).fill("Fixture intake");
     await page.getByLabel("Goal",{exact:true}).fill("Create a small test fixture file");
     await page.getByLabel("Acceptance criteria",{exact:true}).fill("Fixture file is present");
@@ -140,12 +150,42 @@ async function main() {
     assert.equal(submitted,0);
     await page.getByRole("button",{name:"Confirm submission"}).click();
     await page.getByText(/Submitted j1207-123abc/).waitFor();assert.equal(submitted,1);
-    await page.getByRole("button",{name:"Usage",exact:true}).click();
+    await page.getByRole("tab",{name:"Usage",exact:true}).click();
     await page.getByText("Gateway usage",{exact:true}).waitFor();
-    await page.getByRole("button",{name:"Signal House",exact:true}).click();
+    await page.getByText('Runs by state',{exact:true}).waitFor();
+    await page.getByText(/Model and token totals are unavailable/).waitFor();
+    await page.getByRole('button',{name:'Show as table'}).click();
+    assert.equal(await page.getByRole('table').first().getByText('$0.1250').count(),1);
+    await page.getByRole('button',{name:'Show chart'}).click();
+    await page.evaluate(()=>{window.__poNow = new Date(2026,0,1,12).getTime()});
+    await page.getByRole("tab",{name:"Signal House",exact:true}).click();
+    await page.locator('.po-light-day').waitFor();
+    await page.getByRole('tab',{name:'Usage',exact:true}).click();
+    await page.evaluate(()=>{window.__poNow = new Date(2026,0,1,23).getTime()});
+    await page.getByRole('tab',{name:'Signal House',exact:true}).click();
+    await page.locator('.po-light-night').waitFor();
+    if (!process.env.REGRESSION || process.env.REGRESSION==='F') {
+      await page.locator('canvas.po-world').scrollIntoViewIfNeeded();
+      await page.waitForTimeout(300);
+      const before=await page.evaluate(()=>window.testCanvasPaints);
+      await page.waitForTimeout(250);
+      assert.ok(await page.evaluate(n=>window.testCanvasPaints>n,before),'visible canvas paints');
+      await page.locator('canvas.po-world').evaluate(el=>el.style.visibility='hidden');
+      await page.waitForTimeout(650);
+      const hidden=await page.evaluate(()=>window.testCanvasPaints);
+      await page.waitForTimeout(700);
+      assert.equal(await page.evaluate(()=>window.testCanvasPaints),hidden,'visibility:hidden stops canvas painting');
+      await page.locator('canvas.po-world').evaluate(el=>el.style.visibility='visible');
+      await page.waitForTimeout(700);
+      assert.ok(await page.evaluate(n=>window.testCanvasPaints>n,hidden),'canvas repaints after visibility resumes');
+    }
     await page.getByText("Engineering", { exact: true }).first().waitFor();
     // The static map can render before the asynchronous live-floor query resolves.
     if (data.active.length) await page.getByRole('button', {name: new RegExp('Inspect ' + data.active[0].id)}).first().waitFor();
+    await page.getByRole('button',{name:'Pause ambient'}).click();
+    assert.equal(await page.locator('.po[data-ambient]').getAttribute('data-ambient'),'paused');
+    await page.getByRole('button',{name:'Play ambient'}).click();
+    assert.equal(await page.locator('.po[data-ambient]').getAttribute('data-ambient'),'playing');
     assert.equal(
       await page.locator("[data-sprite]").count(),
       data.active.length,
@@ -163,11 +203,13 @@ async function main() {
     }
     if (data.active.length) {
       const dlg = page.getByRole("dialog");
+      await page.getByRole('button',{name:'Open logs'}).click();
       await dlg
         .getByText("Verified event for " + data.active[0].id)
         .waitFor({ timeout: 1800 });
       await dlg.getByText("actual-test-model", { exact: true }).waitFor();
       await dlg.getByText("$0.1250", { exact: true }).first().waitFor();
+      await page.keyboard.press("Escape");
       await page.keyboard.press("Escape");
     }
     assert.equal(
@@ -179,7 +221,16 @@ async function main() {
     await page
       .getByText("Sample assignments · not live", { exact: true })
       .waitFor();
-    assert.equal(await page.locator("[data-sprite]").count(), 4);
+    assert.ok(await page.getByRole("button", {name:"Explore Review desk"}).count(), "review desk is independently represented");
+    assert.equal(await page.locator("[data-sprite]").count(), 6);
+    assert.ok((await page.locator('.po-bottom').innerText()).includes('5 occupied · 1 waiting'));
+    assert.ok(await page.locator('.po-bubble').count());
+    assert.ok(await page.locator('.po-bubble').first().evaluate(el=>el instanceof HTMLElement && parseFloat(getComputedStyle(el).fontSize)>=11),'bubble text remains readable in screen pixels');
+    await page.getByRole('button',{name:'Explore Research',exact:true}).focus();
+    await page.keyboard.press('Enter');
+    assert.ok(await page.getByRole('button',{name:'Close inspector'}).evaluate(el=>document.activeElement===el));
+    await page.keyboard.press('Escape');
+    assert.ok(await page.getByRole('button',{name:'Explore Research',exact:true}).evaluate(el=>document.activeElement===el));
     await page
       .getByRole("button", { name: "Explore Research", exact: true })
       .click();
@@ -189,21 +240,63 @@ async function main() {
       .getByText("Compare indexing strategies", { exact: true })
       .first()
       .waitFor();
+    await page.getByRole('button',{name:'Open logs'}).click();
     await page
       .getByRole("dialog")
       .getByText("Sample assignment entered the queue.")
       .waitFor();
     await page.getByRole("button", { name: "Close logs" }).click();
+    await page.keyboard.press('Escape');
+    assert.ok(await page.getByRole('button',{name:/Inspect demo-research/}).evaluate(el=>document.activeElement===el));
     await page.getByRole("button", { name: "Zoom in", exact: true }).click();
     await page.getByRole("button", { name: "Fit floor", exact: true }).click();
-    if (process.argv[3]) await page.screenshot({ path: process.argv[3] });
+    if (process.env.HOUSE_SHOTS) {
+      fs.mkdirSync(process.env.HOUSE_SHOTS,{recursive:true});
+      for (const period of ['day','night']) {
+        await page.getByRole('tab',{name:'Usage',exact:true}).click();
+        await page.evaluate(hour=>{window.__poNow=new Date(2026,0,1,hour).getTime()},period==='day'?12:23);
+        await page.getByRole('tab',{name:'Signal House',exact:true}).click();
+        await page.getByRole('button',{name:'Demo shift',exact:true}).click();
+        for (const theme of ['dark','light']) {
+          await page.evaluate(theme=>{const s=document.documentElement.style; for(const [k,v] of Object.entries(theme==='dark'?{'--background':'#191b1e','--foreground':'#e2e2de','--card':'#25282b','--ui-text-secondary':'#b1b4b0','--ui-text-tertiary':'#949891','--ui-stroke-secondary':'#505351'}:{'--background':'#f4f1e9','--foreground':'#282828','--card':'#fffdf8','--ui-text-secondary':'#585b59','--ui-text-tertiary':'#6b706b','--ui-stroke-secondary':'#c7c5bd'}))s.setProperty(k,v)},theme);
+          for (const [width,height] of [[390,844],[930,790],[1440,900],[1780,1000]]) {
+            await page.setViewportSize({width,height});
+            assert.ok(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth));
+            await page.screenshot({path:path.join(process.env.HOUSE_SHOTS,`${period}-${theme}-${width}.png`),animations:'disabled'});
+            await page.getByRole('button',{name:/Inspect demo-build/}).click();
+            await page.screenshot({path:path.join(process.env.HOUSE_SHOTS,`${period}-${theme}-${width}-inspector.png`),animations:'disabled'});
+            await page.keyboard.press('Escape');
+          }
+        }
+      }
+      await page.setViewportSize({width:930,height:790});
+    }
+    if (process.argv[3]) await page.screenshot({ path: process.argv[3], animations: "disabled" });
+    await page.getByRole('button',{name:'Pause ambient'}).click();
+    await page.getByRole('button',{name:'Next handoff →'}).focus();
+    await page.keyboard.press('Enter');
+    await page.waitForTimeout(200);
+    assert.equal(await page.locator('.po-walk').count(), 0, 'paused handoffs do not animate');
+    await page.keyboard.press('Escape');
+    if (!process.env.REGRESSION || process.env.REGRESSION==='C') assert.ok(await page.getByRole('button',{name:'Next handoff →'}).evaluate(el=>document.activeElement===el),'handoff opener regains focus');
+    await page.getByRole('button',{name:'Play ambient'}).click();
+    await page.getByRole('button',{name:'Live floor',exact:true}).click();
+    await page.getByRole('button',{name:'Demo shift',exact:true}).click();
     await page.getByRole("button", { name: "Next handoff →" }).click();
     await page.locator('.po-walk [data-sprite="demo-build"]').waitFor();
+    const beforeWalk=await page.locator('[data-sprite="demo-build"]').boundingBox();
+    await page.waitForTimeout(350);
+    const duringWalk=await page.locator('[data-sprite="demo-build"]').boundingBox();
+    assert.ok(Math.hypot(beforeWalk.x-duringWalk.x,beforeWalk.y-duringWalk.y)>1,`handoff sprite moves on screen ${JSON.stringify({beforeWalk,duringWalk})}`);
+    const frames=new Set(), directions=new Set();
+    for(let n=0;n<8;n++){const walk=page.locator('.po-walk').filter({has:page.locator('[data-sprite="demo-build"]')});frames.add(await walk.getAttribute('data-walk-frame'));directions.add(await walk.getAttribute('data-facing'));await page.waitForTimeout(100)}
+    assert.ok(frames.size>=3,'walk displays changing animation frames');
+    assert.ok([...directions].every(d=>['left','right','up','down'].includes(d)),'walk faces along route');
     assert.equal(
       await page.locator(".po-detail dd").first().textContent(),
       "Verification",
     );
-    await page.waitForTimeout(2100);
+    await page.waitForTimeout(3100);
     await page.getByRole("button", { name: /Inspect demo-build/ }).focus();
     await page.keyboard.press("Enter");
     await page
@@ -223,6 +316,8 @@ async function main() {
       ),
     );
     await page.emulateMedia({ reducedMotion: "reduce" });
+    await page.getByRole('button',{name:'Motion reduced'}).waitFor();
+    assert.equal(await page.locator('.po[data-ambient]').getAttribute('data-ambient'),'paused');
     assert.ok(
       await page
         .locator("[data-sprite]")
@@ -234,40 +329,52 @@ async function main() {
     await page.getByRole("button", { name: "Refresh", exact:true }).click();
     await page.getByText(/Updates paused/).waitFor();
     assert.equal(await page.locator("[data-sprite].po-moving").count(), 0);
-    // A third worker in the same room remains reachable from the roster.
+    // A worker beyond the room's desk capacity (9 in Engineering) remains reachable from the roster.
     const count = data.active.length;
-    data.active = ["A", "B", "C"].map((id) => ({
+    data.active = ["A", "B", "C", "D", "E", "F", "G", "H", "I", "J"].map((id) => ({
       ...fixtureJob,
       id,
       title: "Desk " + id,
     }));
     online = true;
     await page.getByRole("button", { name: "Refresh", exact:true }).click();
-    await page.getByText("Desk C", { exact: true }).click();
-    await page.getByRole("dialog").getByText("Verified event for C").waitFor();
+    await page.getByText("Desk J", { exact: true }).click();
+    await page.getByRole('button',{name:'Open logs'}).click();
+    await page.getByRole("dialog").getByText("Verified event for J").waitFor();
     await page.getByRole("button", { name: "Close logs" }).click();
-    await page.getByRole("button", { name: /Inspect C/ }).waitFor();
+    await page.keyboard.press('Escape');
+    await page.getByRole("button", { name: /Inspect J/ }).waitFor();
     assert.equal(await page.locator("[data-sprite]").count(), 1);
     await page.getByRole("button", { name: /Desk set 2\/2/ }).click();
-    assert.equal(await page.locator("[data-sprite]").count(), 2);
+    assert.equal(await page.locator("[data-sprite]").count(), 9);
+    assert.ok(await page.locator('.po-bubble.crowded').count() >= 3, 'neighbouring desks collapse their bubbles');
+    const dot=page.locator('.po-bubble.crowded').first();
+    await dot.focus();
+    assert.equal(await dot.locator('.po-bubble-text').isVisible(),true);
+    assert.ok(await dot.getAttribute('title'));
     data.instance = { key: "none", status: "not-detected", unit: null };
     data.active = [];
     await page.getByRole("button", { name: "Refresh", exact:true }).click();
     await page
       .getByText("Looking for a local supervisor…", { exact: true })
       .waitFor();
+    await page.getByRole('button',{name:'Explore Research',exact:true}).click();
+    await page.locator('.po-detail').getByText('Occupancy unavailable',{exact:true}).waitFor();
+    await page.keyboard.press('Escape');
     data.instance = {
       key: "rediscovered",
       status: "running",
       unit: "swe-supervisor.service",
     };
-    await page
-      .getByText("swe-supervisor.service", { exact: true })
-      .waitFor({ timeout: 11000 });
+    await page.getByText(/swe-supervisor\.service/).first().waitFor({timeout:11000});
+    if (!await page.locator('.po-instance').count()) await page.getByRole('tab',{name:'Signal House',exact:true}).click();
+    await page.locator('.po-instance').getByText('swe-supervisor.service',{exact:true}).waitFor();
     consoleDenied=true;
-    await page.getByRole('button',{name:'Runs',exact:true}).click();
+    await page.getByRole('tab',{name:'Runs',exact:true}).click();
     await page.getByRole('button',{name:'Refresh console'}).click();
     await page.getByText(/HTTP 403 · Plugin access denied/).waitFor({timeout:1800});
+    await page.getByText('Stale data',{exact:true}).waitFor();
+    assert.ok(await page.getByRole('button',{name:'Retry console'}).isVisible());
     assert.ok(!(await page.locator('body').innerText()).includes('[private diagnostic detail]'));
     assert.deepEqual(errors, []);
     console.log(

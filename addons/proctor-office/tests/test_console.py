@@ -1,4 +1,5 @@
 import importlib.util
+import os
 import sqlite3
 import tempfile
 import unittest
@@ -9,6 +10,7 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 ROOT = Path(__file__).resolve().parents[1]
+PROCTOR_SOURCE = Path(os.environ.get('PROCTOR_SOURCE', ROOT.parents[1]))
 
 class Console(unittest.TestCase):
     def setUp(self):
@@ -17,7 +19,7 @@ class Console(unittest.TestCase):
         self.tmp=tempfile.TemporaryDirectory(); self.addCleanup(self.tmp.cleanup)
         self.path=Path(self.tmp.name)/'store.db'; self.inst={'key':'fixture','status':'stored','unit':None}
         with closing(sqlite3.connect(self.path)) as db:
-            schema=(ROOT.parents[1]/'proctor/db.py').read_text().split('SCHEMA = """',1)[1].split('"""',1)[0]; db.executescript(schema)
+            schema=(PROCTOR_SOURCE/'proctor/db.py').read_text().split('SCHEMA = """',1)[1].split('"""',1)[0]; db.executescript(schema)
             for n in range(54):
                 db.execute("insert into jobs(id,project,title,goal,acceptance,harness,state,created_at) values(?,?,?,'Test goal','[]','mock',?,?)",(f'j1207-{n:06x}','app' if n else 'old','Task '+str(n),'queued' if n==50 else 'ready_for_review',n))
             db.commit()
@@ -46,7 +48,7 @@ class Console(unittest.TestCase):
         (tmp/'settings.toml').write_text('[prices]\n'); self.inst['status']='running'
         layout=(tmp,'/usr/local/bin/proctor','proctor')
         def fixture_cli(layout,argv):
-            r=subprocess.run([sys.executable,'-m','proctor.cli',*argv],cwd=ROOT.parents[1],env=dict(os.environ,PROCTOR_STATE=str(tmp),PROCTOR_ETC=str(tmp)),capture_output=True,text=True,timeout=25)
+            r=subprocess.run([sys.executable,'-m','proctor.cli',*argv],cwd=PROCTOR_SOURCE,env=dict(os.environ,PROCTOR_STATE=str(tmp),PROCTOR_ETC=str(tmp)),capture_output=True,text=True,timeout=25)
             self.assertEqual(r.returncode,0,r.stderr);return r.stdout
         with patch.object(self.m,'discover',return_value=(self.path,self.inst)),patch.object(self.m,'installation',return_value=layout),patch.object(self.m,'can_control',return_value=True),patch.object(self.m,'run_cli',side_effect=fixture_cli):
             payload['ticket']=self.client.get('/console').json()['ticket']
