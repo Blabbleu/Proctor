@@ -315,7 +315,7 @@ class Supervisor:
                "--user", "0:0", "-v", f"{p.parent}:/p", image, "rm", "-rf", f"/p/{p.name}", timeout=300)
 
     # ---------------------------------------------------------------- images
-    def base_tag(self):
+    def base_tag(self, opencode_path=None, *, full=False):
         h = hashlib.sha256()
         for f in sorted((APP.parent / "images" / "base").rglob("*")) + sorted(RUNNER.rglob("*")):
             if f.is_file():
@@ -325,10 +325,16 @@ class Supervisor:
         if self.settings["harness"].get("codex_binary"):
             h.update(Path(self.settings["harness"]["codex_binary"]).name.encode())
             h.update(b"code-mode-host")
-        return h.hexdigest()[:12]
+        oc = self.settings["harness"].get("opencode_binary")
+        if oc:
+            with open(opencode_path or oc, "rb") as fh:
+                for chunk in iter(lambda: fh.read(1024 * 1024), b""):
+                    h.update(chunk)
+        return h.hexdigest() if full else h.hexdigest()[:12]
 
     def ensure_base(self):
-        tag = f"proctor-base:{self.base_tag()}"
+        digest = self.base_tag(full=True)
+        tag = f"proctor-base:{digest[:12]}"
         if docker("image", "inspect", tag).returncode == 0:
             return tag
         ctx = STATE / "build" / "base"
@@ -337,6 +343,14 @@ class Supervisor:
         shutil.copytree(APP.parent / "images" / "base", ctx)
         shutil.copytree(RUNNER, ctx / "runner")
         shutil.copy2(self.settings["harness"]["claude_binary"], ctx / "claude")
+        oc = self.settings["harness"].get("opencode_binary")
+        if oc:
+            shutil.copy2(oc, ctx / "opencode")
+        else:
+            (ctx / "opencode").write_text("#!/bin/sh\necho 'opencode harness not installed' >&2; exit 127\n")
+        if oc and self.base_tag(opencode_path=ctx / "opencode", full=True) != digest:
+            shutil.rmtree(ctx, ignore_errors=True)
+            raise Blocked("blocked_environment", "OpenCode binary changed during image staging")
         cx = self.settings["harness"].get("codex_binary")
         if cx:
             shutil.copy2(cx, ctx / "codex")
@@ -531,7 +545,7 @@ class Supervisor:
                "PROCTOR_ROUND": str(job["round"]), "PROCTOR_MAX_BUDGET": f"{max(left, 0.01):.2f}" if adapter.network else ""}
         if resume and adapter.resumable and job["session_id"]:
             env["PROCTOR_RESUME"] = job["session_id"]
-        env.update(adapter.env(job, next_aid, token, self.settings))
+        env.update(adapter.env(job, next_aid, token, self.settings, max_turns=project["limits"]["max_turns"]))
         network = self.settings["gateway"]["network"] if adapter.network else "none"
         minutes = project["limits"]["worker_minutes"]
         mounts = [(str(jd / "work"), "/work", "rw"), (str(jd / "home"), "/home/proctor", "rw"),

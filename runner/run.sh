@@ -73,6 +73,12 @@ worker)
       /opt/harness/claude "${args[@]}" < /job/in/prompt.md > "$OUT/worker.jsonl" 2> "$OUT/worker.stderr"
       rc=$?
       ;;
+    opencode)
+      oargs=(run --pure --format json --agent build --model "openai/$PROCTOR_MODEL" --title "Proctor development")
+      [ -n "${PROCTOR_RESUME:-}" ] && oargs+=(--session "$PROCTOR_RESUME")
+      /opt/harness/opencode "${oargs[@]}" < /job/in/prompt.md > "$OUT/worker.jsonl" 2> "$OUT/worker.stderr"
+      rc=$?
+      ;;
     codex)
       # Config lives in the per-job HOME; only the gateway is reachable, so point the custom provider there.
       mkdir -p "$CODEX_HOME"

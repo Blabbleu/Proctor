@@ -54,6 +54,10 @@ def cmd_submit(a, conn):
         sys.exit(f"unknown harness {hname}; available: {', '.join(harness.ADAPTERS)}")
     if hname != "mock" and hname not in p["harness"]["allowed"]:
         sys.exit(f"harness {hname} not allowed for {p['id']} (allowed: {p['harness']['allowed']})")
+    if hname == "opencode":
+        binary = settings.get("harness", {}).get("opencode_binary", "")
+        if not binary or not Path(binary).is_absolute() or not Path(binary).is_file() or not os.access(binary, os.X_OK):
+            sys.exit("opencode_binary must point to an executable standalone Linux binary")
     model = a.model or (p["harness"].get("default_model") if hname != "mock" else "mock")
     if hname != "mock" and not a.model:
         model = (p["harness"].get("default_models") or {}).get(hname) or model
