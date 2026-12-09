@@ -109,6 +109,12 @@ class Workflows(unittest.TestCase):
                  patch.object(self.m,'workflow_command',return_value=b'status'), \
                  patch.object(self.m.time,'time',return_value=time.time()+10):
                 self.assertTrue(self.m.workflow_runtime(Path('/var/lib/proctor/db/proctor.db'),inst,layout))
+                def denied(p):
+                    if str(p).endswith('/environ'): raise PermissionError('ptrace denied')
+                    return read_bytes(p)
+                with patch.object(Path,'read_bytes',denied), patch.object(self.m,'workflow_command') as command:
+                    self.assertFalse(self.m.workflow_runtime(Path('/var/lib/proctor/db/proctor.db'),inst,layout))
+                    command.assert_not_called()
 
     def test_package_change_after_supervisor_start_fails_closed(self):
         import os, tempfile, time
