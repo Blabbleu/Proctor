@@ -43,6 +43,9 @@ def main():
     else: raise SystemExit('Refusing existing proctor account')
     cmd('useradd','--system','--user-group','--home-dir','/var/lib/proctor','--no-create-home','proctor')
     uid, gid = pwd.getpwnam('proctor').pw_uid, pwd.getpwnam('proctor').pw_gid
+    # GitHub runner images can make /opt writable to the runner user. The
+    # canonical installation and every ancestor must instead be root-trusted.
+    os.chown('/opt',0,0); os.chmod('/opt',0o755)
     Path('/opt/proctor').mkdir()
     archive = subprocess.Popen(['git','-c',f'safe.directory={root}','archive','HEAD'],cwd=root,stdout=subprocess.PIPE)
     subprocess.run(['tar','-x','-C','/opt/proctor'],stdin=archive.stdout,check=True)
@@ -91,6 +94,8 @@ def main():
         print('package verification passed',flush=True)
     except Exception as exc:
         print('package verification failed',type(exc).__name__,str(exc),flush=True)
+        for path in (Path('/'),Path('/opt'),Path('/opt/proctor'),Path('/opt/proctor/proctor')):
+            st=path.stat(); print('ancestor',path,'uid',st.st_uid,'mode',oct(st.st_mode & 0o7777),flush=True)
         raise
     assert any(os.readlink(p)==str(db) for p in Path(f'/proc/{pid}/fd').iterdir() if p.is_symlink())
     def ledger_users():
