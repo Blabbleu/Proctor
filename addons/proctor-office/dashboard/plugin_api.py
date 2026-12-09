@@ -16,6 +16,14 @@ import sqlite3
 import time
 from contextlib import closing
 from pathlib import Path
+import importlib.util
+
+# Dashboard hosts load this file both as a package and directly by path.
+_legacy_spec = importlib.util.spec_from_file_location('proctor_office_legacy_workflows', Path(__file__).with_name('legacy_workflows.py'))
+if _legacy_spec is None or _legacy_spec.loader is None:
+    raise ImportError('Legacy workflow inspection module unavailable')
+legacy_workflows = importlib.util.module_from_spec(_legacy_spec)
+_legacy_spec.loader.exec_module(legacy_workflows)
 
 from fastapi import APIRouter, HTTPException, Query
 
@@ -207,6 +215,173 @@ def pinned(key):
     if key!=inst['key']:raise HTTPException(409,'Supervisor changed. Refresh before continuing.')
     if path is None:raise HTTPException(503,'No local supervisor ledger detected')
     return path,inst
+
+# Registration paths are fixed by the server and opened component by component.
+WORKFLOW_ID = re.compile(r'[a-z][a-z0-9_-]{0,31}', re.ASCII)
+
+def trusted_workflow_stat(st):
+    return st.st_uid == 0 and not st.st_mode & 0o022
+
+def workflow_open(parent, name, directory=False):
+    fd=os.open(name,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK|(os.O_DIRECTORY if directory else 0),dir_fd=parent)
+    st=os.fstat(fd)
+    if not trusted_workflow_stat(st) or not (stat.S_ISDIR(st.st_mode) if directory else stat.S_ISREG(st.st_mode) and st.st_nlink==1):
+        os.close(fd); raise ValueError('untrusted registration')
+    return fd
+
+def workflow_root(path):
+    if not path.is_absolute(): raise ValueError('non-absolute path')
+    fd=os.open('/',os.O_RDONLY|os.O_DIRECTORY)
+    try:
+        if not trusted_workflow_stat(os.fstat(fd)): raise ValueError('untrusted root')
+        for part in path.parts[1:]:
+            nxt=workflow_open(fd,part,True); os.close(fd); fd=nxt
+        return fd
+    except BaseException:
+        os.close(fd); raise
+
+def workflow_entries(fd,limit):
+    with os.scandir(fd) as entries: names=[e.name for e in islice(entries,limit+1)]
+    if len(names)>limit: raise ValueError('registration limit')
+    return sorted(names)
+
+def workflow_package_trusted(root, started):
+    # Python may import cached bytecode or nested package modules as well as .py.
+    # Do not mix code installed after this supervisor started with its old memory.
+    if os.fstat(root).st_ctime >= started-2: raise ValueError('package newer than supervisor')
+    remaining=[1024]
+    def visit(fd,depth):
+        if depth>8: raise ValueError('package nesting limit')
+        for name in workflow_entries(fd,remaining[0]):
+            remaining[0]-=1
+            st=os.stat(name,dir_fd=fd,follow_symlinks=False)
+            if st.st_ctime >= started-2: raise ValueError('package newer than supervisor')
+            if stat.S_ISDIR(st.st_mode):
+                with closing_fd(workflow_open(fd,name,True)) as child: visit(child,depth+1)
+            elif stat.S_ISREG(st.st_mode):
+                with closing_fd(workflow_open(fd,name)): pass
+            else: raise ValueError('untrusted package entry')
+    visit(root,0)
+
+def workflow_runtime(path,inst,layout):
+    # The documented unit runs this installed source tree directly. Only use
+    # the CLI module from that same tree, never a separately upgraded wrapper.
+    if not layout or inst.get('unit')!='proctor-supervisor.service' or inst.get('status')!='running' or path!=Path('/var/lib/proctor/db/proctor.db') or layout[0]!=Path('/etc/proctor'): return False
+    try:
+        r=subprocess.run(['/usr/bin/systemctl','show','--no-pager','-p','MainPID','proctor-supervisor.service'],stdin=subprocess.DEVNULL,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,text=True,timeout=2,env={'PATH':'/usr/bin:/bin','LC_ALL':'C'})
+        pid=r.stdout.strip().removeprefix('MainPID=')
+        if r.returncode or not pid.isdecimal() or int(pid)<1: return False
+        if os.stat(f'/proc/{pid}').st_uid!=pwd.getpwnam('proctor').pw_uid: return False
+        if Path(f'/proc/{pid}/cmdline').read_bytes().split(b'\0')[:2]!=[b'/usr/bin/python3',b'/opt/proctor/proctor/supervisor.py']: return False
+        stat_text=Path(f'/proc/{pid}/stat').read_text()
+        ticks=int(stat_text.rsplit(')',1)[1].split()[19])
+        started=time.time()-float(Path('/proc/uptime').read_text().split()[0])+ticks/os.sysconf('SC_CLK_TCK')
+        env=Path(f'/proc/{pid}/environ').read_bytes().split(b'\0')
+        for key,default in ((b'PROCTOR_ETC=',b'/etc/proctor'),(b'PROCTOR_STATE=',b'/var/lib/proctor')):
+            values=[v[len(key):] for v in env if v.startswith(key)]
+            if len(values)>1 or values and values[0]!=default: return False
+        with closing_fd(workflow_root(Path('/opt/proctor/proctor'))) as package:
+            names=workflow_entries(package,512)
+            if not {'supervisor.py','cli.py','workflow.py'}.issubset(names): return False
+            workflow_package_trusted(package,started)
+        # Feature detection happens as the service user and does not open a DB.
+        return b'status' in workflow_command(layout,['workflow','--help'],())
+    except (OSError,ValueError,KeyError,IndexError,subprocess.SubprocessError): return False
+
+def workflow_command(layout,args,fds):
+    import selectors
+    acct=pwd.getpwnam(layout[2]); drop=os.geteuid()==0
+    if not drop and os.geteuid()!=acct.pw_uid: raise ValueError('cannot run as service user')
+    script="import sys; sys.path.insert(0, '/opt/proctor'); from proctor.cli import main; main()"
+    proc=subprocess.Popen(['/usr/bin/python3','-I','-c',script,*args],cwd='/',stdin=subprocess.DEVNULL,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,pass_fds=fds,start_new_session=True,env={'HOME':acct.pw_dir,'USER':acct.pw_name,'PATH':'/usr/bin:/bin','LC_ALL':'C.UTF-8'},user=acct.pw_uid if drop else None,group=acct.pw_gid if drop else None,extra_groups=[] if drop else None)
+    data=bytearray(); deadline=time.monotonic()+8
+    try:
+        with selectors.DefaultSelector() as selector:
+            selector.register(proc.stdout,selectors.EVENT_READ)
+            while True:
+                remaining=deadline-time.monotonic()
+                if remaining<=0 or not selector.select(remaining): raise ValueError('inspection timed out')
+                chunk=os.read(proc.stdout.fileno(),65536)
+                if not chunk: break
+                data.extend(chunk)
+                if len(data)>262144: raise ValueError('inspection output too large')
+        if proc.wait(timeout=max(0.01,deadline-time.monotonic())): raise ValueError('inspection failed')
+        return bytes(data)
+    finally:
+        import signal
+        try: os.killpg(proc.pid,signal.SIGKILL)
+        except ProcessLookupError: pass
+        proc.wait()
+        proc.stdout.close()
+
+def workflow_status(fd,layout):
+    return workflow_command(layout,['--json','workflow','status',f'/proc/self/fd/{fd}'],(fd,))
+
+def workflow_item(project,ident,fd,layout):
+    raw=os.read(fd,131073)
+    if len(raw)>131072: raise ValueError('definition too large')
+    def unique(pairs):
+        out={}
+        for k,v in pairs:
+            if k in out: raise ValueError('duplicate JSON key')
+            out[k]=v
+        return out
+    definition=json.loads(raw,object_pairs_hook=unique)
+    digest=hashlib.sha256(json.dumps(definition,sort_keys=True,separators=(',',':'),ensure_ascii=True).encode()).hexdigest()
+    os.lseek(fd,0,os.SEEK_SET)
+    data=json.loads(workflow_status(fd,layout))
+    if not isinstance(data,dict) or data.get('project')!=project or data.get('definition_sha256')!=digest: raise ValueError('inspection mismatch')
+    entries=data.get('nodes')
+    if not isinstance(entries,list) or not 1<=len(entries)<=32: raise ValueError('invalid nodes')
+    nodes=[]; seen=set()
+    for n in entries:
+        if not isinstance(n,dict): raise ValueError('invalid node')
+        ident_node=n.get('id'); role=n.get('role'); deps=n.get('depends_on'); eligibility=n.get('eligibility'); job=n.get('job')
+        if not isinstance(ident_node,str) or not WORKFLOW_ID.fullmatch(ident_node) or ident_node in seen or not isinstance(role,str) or not WORKFLOW_ID.fullmatch(role) or not isinstance(deps,list) or len(deps)>32 or any(not isinstance(d,str) or not WORKFLOW_ID.fullmatch(d) for d in deps) or eligibility not in ('eligible','blocked','submitted'): raise ValueError('invalid node')
+        seen.add(ident_node); job_id=job.get('id') if isinstance(job,dict) else None
+        if job_id is not None and (not isinstance(job_id,str) or not re.fullmatch(r'[A-Za-z0-9_-]{1,96}',job_id,re.ASCII)): raise ValueError('invalid job')
+        reason=n.get('reason')
+        if reason is not None and not isinstance(reason,str): raise ValueError('invalid reason')
+        nodes.append(dict(id=ident_node,role=role,depends_on=deps,eligibility=eligibility,reason=clean_message(reason[:500]) if reason else None,job_id=job_id))
+    return dict(project=project,id=ident,title=ident,definition_sha256=digest,nodes=nodes)
+
+@router.get('/workflows')
+def workflows(instance: str):
+    path,inst=pinned(instance); layout=installation(path,inst)
+    if (path == Path('/var/lib/swe-pilot/db/swe.db') and inst.get('unit') == 'swe-supervisor.service'
+            and inst.get('status') == 'running' and layout and layout[0] == Path('/etc/swe-pilot')):
+        result=legacy_workflows.inspect_registered()
+        pinned(instance)
+        return result
+    if not workflow_runtime(path,inst,layout):
+        return dict(supported=False,reason='Cannot verify the active supervisor and its matching workflow CLI.',workflows=[],can_advance=False)
+    items=[]; attempts=0
+    try:
+        with closing_fd(workflow_root(layout[0]/'projects')) as root:
+            for project in workflow_entries(root,128):
+                if not PROJECT.fullmatch(project): continue
+                try:
+                    with closing_fd(workflow_open(root,project,True)) as p:
+                        with closing_fd(workflow_open(p,'project.toml')) as config:
+                            cfg=os.read(config,256001)
+                            if len(cfg)>256000 or tomllib.loads(cfg.decode()).get('id')!=project: continue
+                        try: directory=workflow_open(p,'workflows',True)
+                        except FileNotFoundError: continue
+                        with closing_fd(directory) as d:
+                            for name in workflow_entries(d,32):
+                                if not name.endswith('.json') or not WORKFLOW_ID.fullmatch(name[:-5]): continue
+                                attempts+=1
+                                if attempts>16: raise OverflowError('workflow limit')
+                                try:
+                                    with closing_fd(workflow_open(d,name)) as fd: item=workflow_item(project,name[:-5],fd,layout)
+                                except (OSError,ValueError,TypeError,KeyError,UnicodeError,RecursionError,subprocess.SubprocessError): continue
+                                items.append(item)
+                                if len(items)>16 or sum(len(i['nodes']) for i in items)>128: raise OverflowError('workflow limit')
+                except (OSError,ValueError,UnicodeError): continue
+        pinned(instance)
+        return dict(supported=True,reason='Dependency eligibility only; admission is disabled because immutable CLI admission cannot be proven.',workflows=items,can_advance=False)
+    except (OSError,ValueError,UnicodeError,OverflowError):
+        return dict(supported=False,reason='Workflow registration directory unavailable or exceeds limits.',workflows=[],can_advance=False)
 
 @router.get('/console')
 def console():

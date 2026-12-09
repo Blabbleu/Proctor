@@ -728,6 +728,8 @@ const ID = "proctor-office",
 
 .pc-project-config{padding:22px;margin:18px 0 24px;background:var(--card,var(--sheet));border:1px solid var(--line);border-radius:10px;box-shadow:0 4px 14px #0001}.pc-project-config h2{margin:4px 0}.pc-project-config dd{overflow-wrap:anywhere}
 
+.pc-workflows{min-width:0;overflow-wrap:anywhere}.pc-workflows .pc-actions{justify-content:space-between;flex-wrap:wrap}.pc-workflow,.pc-demo{margin:14px 0;padding:18px}.pc-workflow-node{border-top:1px solid var(--line);padding:14px 0}.pc-workflow-node p{margin:6px 0}.pc-workflows dialog{box-sizing:border-box;max-width:min(520px,calc(100vw - 32px));color:var(--ink);background:var(--card,var(--sheet));overflow-wrap:anywhere}.pc-workflows dialog::backdrop{background:#0009}
+
 .pc-loading{min-height:200px;padding:20px;border:1px solid var(--line);border-radius:10px;color:var(--soft);background:var(--card,var(--sheet))}.pc-loading i{display:block;height:20px;margin:14px 0;background:var(--line);border-radius:4px;opacity:.45}.pc-loading i:nth-child(2){width:75%}.pc-loading i:nth-child(3){width:45%}.pc-stale{display:inline-block;color:var(--ink);border:1px solid var(--line);border-radius:99px;padding:3px 8px}.pc-tab-content{display:inline-flex;align-items:center;gap:7px}.pc-tab-count{border-radius:99px;background:var(--tint);padding:1px 6px;font-size:11px;font-variant-numeric:tabular-nums}
 
 /* The review brief reads like a document, not a log. */
@@ -2425,8 +2427,8 @@ function Workspace({ ctx, connection, profile, rest, q }) {
       h(
         "nav",
         { className: "pc-nav pc-tabs", role: "tablist", "aria-label": "Proctor sections" },
-        ...["Runs", "Approvals", "Projects", "Usage", "Signal House"].map((t, index, tabs) =>
-          btn(h('span',{className:'pc-tab-content'},h('svg',{viewBox:'0 0 16 16',width:15,height:15,'aria-hidden':true,fill:'none',stroke:'currentColor',strokeWidth:1.5},h('path',{d:['M2 3h12v3H2z M2 9h12v4H2z','M3 2h10v12H3z M5 6l2 2 4-4','M2 4h5l2 2h5v7H2z','M2 13h12 M4 11V7 M8 11V3 M12 11V5','M2 8l6-5 6 5v6H2z'][index]})),t, (t==='Runs' || t==='Approvals') && h('span',{'aria-hidden':true,className:'pc-tab-count'},t==='Runs'?projects.reduce((n,p)=>n+activeStates.reduce((s,k)=>s+(p.states?.[k]||0),0),0):(approvalCount.isError||!approvalCount.data?'—':approvalCount.data.counts?.pending??0))), () => nav(t), { key: t, 'aria-label':t, role: "tab", "aria-selected": t === tab, tabIndex: t === tab ? 0 : -1,
+        ...["Runs", "Approvals", "Projects", "Usage", "Workflows", "Signal House"].map((t, index, tabs) =>
+          btn(h('span',{className:'pc-tab-content'},h('svg',{viewBox:'0 0 16 16',width:15,height:15,'aria-hidden':true,fill:'none',stroke:'currentColor',strokeWidth:1.5},h('path',{d:['M2 3h12v3H2z M2 9h12v4H2z','M3 2h10v12H3z M5 6l2 2 4-4','M2 4h5l2 2h5v7H2z','M2 13h12 M4 11V7 M8 11V3 M12 11V5','M2 4h4v4H2z M10 8h4v4h-4z M6 6h3v4h1','M2 8l6-5 6 5v6H2z'][index]})),t, (t==='Runs' || t==='Approvals') && h('span',{'aria-hidden':true,className:'pc-tab-count'},t==='Runs'?projects.reduce((n,p)=>n+activeStates.reduce((s,k)=>s+(p.states?.[k]||0),0),0):(approvalCount.isError||!approvalCount.data?'—':approvalCount.data.counts?.pending??0))), () => nav(t), { key: t, 'aria-label':t, role: "tab", "aria-selected": t === tab, tabIndex: t === tab ? 0 : -1,
             onKeyDown: (e) => {
               if (!['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(e.key)) return;
               e.preventDefault();
@@ -2439,6 +2441,8 @@ function Workspace({ ctx, connection, profile, rest, q }) {
       ),
       tab === "Signal House"
         ? h(Office, { ctx, connection, profile })
+        : tab === "Workflows"
+          ? h('div',{className:'pc-content'},h(WorkflowsView,{key:scope.join('/'),rest,inst,scope,online:!!data && !q.isError}))
         : !data
           ? q.isError ? h('div',{className:'pc-note',role:'alert'}, readDiagnostic(q.error,profile),' ',btn('Retry console',()=>q.refetch()))
             : connection == null ? h('p',{role:'status'},'Connect to a gateway to view Proctor.')
@@ -2489,6 +2493,38 @@ function Workspace({ ctx, connection, profile, rest, q }) {
               h(ConsoleRail, {rest, scope, inst, projects, online:!q.isError}),
             ),
     ),
+  );
+}
+
+function WorkflowsView({rest, inst, scope, online}) {
+  const enabled = online && !!inst && inst.key !== 'none';
+  const q = useQuery({queryKey:[ID,'workflows',...scope], enabled,
+    queryFn:async()=>{
+      const result=await rest('/workflows?'+new URLSearchParams({instance:inst.key}));
+      if (Number(result?.status || result?.statusCode) >= 400) throw Object.assign(Error('HTTP '+(result.status || result.statusCode)),{status:result.status || result.statusCode});
+      if (typeof result?.supported !== 'boolean' || !Array.isArray(result.workflows)) throw Error('Unexpected workflows response');
+      return result;
+    },retry:false,networkMode:'always'});
+  const errorText=String(q.error?.message || q.error || '');
+  const notFound=Number(q.error?.status || q.error?.statusCode || q.error?.response?.status)===404 || /\b404\b/.test(errorText);
+  return h('section',{className:'pc-workflows'},
+    h('div',{className:'pc-actions'},h('h2',null,'Workflows'),btn('Refresh workflows',()=>q.refetch(),{disabled:!enabled || q.isFetching})),
+    !enabled && h('p',{role:'status'},'Connect to a readable supervisor ledger to inspect workflows.'),
+    enabled && q.isLoading && h('p',{role:'status'},'Loading workflows…'),
+    q.isError && h('p',{role:'alert'},notFound ? 'Workflows are unavailable on this gateway. A backend upgrade is needed.' : 'Workflow read failed. Refresh and check the gateway connection.'),
+    !q.isError && q.data?.supported === false && h('p',{role:'status'},'Workflows unsupported. '+(q.data.reason || 'A backend upgrade may be needed.')),
+    !q.isError && q.data?.supported === true && h('div',null,
+      h('p',{className:'pc-note'},'Read-only: workflow advance is not enabled.'),
+      q.data.mode && h('p',null,'Mode: ',q.data.mode),
+      q.data.reason && h('p',null,q.data.reason),
+      !q.data.workflows.length && h('p',null,'No workflows found.'),
+      ...q.data.workflows.map((w,i)=>h('article',{className:'pc-panel pc-workflow',key:w.project+'/'+w.id+'/'+i},
+        h('h3',null,w.title || w.id),h('p',null,'Project: ',w.project,' · Workflow: ',w.id),
+        ...(Array.isArray(w.nodes)?w.nodes:[]).map((n,j)=>h('div',{className:'pc-workflow-node',key:n.id+'/'+j},
+          h('strong',null,n.id), ' · ', label(n.eligibility), ' · ', label(n.role),
+          h('p',null,'Dependencies: ',Array.isArray(n.depends_on) && n.depends_on.length ? n.depends_on.join(', ') : 'None'),
+          n.reason && h('p',null,n.reason), n.job_id && h('p',null,'Job: ',n.job_id)
+        )))))
   );
 }
 
@@ -3125,7 +3161,7 @@ function Page({ ctx }) {
 export default {
   id: ID,
   name: "Proctor",
-  version: "1.2.1",
+  version: "1.3.0",
   register(ctx) {
     ctx.register({
       id: "page",

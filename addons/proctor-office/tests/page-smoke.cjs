@@ -68,10 +68,14 @@ async function main() {
     let online = true;
     const preview=process.env.BRIEF_PREVIEW_JSON?JSON.parse(fs.readFileSync(process.env.BRIEF_PREVIEW_JSON,'utf8')):null;
     let submitted=0,cancelled=0,consoleDenied=false, decided=false;
+    let workflowMode='404', workflowPosts=[], workflowReads=0;
+    const workflow = {project:'app',id:'release',title:'Release workflow',definition_sha256:'a'.repeat(64),nodes:[{id:'build',role:'frontend',depends_on:[],eligibility:'eligible',reason:'',job_id:null},{id:'ship',role:'reviewer',depends_on:['build'],eligibility:'blocked',reason:'Waiting for build',job_id:null}]};
     await page.exposeFunction("read", (p,o) => {
       if(consoleDenied && p==="/console") throw Error("HTTP 403 forbidden [private diagnostic detail]");
       if(online && p==="/console")return {instance:data.instance,ticket:"fixture-control",controls:true,states:{implementing:1},projects:[{id:"app",name:"Fixture project",roles:["frontend"],total:1,states:{implementing:1},registered:true,enabled:true,checks:["unit"],requests:1,cost_usd:0.125}]};
       if(online && p.startsWith('/approvals?')){const group=new URL(p,'https://t.invalid').searchParams.get('group');if(group==='other')return {counts:{other:1},rows:[{card_id:'unverified',project:'app',aid:'A8',digest:'b'.repeat(64),title:'Unverified fixture',body:'No receipt',state:'consumed',action:null,updated_at:1}],can_decide:false};return {counts:{pending:+!decided,approved:+decided},rows:(group===(decided?'approved':'pending'))?[{card_id:'c1',project:'app',aid:'A7',digest:'a'.repeat(64),title:'Owner fixture',body:'## A7 — Owner fixture\n- **What:** Accept **only this candidate** after `node --test`.\n- **Why:** The baseline failed; the candidate passed.\n- **Risk:** Keep the existing checks. Do not merge.\n- **Asked:** 2026-12-07T23:42:12Z',cands:JSON.stringify([['j1207-835cba','03d15e5b0a70ee24940a34c62e11192c9b9288ad']]),state:decided?'consumed':'open',action:decided?'approve':null,updated_at:1,...(preview||{})}]:[],can_decide:true,ticket:'owner-only'};}
+      if(online && p.startsWith('/workflows?')) {workflowReads++; assert.equal(new URL(p,'https://t.invalid').searchParams.get('instance'),'test-store'); if(workflowMode==='404') throw Error('HTTP 404 not found'); if(workflowMode==='unsupported') return {supported:false,reason:'Gateway too old',can_advance:false,workflows:[]}; return {supported:true,mode:'plan-only',reason:'Plan-only: legacy workflow admission is unsupported.',can_advance:workflowMode==='enabled',workflows:workflowMode==='empty'?[]:[{...workflow,nodes:workflow.nodes.map(n=>({...n,eligibility:'plan-only',reason:'Admission unsupported'}))}]}; }
+      if(online && p==='/workflows/advance') {workflowPosts.push(o.body); assert.equal(o.method,'POST'); if(workflowMode==='error') throw Error('HTTP 409 conflict'); return {ok:true};}
       if(online && p==='/approvals/decide'){assert.equal(o.method,'POST');assert.equal(o.body.ticket,'owner-only');assert.equal(o.body.card,'c1');assert.equal(o.body.decision,'approve');decided=true;return {recorded:true,card:'c1',decision:'approve'};}
       if(online && p.startsWith("/runs?")) return {rows:[{...fixtureJob,project:"app"}],next:null};
       if(online && p==="/actions/submit") {assert.equal(o.method,"POST");assert.equal(o.body.project,"app");assert.equal(o.body.ticket,"fixture-control");submitted++;return {id:"j1207-123abc",state:"queued"};}
@@ -121,6 +125,23 @@ async function main() {
     await page.addScriptTag({ content: built.outputFiles[0].text });
     await page.evaluate(()=>{ const original=CanvasRenderingContext2D.prototype.fillRect; window.testCanvasPaints=0; CanvasRenderingContext2D.prototype.fillRect=function(...args){if(this.canvas.classList.contains('po-world')) window.testCanvasPaints++; return original.apply(this,args)}; });
     await page.getByRole("heading",{name:"Proctor"}).waitFor({timeout:2500});
+    await page.getByRole('tab',{name:'Workflows',exact:true}).click({timeout:3000});
+    await page.getByText(/backend upgrade/i).waitFor();
+    assert.equal(workflowPosts.length,0);
+    workflowMode='unsupported'; await page.getByRole('button',{name:'Refresh workflows'}).click(); await page.getByText(/Gateway too old/).waitFor();
+    workflowMode='empty'; await page.getByRole('button',{name:'Refresh workflows'}).click();
+    await page.getByText('Plan-only: legacy workflow admission is unsupported.').waitFor();
+    await page.getByText('No workflows found.').waitFor();
+    assert.equal(await page.getByRole('button',{name:/^Advance/}).count(),0);
+    workflowMode='enabled'; await page.getByRole('button',{name:'Refresh workflows'}).click();
+    await page.getByText('Release workflow').waitFor();
+    assert.ok((await page.locator('main').innerText()).includes('frontend'));
+    assert.ok((await page.locator('main').innerText()).includes('plan-only'));
+    assert.equal(await page.getByRole('button',{name:/^Advance/}).count(),0);
+    assert.equal(workflowPosts.length,0);
+    await page.setViewportSize({width:390,height:844});
+    assert.ok(await page.locator('.pc-content').evaluate(el=>el.scrollWidth<=el.clientWidth+1));
+    await page.setViewportSize({width:930,height:790});
     await page.getByRole('tab',{name:'Runs',exact:true}).focus();
     await page.keyboard.press('ArrowRight');
     assert.equal(await page.getByRole('tab',{name:'Approvals',exact:true}).getAttribute('aria-selected'), 'true');
