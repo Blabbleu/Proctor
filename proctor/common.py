@@ -6,6 +6,7 @@ import json
 import os
 import re
 import secrets
+import stat
 import time
 import tomllib
 from pathlib import Path
@@ -305,23 +306,66 @@ def dumps(o) -> str:
     return json.dumps(o, sort_keys=True, default=str)
 
 
+def read_regular_bytes(path: Path, max_bytes: int, *, tail: bool = False) -> bytes:
+    """Read a single-link regular file via no-follow component walks, bounded by actual bytes.
+
+    Raises OSError for absent, invalid or unreadable inputs. The caller must trust
+    the starting root/current directory and any destination used for archival.
+    """
+    path = Path(path)
+    parts = path.parts
+    if not parts or '..' in parts or max_bytes < 0:
+        raise OSError("invalid output path or size limit")
+    flags = os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW | os.O_NONBLOCK
+    directory = os.open('/' if path.is_absolute() else '.', flags | os.O_DIRECTORY)
+    try:
+        names = parts[1:] if path.is_absolute() else parts
+        if not names:
+            raise OSError("output path has no file name")
+        for component in names[:-1]:
+            child = os.open(component, flags | os.O_DIRECTORY, dir_fd=directory)
+            os.close(directory)
+            directory = child
+        fd = os.open(names[-1], flags, dir_fd=directory)
+        try:
+            info = os.fstat(fd)
+            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                raise OSError("output is not a single-link regular file")
+            if not tail and info.st_size > max_bytes:
+                raise OSError("output exceeds size limit")
+            if tail:
+                os.lseek(fd, max(0, info.st_size - max_bytes), os.SEEK_SET)
+            chunks = []
+            remaining = max_bytes
+            while remaining:
+                chunk = os.read(fd, min(65536, remaining))
+                if not chunk:
+                    break
+                chunks.append(chunk)
+                remaining -= len(chunk)
+            data = b''.join(chunks)
+            final = os.fstat(fd)
+            if (final.st_nlink != 1 or final.st_size != info.st_size
+                    or final.st_mtime_ns != info.st_mtime_ns
+                    or final.st_ctime_ns != info.st_ctime_ns):
+                raise OSError("output changed or exceeds size limit")
+            return data
+        finally:
+            os.close(fd)
+    finally:
+        os.close(directory)
+
+
 def tail_text(path: Path, max_bytes: int = 4000) -> str:
     try:
-        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+        return read_regular_bytes(path, max_bytes, tail=True).decode("utf-8", "replace")
     except OSError:
         return ""
-    with os.fdopen(fd, "rb") as fh:
-        fh.seek(0, os.SEEK_END)
-        size = fh.tell()
-        fh.seek(max(0, size - max_bytes))
-        return fh.read().decode("utf-8", "replace")
 
 
 def read_small(path: Path, max_bytes: int = 1_000_000) -> str | None:
-    """Read a possibly-untrusted file without following symlinks."""
+    """Read a bounded regular file, or return None if it is unavailable."""
     try:
-        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+        return read_regular_bytes(path, max_bytes).decode("utf-8", "replace")
     except OSError:
         return None
-    with os.fdopen(fd, "rb") as fh:
-        return fh.read(max_bytes).decode("utf-8", "replace")
