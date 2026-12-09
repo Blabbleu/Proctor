@@ -20,6 +20,19 @@ The intended path is CLI submission → supervisor tick → broker sync → runn
 
 The broker's request loop is exercised for local sync, but its HTTP gateway and provider credential resolver are not started. Image builds fetch public dependencies; worker and check containers use the supervisor's `network=none`. The host is trusted and the test does not prove isolation against adversarial code, firewall correctness, service installation, planner integration, network restrictions outside those containers, or behavior on an existing installation.
 
+## View the verified worker receipt in Hermes
+
+Install [the Hermes plugin](https://github.com/Blabbleu/hermes-proctor) in the intended Linux Hermes profile. As its ordinary user, set `HERMES_HOME` to that profile's home and `RECEIPT` to the verified file transferred from the disposable host. Start with a fresh profile or back up a previous receipt before replacing it. Transfer only this small JSON file, not the ledger, Docker socket or credentials.
+
+```sh
+hermes plugins install Blabbleu/hermes-proctor --enable
+install -d -m 700 -- "${HERMES_HOME:?}/plugin-data/proctor"
+install -m 600 -- "${RECEIPT:?}" "$HERMES_HOME/plugin-data/proctor/receipt.json"
+hermes proctor status
+```
+
+Check that the displayed job ID, candidate commit and `sample` result match the operator's receipt. This is a local receipt viewer, not a live connection or a signature. The CI workflow compares the complete status payload against the receipt from the same supervisor run. OpenClaw integration is not verified by this test.
+
 ## Ordinary-user local fixture
 
 Linux, Python 3.11+, Git and Bash are sufficient:

@@ -8,6 +8,14 @@ from proctor import db
 
 
 class HostedReceiptTest(unittest.TestCase):
+    def test_unidentified_containers_cannot_be_removed(self):
+        from unittest.mock import Mock
+        from examples.hosted_first_run import cleanup_containers
+        commands = Mock(return_value=subprocess.CompletedProcess([], 0, stdout='other-id\n'))
+        with self.assertRaisesRegex(RuntimeError, 'unidentified'):
+            cleanup_containers(None, commands)
+        self.assertEqual([call.args[0][1] for call in commands.call_args_list], ['ps'])
+
     def test_unsafe_workspace_is_preserved_not_recursively_deleted(self):
         from examples.hosted_first_run import ProtectedTemporaryDirectory
         import shutil

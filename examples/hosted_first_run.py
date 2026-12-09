@@ -47,6 +47,24 @@ def prepare_homes(root, uid, gid):
     return service, broker
 
 
+def cleanup_containers(jid, run=subprocess.run):
+    if jid is not None and not re.fullmatch(r'j[0-9]{4}-[0-9a-f]{6}', jid):
+        raise RuntimeError('invalid job identity; retaining workspace')
+    selector = f'label=proctor.job={jid}' if jid else 'label=proctor.job'
+
+    def containers():
+        return run(['docker', 'ps', '-aq', '--filter', selector], check=True,
+                   capture_output=True, text=True, timeout=20).stdout.split()
+
+    remaining = containers()
+    if remaining and not jid:
+        raise RuntimeError('unidentified job containers remain; retaining workspace')
+    if remaining:
+        run(['docker', 'rm', '-f', *remaining], check=True, timeout=60, stdout=subprocess.DEVNULL)
+    if containers():
+        raise RuntimeError('job containers remain; refusing root workspace cleanup')
+
+
 def cleanup_accounts(created, cmd):
     for operation in reversed(created):
         if operation[0] == 'groupdel':
@@ -260,14 +278,7 @@ claude_binary = "/bin/false"
                 log.close()
                 broker_log.close()
         finally:
-            selector = f'label=proctor.job={jid}' if jid else 'label=proctor.job'
-            def containers():
-                return subprocess.run(['docker', 'ps', '-aq', '--filter', selector], check=True, capture_output=True, text=True, timeout=20).stdout.split()
-            remaining = containers()
-            if remaining:
-                subprocess.run(['docker', 'rm', '-f', *remaining], check=True, timeout=60, stdout=subprocess.DEVNULL)
-            if containers():
-                raise RuntimeError('job containers remain; refusing root workspace cleanup')
+            cleanup_containers(jid)
             cleanup_accounts(created, cmd)
             workspace.safe = True
     # Exclusive create occurs only after all evidence gates and cleanup succeed.

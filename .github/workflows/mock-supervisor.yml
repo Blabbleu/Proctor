@@ -23,3 +23,20 @@ jobs:
             --i-understand-this-host-is-disposable \
             --receipt "$RUNNER_TEMP/proctor-sample-receipt.json"
           cat "$RUNNER_TEMP/proctor-sample-receipt.json"
+      - name: Read this worker's receipt from a fresh Hermes profile
+        env:
+          HERMES_PIN: 2e0157dd930767521e3f9ed1a7f61a7b59a0576d # v1.0.0
+          PLUGIN_PIN: ac343efdfa2a686194c8ef71906d7eda7fb2d4e9
+        run: |
+          set -euo pipefail
+          export HERMES_HOME="$RUNNER_TEMP/hermes-first-run" PATH="$HOME/.local/bin:$PATH"
+          curl -fsSL "https://raw.githubusercontent.com/NousResearch/hermes-agent/$HERMES_PIN/scripts/install.sh" -o "$RUNNER_TEMP/install-hermes.sh"
+          bash "$RUNNER_TEMP/install-hermes.sh" --commit "$HERMES_PIN" --non-interactive --no-gateway-service --skip-browser --skip-computer-use
+          hermes plugins install Blabbleu/hermes-proctor --ref "$PLUGIN_PIN" --enable
+          if hermes proctor status; then echo 'Unexpected existing receipt' >&2; exit 1; fi
+          install -d -m 700 "$HERMES_HOME/plugin-data/proctor"
+          install -m 600 "$RUNNER_TEMP/proctor-sample-receipt.json" "$HERMES_HOME/plugin-data/proctor/receipt.json"
+          hermes proctor status | tee "$RUNNER_TEMP/proctor-status.txt"
+          jq -cS . "$RUNNER_TEMP/proctor-sample-receipt.json" > "$RUNNER_TEMP/expected.json"
+          tail -n 1 "$RUNNER_TEMP/proctor-status.txt" | jq -cS . > "$RUNNER_TEMP/observed.json"
+          cmp "$RUNNER_TEMP/expected.json" "$RUNNER_TEMP/observed.json"

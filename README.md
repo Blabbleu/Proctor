@@ -19,6 +19,15 @@ The interesting work is in the control plane:
 - **Explicit autonomy:** project-scoped task caps, review capacity, role path restrictions, merge policies, and owner approvals.
 - **Recoverability:** container reattachment, stale-attempt rejection, infrastructure retry limits, and best-effort preservation of partial patches.
 
+## Try it in Hermes (Linux)
+
+```sh
+hermes plugins install Blabbleu/hermes-proctor --enable
+hermes proctor demo
+```
+
+This runs a fixed local sample and checks its Git commit; it does **not** install a worker service. To try the actual Docker worker and view its result in Hermes without a model account, see the [disposable-host first run](docs/first-run.md). [Proctor Office](addons/proctor-office/README.md) is the separate Desktop interface. Neither plugin silently enables scheduling, pushes, or merges.
+
 ## Try it without credentials
 
 Linux, Python 3.11+, and Git are sufficient for the offline development path. No third-party Python runtime dependencies are required.
