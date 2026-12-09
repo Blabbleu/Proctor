@@ -1,14 +1,30 @@
 # Proctor for Hermes Desktop
 
-One sidebar entry, **Proctor**, with five views:
+One sidebar entry, **Proctor**, with six views:
 
 - **Runs:** searchable full history, project and state filters, keyset pagination, run goals and acceptance criteria, branch/commit identity, role, harness, worker attempts, supervisor checks, paginated logs, per-model worker/review requests and estimated cost.
 - **Approvals:** Needs approval, Approved work (confirmed owner receipts), and Other history. Each card includes its project, scope and referenced job candidates. Desktop and Discord share the same receipt; neither merges a job. On the default profile with the matching swe-discord-approvals integration, a root-owned, non-group/world-writable `/etc/swe-pilot/desktop-approval-owner` containing the exact verified Basic dashboard user ID allows only that account to record decisions. No other run controls are enabled by this marker. Treat shared sign-in credentials as shared authority; leave unbound on a shared account. Text decisions without a confirmed card receipt are not inferred as approvals.
 - **Projects:** includes registered projects with no jobs, plus ledger-only historical projects. Pick a project to see its configured checks, roles, default routing and runs. A configured model is not evidence of which model a particular run used.
 - **Usage:** recorded gateway requests and list-price estimates per project, not an invoice. Missing usage is unknown, not zero dollars.
+- **Workflows:** inspect trusted registered DAGs. This view is read-only; it cannot advance a node or submit jobs. On legacy swe-pilot every node is **plan-only**, with no associated job, because authenticated job-to-node receipts are unavailable; dependencies are not enforced. On a verified compatible Proctor runtime it reports dependency status, not permission or capacity to run.
 - **Signal House:** the furnished pixel office, including its separate, read-only demo. Workers represent active job phases, not private transcripts. A ready-for-review state does not imply an unmerged branch or a pending approval.
 
 The unified package keeps the `proctor-office` ID and `/proctor-office` route so an existing installation upgrades in place. Install `plugin.yaml`, `__init__.py`, `dashboard/` and `desktop/plugin.js` under `$HERMES_HOME/plugins/proctor-office/` on the gateway; enable with `hermes plugins enable proctor-office --no-allow-tool-override`. On a separate Desktop machine install the Desktop-only release from [Blabbleu/proctor-office](https://github.com/Blabbleu/proctor-office) via **Capabilities → Plugins → Install from Git → Desktop**. Updating the gateway does not replace the PC’s local renderer. No new port or supervisor restart.
+
+## Trusted workflow registration
+
+The Workflows tab reads operator-provided JSON definitions from the selected running installation's default registry: `/etc/proctor/projects/<project>/workflows/<name>.json` or, for legacy, `/etc/swe-pilot/projects/<project>/workflows/<name>.json`. Register a plan only with the operator's authorization; nothing here submits work. The project must already have a matching `project.toml` and role. Registration and all ancestors must be root-owned and not group/world writable, without symlinks; definition files must be regular single-link files. The gateway must have read access. The legacy reader fails closed rather than returning a partial inventory for invalid, unreadable or oversized registrations. It validates the project ID, role membership and static DAG; it does not fully validate the project configuration. It does not infer that an unlinked job does or does not exist. Changes during a read are not an atomic registry snapshot; refresh after an operator edit.
+
+**Template only — not active work:** Replace the project and role with registered values if separately authorized. Do not install a sample solely to populate the UI.
+
+```json
+{"project":"example","nodes":[
+  {"id":"inspect","role":"backend","title":"Inspect example","goal":"Inspect a disposable example fixture only.","accept":["Record the example observations"],"depends_on":[]},
+  {"id":"report","role":"backend","title":"Summarize example","goal":"Summarize the disposable fixture observations.","accept":["Describe the fixture observations"],"depends_on":["inspect"]}
+]}
+```
+
+The legacy view allows at most 128 project entries, 32 workflow entries per project, 16 definitions and 128 total nodes; each definition is at most 128 KiB and 32 nodes. It never invokes the legacy CLI or opens its ledger for this view. A full runtime workflow backport would need authenticated receipts, admission, recovery and enforcement and is not included.
 
 ## Operator controls
 

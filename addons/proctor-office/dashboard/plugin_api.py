@@ -16,6 +16,14 @@ import sqlite3
 import time
 from contextlib import closing
 from pathlib import Path
+import importlib.util
+
+# Dashboard hosts load this file both as a package and directly by path.
+_legacy_spec = importlib.util.spec_from_file_location('proctor_office_legacy_workflows', Path(__file__).with_name('legacy_workflows.py'))
+if _legacy_spec is None or _legacy_spec.loader is None:
+    raise ImportError('Legacy workflow inspection module unavailable')
+legacy_workflows = importlib.util.module_from_spec(_legacy_spec)
+_legacy_spec.loader.exec_module(legacy_workflows)
 
 from fastapi import APIRouter, HTTPException, Query
 
@@ -340,6 +348,11 @@ def workflow_item(project,ident,fd,layout):
 @router.get('/workflows')
 def workflows(instance: str):
     path,inst=pinned(instance); layout=installation(path,inst)
+    if (path == Path('/var/lib/swe-pilot/db/swe.db') and inst.get('unit') == 'swe-supervisor.service'
+            and inst.get('status') == 'running' and layout and layout[0] == Path('/etc/swe-pilot')):
+        result=legacy_workflows.inspect_registered()
+        pinned(instance)
+        return result
     if not workflow_runtime(path,inst,layout):
         return dict(supported=False,reason='Cannot verify the active supervisor and its matching workflow CLI.',workflows=[],can_advance=False)
     items=[]; attempts=0

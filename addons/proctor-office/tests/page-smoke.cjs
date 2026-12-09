@@ -74,7 +74,7 @@ async function main() {
       if(consoleDenied && p==="/console") throw Error("HTTP 403 forbidden [private diagnostic detail]");
       if(online && p==="/console")return {instance:data.instance,ticket:"fixture-control",controls:true,states:{implementing:1},projects:[{id:"app",name:"Fixture project",roles:["frontend"],total:1,states:{implementing:1},registered:true,enabled:true,checks:["unit"],requests:1,cost_usd:0.125}]};
       if(online && p.startsWith('/approvals?')){const group=new URL(p,'https://t.invalid').searchParams.get('group');if(group==='other')return {counts:{other:1},rows:[{card_id:'unverified',project:'app',aid:'A8',digest:'b'.repeat(64),title:'Unverified fixture',body:'No receipt',state:'consumed',action:null,updated_at:1}],can_decide:false};return {counts:{pending:+!decided,approved:+decided},rows:(group===(decided?'approved':'pending'))?[{card_id:'c1',project:'app',aid:'A7',digest:'a'.repeat(64),title:'Owner fixture',body:'## A7 — Owner fixture\n- **What:** Accept **only this candidate** after `node --test`.\n- **Why:** The baseline failed; the candidate passed.\n- **Risk:** Keep the existing checks. Do not merge.\n- **Asked:** 2026-12-07T23:42:12Z',cands:JSON.stringify([['j1207-835cba','03d15e5b0a70ee24940a34c62e11192c9b9288ad']]),state:decided?'consumed':'open',action:decided?'approve':null,updated_at:1,...(preview||{})}]:[],can_decide:true,ticket:'owner-only'};}
-      if(online && p.startsWith('/workflows?')) {workflowReads++; assert.equal(new URL(p,'https://t.invalid').searchParams.get('instance'),'test-store'); if(workflowMode==='404') throw Error('HTTP 404 not found'); if(workflowMode==='unsupported') return {supported:false,reason:'Gateway too old',can_advance:false,workflows:[]}; return {supported:true,...(workflowMode==='missing-permission'?{}:{can_advance:workflowMode!=='readonly'}),workflows:[workflowMode==='missing-digest'?{...workflow,definition_sha256:''}:workflow]};}
+      if(online && p.startsWith('/workflows?')) {workflowReads++; assert.equal(new URL(p,'https://t.invalid').searchParams.get('instance'),'test-store'); if(workflowMode==='404') throw Error('HTTP 404 not found'); if(workflowMode==='unsupported') return {supported:false,reason:'Gateway too old',can_advance:false,workflows:[]}; return {supported:true,mode:'plan-only',reason:'Plan-only: legacy workflow admission is unsupported.',can_advance:workflowMode==='enabled',workflows:workflowMode==='empty'?[]:[{...workflow,nodes:workflow.nodes.map(n=>({...n,eligibility:'plan-only',reason:'Admission unsupported'}))}]}; }
       if(online && p==='/workflows/advance') {workflowPosts.push(o.body); assert.equal(o.method,'POST'); if(workflowMode==='error') throw Error('HTTP 409 conflict'); return {ok:true};}
       if(online && p==='/approvals/decide'){assert.equal(o.method,'POST');assert.equal(o.body.ticket,'owner-only');assert.equal(o.body.card,'c1');assert.equal(o.body.decision,'approve');decided=true;return {recorded:true,card:'c1',decision:'approve'};}
       if(online && p.startsWith("/runs?")) return {rows:[{...fixtureJob,project:"app"}],next:null};
@@ -128,34 +128,20 @@ async function main() {
     await page.getByRole('tab',{name:'Workflows',exact:true}).click({timeout:3000});
     await page.getByText(/backend upgrade/i).waitFor();
     assert.equal(workflowPosts.length,0);
-    await page.getByText('hermes proctor swarm-demo',{exact:true}).waitFor();
-    await page.evaluate(()=>Object.defineProperty(navigator,'clipboard',{configurable:true,value:{writeText:async text=>{window.__copied=text}}}));
-    await page.getByRole('button',{name:'Copy demo command'}).click();
-    assert.equal(await page.evaluate(()=>window.__copied),'hermes proctor swarm-demo');
-    await page.getByText(/Run the Proctor swarm demo/).waitFor();
     workflowMode='unsupported'; await page.getByRole('button',{name:'Refresh workflows'}).click(); await page.getByText(/Gateway too old/).waitFor();
-    workflowMode='readonly'; await page.getByRole('button',{name:'Refresh workflows'}).click();
-    await page.getByText('Waiting for build').waitFor();
+    workflowMode='empty'; await page.getByRole('button',{name:'Refresh workflows'}).click();
+    await page.getByText('Plan-only: legacy workflow admission is unsupported.').waitFor();
+    await page.getByText('No workflows found.').waitFor();
     assert.equal(await page.getByRole('button',{name:/^Advance/}).count(),0);
-    assert.ok((await page.locator('main').innerText()).includes('build'));
+    workflowMode='enabled'; await page.getByRole('button',{name:'Refresh workflows'}).click();
+    await page.getByText('Release workflow').waitFor();
+    assert.ok((await page.locator('main').innerText()).includes('frontend'));
+    assert.ok((await page.locator('main').innerText()).includes('plan-only'));
+    assert.equal(await page.getByRole('button',{name:/^Advance/}).count(),0);
+    assert.equal(workflowPosts.length,0);
     await page.setViewportSize({width:390,height:844});
     assert.ok(await page.locator('.pc-content').evaluate(el=>el.scrollWidth<=el.clientWidth+1));
     await page.setViewportSize({width:930,height:790});
-    workflowMode='missing-permission'; await page.getByRole('button',{name:'Refresh workflows'}).click(); await page.waitForTimeout(100); assert.equal(await page.getByRole('button',{name:/^Advance/}).count(),0);
-    workflowMode='missing-digest'; await page.getByRole('button',{name:'Refresh workflows'}).click(); await page.waitForTimeout(100); assert.equal(await page.getByRole('button',{name:/^Advance/}).count(),0);
-    workflowMode='enabled'; await page.getByRole('button',{name:'Refresh workflows'}).click();
-    await page.getByRole('button',{name:'Advance build'}).click();
-    assert.equal(workflowPosts.length,0);
-    const confirmWorkflow=page.getByRole('dialog',{name:'Confirm workflow advance'});
-    assert.ok((await confirmWorkflow.innerText()).includes('app')); assert.ok((await confirmWorkflow.innerText()).includes('build'));
-    const readsBefore=workflowReads; await confirmWorkflow.getByRole('button',{name:'Confirm advance'}).click();
-    await page.getByText(/Advance requested/).waitFor();
-    assert.deepEqual(workflowPosts[0],{instance:'test-store',project:'app',id:'release',node:'build',definition_sha256:'a'.repeat(64)});
-    assert.ok(workflowReads>readsBefore);
-    workflowMode='error'; await page.getByRole('button',{name:'Advance build'}).click(); await page.getByRole('button',{name:'Confirm advance'}).click();
-    await page.getByText(/not confirmed/i).waitFor();
-    await page.getByRole('button',{name:'Close'}).click();
-    assert.equal(workflowPosts.length,2);
     await page.getByRole('tab',{name:'Runs',exact:true}).focus();
     await page.keyboard.press('ArrowRight');
     assert.equal(await page.getByRole('tab',{name:'Approvals',exact:true}).getAttribute('aria-selected'), 'true');

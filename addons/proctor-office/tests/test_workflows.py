@@ -127,13 +127,62 @@ class Workflows(unittest.TestCase):
                     self.m.workflow_package_trusted(fd,time.time()+10)
             finally: os.close(fd)
 
-    def test_legacy_and_stale_selection_never_inspects_or_advances(self):
-        with patch.object(self.m, 'discover', return_value=(Path('/var/lib/swe-pilot/db/swe.db'), {'unit':'swe-supervisor.service','status':'running','key':'legacy'})):
-            r = self.client.get('/workflows', params={'instance':'legacy'})
-            self.assertEqual(r.status_code, 200)
-            self.assertFalse(r.json()['supported'])
-            self.assertFalse(r.json()['can_advance'])
-            self.assertEqual(r.json()['workflows'], [])
-            self.assertEqual(self.client.get('/workflows',params={'instance':'other'}).status_code,409)
-            r = self.client.post('/workflows/advance',json={'instance':'legacy','project':'app','id':'a','node':'b','definition_sha256':'0'*64})
-            self.assertIn(r.status_code, (403,404,405))
+    def test_legacy_plan_http_read_only_and_instance_pinning(self):
+        import json, os, sqlite3, tempfile
+        with tempfile.TemporaryDirectory(dir=Path.home()) as tmp:
+            root=Path(tmp); projects=root/'projects'; wf=projects/'example'/'workflows'; wf.mkdir(parents=True)
+            (wf.parent/'project.toml').write_text('id="example"\n[roles.backend]\n')
+            (wf/'plan.json').write_text(json.dumps({'project':'example','nodes':[{'id':'first','role':'backend','title':'Fixture','goal':'A disposable example goal','accept':['Verify the example fixture'],'depends_on':[]}]}))
+            db=root/'swe.db'
+            from contextlib import closing
+            with closing(sqlite3.connect(db)) as conn:
+                conn.execute('CREATE TABLE jobs (id TEXT)'); conn.commit()
+            before=db.read_bytes(); inst={'unit':'swe-supervisor.service','status':'running','key':'legacy'}
+            with patch.object(self.m,'discover',return_value=(Path('/var/lib/swe-pilot/db/swe.db'),inst)), \
+                 patch.object(self.m.legacy_workflows,'_PROJECTS',projects), \
+                 patch.object(self.m.legacy_workflows,'_TRUSTED_UID',os.geteuid()), \
+                 patch.object(self.m.sqlite3,'connect',side_effect=AssertionError('legacy workflow GET must not open a ledger')):
+                r=self.client.get('/workflows',params={'instance':'legacy'}); self.assertEqual(r.status_code,200)
+                result=r.json(); self.assertTrue(result['supported']); self.assertEqual(result['mode'],'plan-only')
+                self.assertFalse(result['can_advance']); self.assertIn('unsupported',result['reason'])
+                node=result['workflows'][0]['nodes'][0]; self.assertEqual(node['role'],'backend'); self.assertEqual(node['eligibility'],'plan-only'); self.assertIsNone(node['job_id'])
+                self.assertEqual(self.client.get('/workflows',params={'instance':'stale'}).status_code,409)
+                self.assertIn(self.client.post('/workflows/advance',json={}).status_code,(404,405))
+                self.assertEqual(before,db.read_bytes())
+                (wf/'plan.json').unlink()
+                empty=self.client.get('/workflows',params={'instance':'legacy'}).json()
+                self.assertTrue(empty['supported']); self.assertEqual(empty['workflows'],[]); self.assertEqual(empty['mode'],'plan-only'); self.assertIn('unsupported',empty['reason'])
+                wf.chmod(0o777)
+                self.assertFalse(self.client.get('/workflows',params={'instance':'legacy'}).json()['supported'])
+
+    def test_packaged_dashboard_loads_by_file_and_package_name(self):
+        import importlib, shutil, sys, tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            package=Path(tmp)/'office_package'; package.mkdir()
+            (package/'__init__.py').write_text('')
+            shutil.copytree(ROOT/'dashboard',package/'dashboard',ignore=shutil.ignore_patterns('__pycache__'))
+            (package/'dashboard/__init__.py').write_text('')
+            path=package/'dashboard/plugin_api.py'
+            spec=importlib.util.spec_from_file_location('standalone_packaged_api',path)
+            module=importlib.util.module_from_spec(spec); spec.loader.exec_module(module)
+            self.assertTrue(callable(module.legacy_workflows.inspect_registered))
+            with patch.object(sys,'path',[tmp]+sys.path):
+                package_api=importlib.import_module('office_package.dashboard.plugin_api')
+                self.assertTrue(callable(package_api.legacy_workflows.inspect_registered))
+            for name in list(sys.modules):
+                if name == 'office_package' or name.startswith('office_package.'):
+                    del sys.modules[name]
+
+    def test_instance_switch_during_legacy_read_is_rejected(self):
+        path=Path('/var/lib/swe-pilot/db/swe.db')
+        old={'unit':'swe-supervisor.service','status':'running','key':'old'}
+        new={'unit':'swe-supervisor.service','status':'running','key':'new'}
+        with patch.object(self.m,'discover',side_effect=[(path,old),(path,new)]), \
+             patch.object(self.m.legacy_workflows,'inspect_registered',return_value={'supported':True,'workflows':[],'can_advance':False}):
+            self.assertEqual(self.client.get('/workflows',params={'instance':'old'}).status_code,409)
+
+    def test_legacy_selection_must_be_running_and_canonical(self):
+        for path,status in [(Path('/var/lib/swe-pilot/db/swe.db'),'stored'),(Path('/tmp/other.db'),'running')]:
+            with self.subTest(path=path,status=status), patch.object(self.m,'discover',return_value=(path,{'unit':'swe-supervisor.service','status':status,'key':'legacy'})), patch.object(self.m.legacy_workflows,'inspect_registered') as inspect:
+                result=self.client.get('/workflows',params={'instance':'legacy'}).json()
+                self.assertFalse(result['supported']); inspect.assert_not_called()

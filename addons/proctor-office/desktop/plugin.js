@@ -2497,9 +2497,6 @@ function Workspace({ ctx, connection, profile, rest, q }) {
 }
 
 function WorkflowsView({rest, inst, scope, online}) {
-  const [selected, select] = useState(null), [busy, setBusy] = useState(false),
-    [message, setMessage] = useState(''), [failure, setFailure] = useState(''), [copied, setCopied] = useState('');
-  const lock = useRef(false), dialog = useRef(null);
   const enabled = online && !!inst && inst.key !== 'none';
   const q = useQuery({queryKey:[ID,'workflows',...scope], enabled,
     queryFn:async()=>{
@@ -2508,53 +2505,26 @@ function WorkflowsView({rest, inst, scope, online}) {
       if (typeof result?.supported !== 'boolean' || !Array.isArray(result.workflows)) throw Error('Unexpected workflows response');
       return result;
     },retry:false,networkMode:'always'});
-  useLayoutEffect(()=>{
-    if (!selected || !dialog.current) return;
-    const previous=document.activeElement, el=dialog.current; el.showModal();
-    return ()=>{el.close(); previous?.focus();};
-  },[selected]);
-  async function advance() {
-    const current = q.data?.workflows?.find(w=>w.project===selected?.project && w.id===selected?.id && w.definition_sha256===selected?.digest);
-    if (!selected || !enabled || q.isError || q.isFetching || q.data?.supported !== true || q.data?.can_advance !== true || !current?.nodes?.some(n=>n.id===selected.node && n.eligibility==='eligible') || lock.current) return;
-    lock.current=true; setBusy(true); setFailure('');
-    try {
-      const r=await rest('/workflows/advance',{method:'POST',body:{instance:inst.key,project:selected.project,id:selected.id,node:selected.node,definition_sha256:selected.digest}});
-      if (Number(r?.status || r?.statusCode) >= 400) throw Error('Advance rejected');
-      const fresh=await q.refetch();
-      if (fresh.isError) throw Error('Readback failed');
-      select(null); setMessage('Advance requested. Workflow state refreshed from the gateway.');
-    } catch (_) {setFailure('Advance not confirmed. Refresh and inspect workflow state before retrying.');}
-    finally {lock.current=false; setBusy(false);}
-  }
   const errorText=String(q.error?.message || q.error || '');
   const notFound=Number(q.error?.status || q.error?.statusCode || q.error?.response?.status)===404 || /\b404\b/.test(errorText);
   return h('section',{className:'pc-workflows'},
-    h('div',{className:'pc-actions'},h('h2',null,'Workflows'),btn('Refresh workflows',()=>{setMessage('');q.refetch();},{disabled:!enabled || q.isFetching})),
+    h('div',{className:'pc-actions'},h('h2',null,'Workflows'),btn('Refresh workflows',()=>q.refetch(),{disabled:!enabled || q.isFetching})),
     !enabled && h('p',{role:'status'},'Connect to a readable supervisor ledger to inspect workflows.'),
     enabled && q.isLoading && h('p',{role:'status'},'Loading workflows…'),
     q.isError && h('p',{role:'alert'},notFound ? 'Workflows are unavailable on this gateway. A backend upgrade is needed.' : 'Workflow read failed. Refresh and check the gateway connection.'),
     !q.isError && q.data?.supported === false && h('p',{role:'status'},'Workflows unsupported. '+(q.data.reason || 'A backend upgrade may be needed.')),
-    message && h('p',{role:'status'},message),
     !q.isError && q.data?.supported === true && h('div',null,
-      q.data.can_advance !== true && h('p',{className:'pc-note'},'Read-only: workflow advance is not enabled.'),
+      h('p',{className:'pc-note'},'Read-only: workflow advance is not enabled.'),
+      q.data.mode && h('p',null,'Mode: ',q.data.mode),
+      q.data.reason && h('p',null,q.data.reason),
       !q.data.workflows.length && h('p',null,'No workflows found.'),
       ...q.data.workflows.map((w,i)=>h('article',{className:'pc-panel pc-workflow',key:w.project+'/'+w.id+'/'+i},
         h('h3',null,w.title || w.id),h('p',null,'Project: ',w.project,' · Workflow: ',w.id),
         ...(Array.isArray(w.nodes)?w.nodes:[]).map((n,j)=>h('div',{className:'pc-workflow-node',key:n.id+'/'+j},
           h('strong',null,n.id), ' · ', label(n.eligibility), ' · ', label(n.role),
           h('p',null,'Dependencies: ',Array.isArray(n.depends_on) && n.depends_on.length ? n.depends_on.join(', ') : 'None'),
-          n.reason && h('p',null,n.reason), n.job_id && h('p',null,'Job: ',n.job_id),
-          enabled && q.data.can_advance === true && n.eligibility === 'eligible' && typeof w.definition_sha256 === 'string' && /^[a-fA-F0-9]{64}$/.test(w.definition_sha256) &&
-            btn('Advance '+n.id,()=>{setMessage('');setFailure('');select({project:w.project,id:w.id,node:n.id,digest:w.definition_sha256});})
-        ))))),
-    h('section',{className:'pc-panel pc-demo'},h('h3',null,'Local swarm demo'),
-      h('p',null,'A separate local demo, not live workflow activity. Run it yourself in a terminal or ask in chat.'),
-      h('code',null,'hermes proctor swarm-demo'), ' ',btn('Copy demo command',async()=>{try {await navigator.clipboard.writeText('hermes proctor swarm-demo');setCopied('Copied');} catch (_) {setCopied('Copy unavailable; select the command above.');}}),
-      copied && h('span',{role:'status'},copied),h('p',null,'Chat: “Run the Proctor swarm demo”')),
-    selected && h('dialog',{ref:dialog,className:'pc-panel', 'aria-label':'Confirm workflow advance',onCancel:e=>{e.preventDefault();if(!busy) select(null);}},
-      h('h3',null,'Confirm workflow advance'),h('p',null,'Project: ',selected.project,' · Node: ',selected.node),
-      h('p',null,'This may start work and use model quota.'), failure && h('p',{role:'alert'},failure),
-      btn('Close',()=>select(null),{disabled:busy}), ' ',btn('Confirm advance',advance,{disabled:busy || !!failure || !enabled || q.isError}))
+          n.reason && h('p',null,n.reason), n.job_id && h('p',null,'Job: ',n.job_id)
+        )))))
   );
 }
 
