@@ -18,6 +18,7 @@ from proctor.common import (ACTIVE, JOB_ID_RE, STATE, TERMINAL, ProjectError, is
                               PROVIDER_LABEL, QUOTA_ROW, provider_for, role_model)
 from proctor.broker import quota_block_reason, remaining_allowance  # noqa: E402
 
+_WORKFLOW_AUTH = object()
 
 def out(obj, as_json, text):
     print(json.dumps(obj, indent=1, default=str) if as_json else text)
@@ -78,6 +79,8 @@ def cmd_submit(a, conn):
         if not (b.get("per_task_usd", 0) > 0 and b.get("per_day_usd", 0) > 0 and b.get("per_month_usd", 0) > 0):
             sys.exit("no spending ceiling configured in /etc/proctor/settings.toml [budget]; refusing paid runs")
     key = a.key or None
+    if key and key.startswith('workflow-') and getattr(a, '_workflow_auth', None) is not _WORKFLOW_AUTH:
+        sys.exit('workflow idempotency keys are reserved')
     if key:
         ex = conn.execute("SELECT id, state FROM jobs WHERE idem_key=? AND project=?", (key, p["id"])).fetchone()
         if ex:
@@ -196,6 +199,8 @@ def cmd_cancel(a, conn):
 
 def cmd_retry(a, conn):
     j = need_job(conn, a.id)
+    if (j['idem_key'] or '').startswith('workflow-') or 'workflow_base_guard' in db.meta(j):
+        sys.exit('workflow jobs cannot be retried as independent jobs; inspect the original workflow')
     if j["state"] not in TERMINAL or (j["state"] == "ready_for_review" and not getattr(a, "allow_ready", False)):
         sys.exit(f"{j['id']} is {j['state']}; only failed/blocked/cancelled/interrupted/needs_input jobs can be retried")
     a.project, a.goal, a.title = j["project"], a.goal or j["goal"], j["title"]
@@ -330,11 +335,20 @@ def main():
     o = sp.add_parser("orch", help="orchestrator tools (gate/context/review/submit/merge/...); see `proctor orch -h`")
     from proctor import orch  # noqa: E402  (only the orch sub-commands depend on it)
     orch.add_parsers(o.add_subparsers(dest="orch_cmd", required=True, metavar="COMMAND"))
+    w = sp.add_parser("workflow", help="preview and inspect bounded workflow definitions")
+    from proctor import workflow  # noqa: E402
+    workflow.add_parsers(w.add_subparsers(dest="workflow_cmd", required=True, metavar="COMMAND"))
     a = ap.parse_args()
     os.umask(0o007)
+    if a.cmd == "workflow" and a.workflow_cmd in ("preview", "status"):
+        from contextlib import closing
+        with closing(db.connect_readonly()) as conn:
+            return workflow.dispatch(a, conn)
     conn = db.connect()
     if a.cmd == "orch":
         return orch.dispatch(a, conn)
+    if a.cmd == "workflow":
+        return workflow.dispatch(a, conn)
     {"submit": cmd_submit, "list": cmd_list, "status": cmd_status, "logs": cmd_logs, "cancel": cmd_cancel,
      "retry": cmd_retry, "usage": cmd_usage, "projects": cmd_projects, "doctor": cmd_doctor}[a.cmd](a, conn)
 
