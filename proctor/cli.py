@@ -330,11 +330,16 @@ def main():
     o = sp.add_parser("orch", help="orchestrator tools (gate/context/review/submit/merge/...); see `proctor orch -h`")
     from proctor import orch  # noqa: E402  (only the orch sub-commands depend on it)
     orch.add_parsers(o.add_subparsers(dest="orch_cmd", required=True, metavar="COMMAND"))
+    w = sp.add_parser("workflow", help="preview and inspect bounded workflow definitions")
+    from proctor import workflow  # noqa: E402
+    workflow.add_parsers(w.add_subparsers(dest="workflow_cmd", required=True, metavar="COMMAND"))
     a = ap.parse_args()
     os.umask(0o007)
     conn = db.connect()
     if a.cmd == "orch":
         return orch.dispatch(a, conn)
+    if a.cmd == "workflow":
+        return workflow.dispatch(a, conn)
     {"submit": cmd_submit, "list": cmd_list, "status": cmd_status, "logs": cmd_logs, "cancel": cmd_cancel,
      "retry": cmd_retry, "usage": cmd_usage, "projects": cmd_projects, "doctor": cmd_doctor}[a.cmd](a, conn)
 

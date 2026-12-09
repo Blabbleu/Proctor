@@ -516,6 +516,8 @@ def capacity(conn, settings, pid, p, st, view, model="", t=None, lane="main") ->
     t = t or clock()
     o = p["orchestrator"]
     reasons = []
+    if st.get("workflow_pending"):
+        reasons.append("workflow submission requires operator reconciliation before further orchestrator submissions")
     main_subs = [s for s in st["submitted"] if lane_of(s) != "research"]
     act = active_job(conn, pid)
     if not p["enabled"]:
@@ -966,6 +968,16 @@ def cmd_submit(a, conn):
     model = resolve_model(p, req_model, hname)
     store = Store(a.project)
     with store.locked() as st:
+        workflow_key = getattr(a, "workflow_key", None)
+        if workflow_key:
+            if st.get("workflow_pending"):
+                raise OrchError("workflow submission requires operator reconciliation")
+            rows = conn.execute("SELECT id, state FROM jobs WHERE project=? AND idem_key=?", (a.project, workflow_key)).fetchall()
+            if rows:
+                if len(rows) != 1 or not any(s.get("job") == rows[0]["id"] for s in st["submitted"]):
+                    raise OrchError("workflow job accounting mismatch; operator reconciliation required")
+                emit(a, {"id": rows[0]["id"], "state": rows[0]["state"], "duplicate": True}, "duplicate workflow job")
+                return
         t = clock()
         lane = pick_lane(conn, settings, a.project, p, st, model, t, role)
         cap = capacity(conn, settings, a.project, p, st, BranchView(p), model, t, lane=lane)
@@ -979,14 +991,25 @@ def cmd_submit(a, conn):
         key = f"orch-{a.project}-{local_dt(t, settings).strftime('%Y%m%d')}-{hashlib.sha1(title.encode()).hexdigest()[:10]}"
         if a.force:
             key += f"-f{int(t)}"  # --force must not collapse into the earlier (rejected/failed) job with the same title
+        if workflow_key:
+            key = workflow_key
+            # Persist a write-ahead hold under the same project lock. If the process
+            # dies after SQLite admission but before state accounting, later
+            # orchestrator submissions fail closed instead of evading caps.
+            st["workflow_pending"] = {"key": key, "lane": lane, "ts": t}
+            store.write("state.json", json.dumps(st, indent=1, sort_keys=True, default=str) + "\n")
         ns = argparse.Namespace(project=a.project, goal=goal, accept=acc, title=title, harness=a.harness,
                      model=req_model or (p["orchestrator"]["task_model"] or None) if hname != "mock" else None,
                      mock=a.mock, key=key, quiet=True, retry_of=None, role=role)
         res = submit_as_orchestrator(_cli().cmd_submit, ns, conn)
         if res.get("duplicate"):
+            if workflow_key:
+                raise OrchError("unexpected duplicate after workflow reservation; operator reconciliation required")
             emit(a, res, f"duplicate: job {res['id']} ({res['state']}) already exists for this title today")
             return
         record_submission(st, res["id"], lane)
+        if workflow_key:
+            st.pop("workflow_pending", None)
     emit(a, {**res, "lane": lane}, res["id"] + (" (research lane)" if lane == "research" else ""))
 
 

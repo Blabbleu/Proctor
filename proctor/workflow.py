@@ -1,8 +1,13 @@
-"""Bounded workflow definition validation (no job execution).
+"""Bounded workflow preview and root-node admission.
 
-This module is an incomplete building block, not an orchestration interface.
+Dependent-node advancement remains disabled until landing evidence is implemented.
 """
+import argparse
+import hashlib
+import json
 import re
+
+from . import common
 
 
 class WorkflowError(ValueError):
@@ -61,3 +66,88 @@ def validate_definition(definition, project, roles):
         visit(ident)
     return {"eligible": [i for i, n in indexed.items() if not n["depends_on"]],
             "blocked": {i: list(n["depends_on"]) for i, n in indexed.items() if n["depends_on"]}}
+
+
+def definition_hash(definition):
+    canonical = json.dumps(definition, sort_keys=True, separators=(',', ':'), ensure_ascii=True)
+    return hashlib.sha256(canonical.encode('utf-8')).hexdigest()
+
+
+def node_key(digest, node):
+    return f"workflow-{digest}-{node}"
+
+
+def read_definition(path):
+    try:
+        with open(path, 'rb') as f:
+            raw = f.read(131073)
+        if len(raw) > 131072:
+            raise WorkflowError('definition exceeds 128 KiB')
+        def unique(pairs):
+            result = {}
+            for key, value in pairs:
+                if key in result:
+                    raise WorkflowError('duplicate JSON key')
+                result[key] = value
+            return result
+        return json.loads(raw, object_pairs_hook=unique)
+    except (OSError, ValueError, UnicodeError) as exc:
+        raise WorkflowError(f'cannot read definition: {exc}') from exc
+
+
+def inspect_workflow(definition, conn):
+    if not isinstance(definition, dict) or not isinstance(definition.get('project'), str):
+        raise WorkflowError('project must be a registered project ID')
+    try:
+        p = common.load_project(definition['project'])
+    except common.ProjectError as exc:
+        raise WorkflowError(str(exc)) from exc
+    graph = validate_definition(definition, p['id'], p['roles'])
+    digest = definition_hash(definition)
+    nodes = []
+    for node in definition['nodes']:
+        rows = conn.execute('SELECT * FROM jobs WHERE project=? AND idem_key=?',
+                            (p['id'], node_key(digest, node['id']))).fetchall()
+        if len(rows) > 1:
+            raise WorkflowError(f"multiple jobs for node {node['id']}; reconcile manually")
+        job = dict(rows[0]) if rows else None
+        if job is not None:
+            job['checks'] = [dict(r) for r in conn.execute(
+                'SELECT stage, name, required, status, exit_code, commit_sha FROM checks WHERE job_id=? ORDER BY id',
+                (job['id'],))]
+        nodes.append({'id': node['id'], 'role': node['role'], 'depends_on': node['depends_on'],
+                      'eligibility': ('submitted' if job else 'eligible' if node['id'] in graph['eligible'] else 'blocked'),
+                      'job': job})
+    return {'project': p['id'], 'definition_sha256': digest,
+            'notice': 'dependency eligibility only; admission, capacity and execution are separate; dependencies cannot yet be advanced',
+            'nodes': nodes}
+
+
+def add_parsers(sp):
+    for name in ('preview', 'status'):
+        parser = sp.add_parser(name, help=f'{name} a workflow definition (no submission)')
+        parser.add_argument('definition', help='path to JSON workflow definition')
+    advance = sp.add_parser('advance', help='submit one eligible root node through orchestrator policy')
+    advance.add_argument('definition')
+    advance.add_argument('node')
+
+
+def dispatch(a, conn):
+    from . import orch
+    try:
+        definition = read_definition(a.definition)
+        result = inspect_workflow(definition, conn)
+        if a.workflow_cmd == 'advance':
+            node = next((n for n in definition['nodes'] if n['id'] == a.node), None)
+            if node is None:
+                raise WorkflowError('unknown node')
+            if node['depends_on']:
+                raise WorkflowError('dependent nodes are not yet supported; refusing without landing evidence')
+            ns = argparse.Namespace(project=definition['project'], title=node['title'], goal=node['goal'],
+                                    accept=node['accept'], role=node['role'], harness=None, model=None,
+                                    mock='good', force=False, json=True,
+                                    workflow_key=node_key(result['definition_sha256'], node['id']))
+            result = orch.run_cli(orch.cmd_submit, ns, conn)
+    except (WorkflowError, orch.OrchError) as exc:
+        raise SystemExit(str(exc)) from exc
+    print(json.dumps(result, indent=2))
