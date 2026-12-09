@@ -8,6 +8,35 @@ from proctor import db
 
 
 class HostedReceiptTest(unittest.TestCase):
+    def test_unsafe_workspace_is_preserved_not_recursively_deleted(self):
+        from examples.hosted_first_run import ProtectedTemporaryDirectory
+        import shutil
+        d = ProtectedTemporaryDirectory()
+        path = Path(d.name)
+        (path / 'marker').write_text('preserve')
+        d.cleanup()
+        self.assertTrue((path / 'marker').exists())
+        shutil.rmtree(path)
+
+    def test_service_home_is_private_and_separate_from_broker_home(self):
+        import os
+        import stat
+        from examples.hosted_first_run import prepare_homes
+        with tempfile.TemporaryDirectory() as tmp:
+            service, broker = prepare_homes(Path(tmp), os.getuid(), os.getgid())
+            self.assertNotEqual(service, broker)
+            self.assertEqual(stat.S_IMODE(service.stat().st_mode), 0o700)
+            self.assertEqual(service.stat().st_uid, os.getuid())
+            self.assertEqual(stat.S_IMODE(broker.stat().st_mode), 0o700)
+
+    def test_account_cleanup_tolerates_userdel_removing_primary_group(self):
+        from unittest.mock import patch
+        from examples.hosted_first_run import cleanup_accounts
+        calls = []
+        with patch('examples.hosted_first_run.grp.getgrnam', side_effect=KeyError):
+            cleanup_accounts([('groupdel', 'proctor'), ('userdel', 'proctor')], lambda *a, **kw: calls.append(a))
+        self.assertEqual(calls, [('userdel', 'proctor')])
+
     def test_requires_explicit_disposable_host_ack_before_any_work(self):
         root = Path(__file__).resolve().parents[1]
         with tempfile.TemporaryDirectory() as tmp:

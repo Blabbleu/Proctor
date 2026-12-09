@@ -20,6 +20,43 @@ SAMPLE = b'def test_proctor_mock_regression():\n    assert sum(range(5)) == 10\n
 sys.path.insert(0, str(ROOT))
 
 
+class ProtectedTemporaryDirectory:
+    """Keep root cleanup from traversing a workspace with possibly live containers."""
+    def __init__(self, **kwargs):
+        self.name = tempfile.mkdtemp(**kwargs)
+        self.safe = False
+
+    def __enter__(self):
+        return self.name
+
+    def __exit__(self, *exc):
+        self.cleanup()
+
+    def cleanup(self):
+        if self.safe:
+            shutil.rmtree(self.name)
+        else:
+            print(f'cleanup not verified; workspace retained: {self.name}', file=sys.stderr)
+
+
+def prepare_homes(root, uid, gid):
+    service, broker = root / 'service-home', root / 'broker-home'
+    service.mkdir(mode=0o700)
+    os.chown(service, uid, gid)
+    broker.mkdir(mode=0o700)
+    return service, broker
+
+
+def cleanup_accounts(created, cmd):
+    for operation in reversed(created):
+        if operation[0] == 'groupdel':
+            try:
+                grp.getgrnam(operation[1])
+            except KeyError:
+                continue  # userdel can remove its now-empty primary group
+        cmd(*operation, stdout=subprocess.DEVNULL)
+
+
 def project_config(source):
     # The registered check runs in the supervisor's baseline and candidate containers.
     check = "python3 -c \"import pathlib,runpy; p=pathlib.Path('tests/test_proctor_mock.py'); p.exists() and runpy.run_path(str(p))['test_proctor_mock_regression']()\""
@@ -99,6 +136,8 @@ def run_host(receipt_path):
     else:
         raise RuntimeError('group proctor already exists; use a fresh disposable host')
     grp.getgrnam('docker')
+    if not shutil.rmtree.avoids_symlink_attacks:
+        raise RuntimeError('safe fd-based temporary-directory cleanup is unavailable')
     cmd('docker', 'info', stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     old = cmd('docker', 'ps', '-aq', '--filter', 'label=proctor.job', capture_output=True).stdout.strip()
     images = cmd('docker', 'image', 'ls', '-q', '--filter', 'reference=proctor-*', capture_output=True).stdout.strip()
@@ -109,31 +148,34 @@ def run_host(receipt_path):
     processes = []
     jid = None
     receipt = None
-    with tempfile.TemporaryDirectory(prefix='proctor-host-') as tmp:
+    workspace = ProtectedTemporaryDirectory(prefix='proctor-host-')
+    with workspace as tmp:
         root = Path(tmp)
         os.chmod(root, 0o755)
         try:
             cmd('groupadd', 'proctor')
             created.append(('groupdel', 'proctor'))
-            cmd('useradd', '--system', '--no-create-home', '--home-dir', str(root), '--gid', 'proctor', '--groups', 'docker', 'proctor')
+            cmd('useradd', '--system', '--no-create-home', '--home-dir', str(root / 'service-home'), '--gid', 'proctor', '--groups', 'docker', 'proctor')
             created.append(('userdel', 'proctor'))
             cmd('useradd', '--system', '--no-create-home', '--home-dir', str(root / 'sample-home'), '--gid', 'nogroup', 'proctor-sample')
             created.append(('userdel', 'proctor-sample'))
             uid = pwd.getpwnam('proctor').pw_uid
             gid = grp.getgrnam('proctor').gr_gid
             sample_uid = pwd.getpwnam('proctor-sample').pw_uid
+            sample_gid = pwd.getpwnam('proctor-sample').pw_gid
+            service_home, broker_home = prepare_homes(root, uid, gid)
             home = root / 'sample-home'
             home.mkdir()
-            os.chown(home, sample_uid, gid)
+            os.chown(home, sample_uid, sample_gid)
             source = root / 'source'
             source.mkdir()
-            os.chown(source, sample_uid, gid)
+            os.chown(source, sample_uid, sample_gid)
             env = {'PATH': '/usr/sbin:/usr/bin:/sbin:/bin', 'HOME': str(home), 'LANG': 'C.UTF-8', 'GIT_CONFIG_NOSYSTEM': '1', 'GIT_TERMINAL_PROMPT': '0', 'PYTHONDONTWRITEBYTECODE': '1'}
             def owner_git(*args):
                 cmd('runuser', '-u', 'proctor-sample', '--', 'git', '-C', str(source), *args, env=env, stdout=subprocess.DEVNULL)
             owner_git('init', '-q', '-b', 'main')
             (source / 'README').write_text('Disposable sample project\n')
-            os.chown(source / 'README', sample_uid, gid)
+            os.chown(source / 'README', sample_uid, sample_gid)
             owner_git('add', 'README')
             owner_git('-c', 'user.name=Sample', '-c', 'user.email=sample@localhost', 'commit', '-qm', 'base')
             etc = root / 'etc'
@@ -164,18 +206,19 @@ claude_binary = "/bin/false"
                 p = state / name
                 p.mkdir(mode=0o775)
                 os.chown(p, uid, gid)
-            env.update(PROCTOR_ETC=str(etc), PROCTOR_STATE=str(state), HOME=str(root))
+            env.update(PROCTOR_ETC=str(etc), PROCTOR_STATE=str(state), HOME=str(service_home))
+            broker_env = dict(env, HOME=str(broker_home))
             os.environ.update(PROCTOR_ETC=str(etc), PROCTOR_STATE=str(state))
             from proctor import db
             conn = db.connect(state / 'db' / 'proctor.db')
             db.init(conn)
             conn.close()
-            log = open(root / 'supervisor.log', 'w+')
-            broker_log = open(root / 'broker.log', 'w+')
+            log = open(root / 'supervisor.log', 'w+', encoding='utf-8', errors='replace')
+            broker_log = open(root / 'broker.log', 'w+', encoding='utf-8', errors='replace')
             try:
                 processes.append(subprocess.Popen(['runuser', '-u', 'proctor', '--', '/usr/bin/python3', '-m', 'proctor.supervisor'], cwd=ROOT, env=env, stdout=log, stderr=subprocess.STDOUT, start_new_session=True))
                 broker_code = 'from proctor import db; from proctor.broker import broker_loop; broker_loop(db.connect)'
-                processes.append(subprocess.Popen(['/usr/bin/python3', '-c', broker_code], cwd=ROOT, env=env, stdout=broker_log, stderr=subprocess.STDOUT, start_new_session=True))
+                processes.append(subprocess.Popen(['/usr/bin/python3', '-c', broker_code], cwd=ROOT, env=broker_env, stdout=broker_log, stderr=subprocess.STDOUT, start_new_session=True))
                 submitted = cmd('runuser', '-u', 'proctor', '--', '/usr/bin/python3', '-m', 'proctor.cli', '--json', 'submit', 'proctor-sample', 'Add a mock regression test', '--accept', 'The sample regression passes', '--harness', 'mock', '--mock', 'good', '--quiet', cwd=ROOT, env=env, capture_output=True)
                 payload = json.loads(submitted.stdout)
                 if payload['state'] != 'queued':
@@ -201,8 +244,9 @@ claude_binary = "/bin/false"
             except BaseException:
                 for name, stream in (('supervisor', log), ('broker', broker_log)):
                     stream.flush()
-                    stream.seek(0)
-                    print(f'--- {name} log ---\n{stream.read()[-16000:]}', file=sys.stderr)
+                    stream.seek(0, os.SEEK_END)
+                    stream.seek(max(0, stream.tell() - 16000))
+                    print(f'--- {name} log (last 16000 bytes) ---\n{stream.read()}', file=sys.stderr)
                 raise
             finally:
                 for p in reversed(processes):
@@ -216,12 +260,16 @@ claude_binary = "/bin/false"
                 log.close()
                 broker_log.close()
         finally:
-            if jid:
-                containers = subprocess.run(['docker', 'ps', '-aq', '--filter', f'label=proctor.job={jid}'], capture_output=True, text=True, timeout=20).stdout.split()
-                if containers:
-                    subprocess.run(['docker', 'rm', '-f', *containers], check=True, timeout=60, stdout=subprocess.DEVNULL)
-            for operation in reversed(created):
-                cmd(*operation, stdout=subprocess.DEVNULL)
+            selector = f'label=proctor.job={jid}' if jid else 'label=proctor.job'
+            def containers():
+                return subprocess.run(['docker', 'ps', '-aq', '--filter', selector], check=True, capture_output=True, text=True, timeout=20).stdout.split()
+            remaining = containers()
+            if remaining:
+                subprocess.run(['docker', 'rm', '-f', *remaining], check=True, timeout=60, stdout=subprocess.DEVNULL)
+            if containers():
+                raise RuntimeError('job containers remain; refusing root workspace cleanup')
+            cleanup_accounts(created, cmd)
+            workspace.safe = True
     # Exclusive create occurs only after all evidence gates and cleanup succeed.
     fd = os.open(receipt_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     with os.fdopen(fd, 'w') as out:
