@@ -1,0 +1,9 @@
+{
+  "project": "example",
+  "nodes": [
+    {"id": "foundation", "role": "backend", "title": "Foundation", "goal": "Implement the shared foundation", "accept": ["Foundation tests pass"], "depends_on": []},
+    {"id": "left", "role": "backend", "title": "Left branch", "goal": "Implement the left branch", "accept": ["Left branch tests pass"], "depends_on": ["foundation"]},
+    {"id": "right", "role": "backend", "title": "Right branch", "goal": "Implement the right branch", "accept": ["Right branch tests pass"], "depends_on": ["foundation"]},
+    {"id": "join", "role": "backend", "title": "Join branches", "goal": "Integrate both completed branches", "accept": ["Integration tests pass"], "depends_on": ["left", "right"]}
+  ]
+}

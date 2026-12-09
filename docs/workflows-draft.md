@@ -1,0 +1,7 @@
+# Workflow definition: incomplete development checkpoint
+
+`proctor.workflow.validate_definition` is an internal, non-executing draft validator. It accepts a project ID, its registered roles, and a bounded DAG; its initial eligibility output describes dependencies only, not capacity or execution concurrency. See `tests/fixtures/workflow-diamond.json`. It has no CLI, durable store, submission, status, evidence propagation, or automation. It is not a usable multiagent workflow feature.
+
+Before exposing advancement, implementation must route through the existing orchestrator admission gates under the project lock; preserve serial project capacity, task/review caps, quota, budgets, role policy, approvals and disabled defaults; and recover safely after crashes without duplicate submissions or missed accounting. An idempotency key alone is insufficient if submission and project accounting are not atomically recoverable. Never treat a child's candidate or a worker report as combined reviewed code. Dependencies need fail-closed evidence bound to exact candidate/checks and an explicit integration/base ancestry policy; holding a review or merely finishing a job does not establish that downstream work contains it. No implicit merge, push, model selection, recursive spawn or arbitrary subprocess is authorized.
+
+The intended remaining verification includes fresh disposable end-to-end state, a diamond with failed dependency, capacity/budget/idempotency recovery, and held review. None has been demonstrated by this draft.
