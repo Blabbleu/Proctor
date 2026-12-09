@@ -112,6 +112,10 @@ def main():
         print(json.dumps({'pid':pid,'service_uid':uid,'instance':instance,'workflows':result},sort_keys=True))
     finally:
         os.killpg(server.pid,signal.SIGTERM); server.wait(timeout=10)
+        if trace.exists():
+            for line in trace.read_text().splitlines():
+                if any(key in line for key in (f'/proc/{pid}/', 'setuid(', 'setgid(', 'setgroups(', 'proctor/cli.py')):
+                    print('TRACE',line,flush=True)
     syscalls=trace.read_text()
     for call in (rf'setgroups\(0, .*\)\s+= 0',rf'setgid\({gid}\)\s+= 0',rf'setuid\({uid}\)\s+= 0',
                  rf'openat\(.*"/proc/{pid}/environ".*\)\s+= [0-9]+'):
