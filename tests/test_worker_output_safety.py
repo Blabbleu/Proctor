@@ -29,11 +29,11 @@ class WorkerOutputSafetyTests(unittest.TestCase):
             (out / 'worker.jsonl').write_text('{"type":"result","result":"ok"}\n')
             (out / 'checkpoint.log').write_text('checkpoint')
             (art / 'worker-r1.stderr').write_text('stale')
-            collected = supervisor.collect_worker_output(out, art, 1)
+            collected = supervisor.collect_worker_output(out, art, 1, 1)
             self.assertEqual(collected['worker.jsonl'], 'collected')
             self.assertEqual(collected['worker.stderr'], 'missing')
             self.assertFalse((art / 'worker-r1.stderr').exists())
-            self.assertEqual((art / 'worker-r1.checkpoint.log').read_text(), 'checkpoint')
+            self.assertEqual((art / 'worker-r1-a1.checkpoint.log').read_text(), 'checkpoint')
             self.assertEqual((art / 'worker-r1.jsonl').read_text(), (out / 'worker.jsonl').read_text())
             self.assertEqual(stat.S_IMODE((art / 'worker-r1.jsonl').stat().st_mode), 0o660)
 
@@ -43,7 +43,7 @@ class WorkerOutputSafetyTests(unittest.TestCase):
             out.mkdir(); art.mkdir()
             (art / 'worker-r1.jsonl').write_text('stale')
             with patch.object(supervisor, 'read_regular_bytes', side_effect=PermissionError('denied')):
-                states = supervisor.collect_worker_output(out, art, 1)
+                states = supervisor.collect_worker_output(out, art, 1, 1)
             self.assertEqual(states['worker.jsonl'], 'unreadable')
             self.assertFalse((art / 'worker-r1.jsonl').exists())
 
@@ -80,7 +80,7 @@ class WorkerOutputSafetyTests(unittest.TestCase):
             (art / 'worker-r2.report.json').write_text('stale')
             (art / 'worker-r1.jsonl').write_text('prior')
             (out / 'report.json').write_text('not json')
-            states = supervisor.collect_worker_output(out, art, 2)
+            states = supervisor.collect_worker_output(out, art, 2, 2)
             self.assertEqual(states['report.json'], 'invalid')
             self.assertEqual(states['worker.jsonl'], 'missing')
             self.assertFalse((art / 'worker-r2.jsonl').exists())
@@ -94,7 +94,7 @@ class WorkerOutputSafetyTests(unittest.TestCase):
             out.mkdir(parents=True)
             (out / 'worker.jsonl').write_text('{"type":"result","result":"ok"}\n')
             (out / 'report.json').write_text('{"status":"done"}')
-            job = {'id': 'j', 'round': 1, 'harness': 'mock', 'current_attempt': 1}
+            job = {'id': 'j', 'round': 1, 'harness': 'mock', 'current_attempt': 1, 'attempt_seq': 1}
             s = object.__new__(supervisor.Supervisor)
             s.jdir = lambda _: root
             s.mkdir = lambda p: (p.mkdir(exist_ok=True) or p)
@@ -118,7 +118,7 @@ class WorkerOutputSafetyTests(unittest.TestCase):
             out = root / 'out' / 'worker-r1'
             out.mkdir(parents=True)
             (out / 'worker.jsonl').write_text('42\n')
-            job = {'id': 'j', 'round': 1, 'harness': 'mock', 'current_attempt': 1}
+            job = {'id': 'j', 'round': 1, 'harness': 'mock', 'current_attempt': 1, 'attempt_seq': 1}
             s = object.__new__(supervisor.Supervisor)
             s.jdir = lambda _: root
             s.mkdir = lambda p: (p.mkdir(exist_ok=True) or p)

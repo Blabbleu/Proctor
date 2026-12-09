@@ -32,14 +32,15 @@ from proctor.broker import quota_block_reason, remaining_allowance  # noqa: E402
 log = logging.getLogger("proctor-supervisor")
 RUNNER = APP.parent / "runner"
 STOP = False
+MAX_CANDIDATE_PATH_BYTES = 1_000_000
 
 
-def collect_worker_output(out, art, round_no):
+def collect_worker_output(out, art, round_no, attempt_seq):
     """Snapshot bounded worker output into a trusted artifacts directory."""
     specs = {
         'worker.jsonl': (f'worker-r{round_no}.jsonl', 50_000_000, False),
         'worker.stderr': (f'worker-r{round_no}.stderr', 200_000, True),
-        'checkpoint.log': (f'worker-r{round_no}.checkpoint.log', 200_000, False),
+        'checkpoint.log': (f'worker-r{round_no}-a{attempt_seq:d}.checkpoint.log', 200_000, False),
         'report.json': (f'worker-r{round_no}.report.json', 200_000, False),
     }
     # Remove all same-round results first, even if a later read or parse fails.
@@ -310,7 +311,7 @@ class Supervisor:
 
     def root_rm(self, p: Path):
         """Remove a runner-owned tree with a throwaway container (runner uid may own files)."""
-        image = f"proctor-base:{self.base_tag()}"
+        image = self.ensure_base()  # trusted plain image, independent of optional workers
         docker("run", "--rm", "--network", "none", "--cap-drop", "ALL", "--cap-add", "DAC_OVERRIDE", "--cap-add", "FOWNER",
                "--user", "0:0", "-v", f"{p.parent}:/p", image, "rm", "-rf", f"/p/{p.name}", timeout=300)
 
@@ -325,15 +326,21 @@ class Supervisor:
         if self.settings["harness"].get("codex_binary"):
             h.update(Path(self.settings["harness"]["codex_binary"]).name.encode())
             h.update(b"code-mode-host")
-        oc = self.settings["harness"].get("opencode_binary")
-        if oc:
-            with open(opencode_path or oc, "rb") as fh:
+        if opencode_path is not None:
+            h.update(b'\x00opencode\x00')
+            with open(opencode_path, "rb") as fh:
                 for chunk in iter(lambda: fh.read(1024 * 1024), b""):
                     h.update(chunk)
         return h.hexdigest() if full else h.hexdigest()[:12]
 
-    def ensure_base(self):
-        digest = self.base_tag(full=True)
+    def ensure_base(self, *, with_opencode=False):
+        oc = self.settings.get('harness', {}).get('opencode_binary') if with_opencode else None
+        if with_opencode and not (oc and Path(oc).is_absolute() and Path(oc).is_file() and os.access(oc, os.X_OK)):
+            raise Blocked('blocked_environment', 'OpenCode worker needs a configured executable opencode_binary')
+        try:
+            digest = self.base_tag(opencode_path=oc, full=True)
+        except OSError as exc:
+            raise Blocked('blocked_environment', 'cannot read configured runner image inputs') from exc
         tag = f"proctor-base:{digest[:12]}"
         if docker("image", "inspect", tag).returncode == 0:
             return tag
@@ -343,7 +350,6 @@ class Supervisor:
         shutil.copytree(APP.parent / "images" / "base", ctx)
         shutil.copytree(RUNNER, ctx / "runner")
         shutil.copy2(self.settings["harness"]["claude_binary"], ctx / "claude")
-        oc = self.settings["harness"].get("opencode_binary")
         if oc:
             shutil.copy2(oc, ctx / "opencode")
         else:
@@ -369,7 +375,7 @@ class Supervisor:
         return tag
 
     def ensure_project_image(self, job, project):
-        base = self.ensure_base()
+        base = self.ensure_base(with_opencode=job['harness'] == 'opencode')
         pdir = Path(project["_dir"])
         h = hashlib.sha256(base.encode())
         files = {}
@@ -430,11 +436,15 @@ class Supervisor:
             raise RuntimeError(f"export failed (exit {rc}): {msg}")
         art = self.mkdir(jd / "artifacts")
         dst = art / f"{tag}.patch"
-        data = (read_small(out / "candidate.patch", 64 * 1024 * 1024) or "")
-        dst.write_text(data)
+        try:
+            data = read_regular_bytes(out / 'candidate.patch', 64 * 1024 * 1024)
+        except OSError as exc:
+            raise Blocked('failed', 'candidate patch is missing, incomplete, or unreadable') from exc
+        dst.write_bytes(data)
+        # Human-readable diagnostics only; never authorize paths from these files.
         for extra in ("files.txt", "stat.txt"):
-            t = read_small(out / extra) or ""
-            (art / f"{tag}.{extra}").write_text(t)
+            t = read_small(out / extra)
+            (art / f"{tag}.{extra}").write_text(t if t is not None else '[diagnostic unavailable]\n')
         return dst
 
     # ---------------------------------------------------------------- detached phase containers
@@ -764,7 +774,7 @@ class Supervisor:
         out = jd / "out" / f"worker-r{job['round']}"
         adapter = harness.ADAPTERS[job["harness"]]
         art = self.mkdir(jd / "artifacts")
-        collected = collect_worker_output(out, art, job['round'])
+        collected = collect_worker_output(out, art, job['round'], job['attempt_seq'])
         # Adapters retain their parse(out_dir) interface, but see the same
         # bounded trusted snapshot that was archived, never the worker tree.
         with tempfile.TemporaryDirectory(prefix='.worker-parse-', dir=art) as tmp:
@@ -812,7 +822,7 @@ class Supervisor:
             self.ev(job["id"], "worker", f"worker exit {exit_code} but produced a change; validating it anyway")
         if size > project["limits"]["max_patch_kb"] * 1024:
             raise Blocked("failed", f"candidate patch is {size // 1024} KiB (limit {project['limits']['max_patch_kb']} KiB)")
-        files = [ln.split("\t")[-1] for ln in (jd / "artifacts" / f"round{job['round']}.files.txt").read_text().splitlines() if ln]
+        tree, files = self.prepare_candidate(job, patch)
         prot = [f for f in files if path_protected(f, project["protected_paths"])]
         if prot:
             raise Blocked("needs_input", f"change touches protected paths {prot[:5]}; review manually (patch kept)")
@@ -820,13 +830,10 @@ class Supervisor:
         if rname:
             if rname not in project["roles"]:
                 raise Blocked("failed", f"role {rname!r} is no longer defined for {project['id']}")
-            # name-status lines are "M\tpath" or "R100\told\tnew": a rename touches both sides
-            touched = [x for ln in (jd / "artifacts" / f"round{job['round']}.files.txt").read_text().splitlines() if ln
-                       for x in ln.split("\t")[1:]]
-            bad = role_violations(project, rname, touched)
+            bad = role_violations(project, rname, files)
             if bad:
                 return self.role_scope_violation(job, project, rname, bad)
-        sha, tree = self.freeze_candidate(job, patch)
+        sha = self.freeze_candidate(job, tree)
         self.upd(job["id"], candidate_commit=sha, state="validating")
         job = db.job(self.conn, job["id"])
         self.set_meta(job, candidate_tree=tree)
@@ -856,24 +863,40 @@ class Supervisor:
         prompt = harness.role_repair_prompt(job, rname, allowed, bad, job["round"], lim["repair_rounds"])
         self.launch_worker(job, project, prompt, resume=True)
 
-    def freeze_candidate(self, job, patch: Path):
-        """Apply the exported patch to the base in the trusted mirror without a working tree."""
+    def prepare_candidate(self, job, patch: Path):
+        """Apply once; enumerate the exact immutable tree before recording any candidate ref."""
         mirror = self.mirror(job["project"])
-        idx = self.jdir(job["id"]) / "candidate.index"
-        idx.unlink(missing_ok=True)
-        env = {"GIT_INDEX_FILE": str(idx)}
-        git(mirror, "read-tree", job["base_commit"], env=env)
-        r = git(mirror, "apply", "--cached", "--binary", "--whitespace=nowarn", str(patch), env=env, check=False)
-        if r.returncode:
-            raise Blocked("failed", f"candidate patch does not apply cleanly to base: {r.stderr[-400:]}")
-        tree = git(mirror, "write-tree", env=env).stdout.strip()
-        idx.unlink(missing_ok=True)
+        with tempfile.TemporaryDirectory(prefix='.candidate-', dir=self.jdir(job['id'])) as tmp:
+            env = {'GIT_INDEX_FILE': str(Path(tmp) / 'index')}
+            git(mirror, 'read-tree', job['base_commit'], env=env)
+            r = git(mirror, 'apply', '--cached', '--binary', '--whitespace=nowarn', str(patch), env=env, check=False)
+            if r.returncode:
+                raise Blocked('failed', f'candidate patch does not apply cleanly to base: {r.stderr[-400:]}')
+            tree = git(mirror, 'write-tree', env=env).stdout.strip()
+            manifest = Path(tmp) / 'paths'
+            # No rename folding: protected-path and role rules see both the old and new names.
+            try:
+                git(mirror, 'diff-tree', '-r', '--no-commit-id', '--name-only', '-z', '--no-renames',
+                    '--no-ext-diff', '--no-textconv', '--ignore-submodules=none', f'--output={manifest}', job['base_commit'], tree, '--')
+                raw = read_regular_bytes(manifest, MAX_CANDIDATE_PATH_BYTES)
+                if not raw.endswith(b'\0'):
+                    raise ValueError('empty or unterminated path list')
+                paths = raw[:-1].decode('utf-8', 'strict').split('\0')
+                if not all(paths):
+                    raise ValueError('empty path')
+            except (OSError, ValueError, RuntimeError, subprocess.TimeoutExpired) as exc:
+                raise Blocked('failed', 'cannot verify the complete candidate path list') from exc
+        return tree, paths
+
+    def freeze_candidate(self, job, tree):
+        """Record only the tree whose paths already passed both scope policies."""
+        mirror = self.mirror(job['project'])
         msg = f"proctor {job['id']}: {job['title']}\n\nTask: {job['goal'][:1500]}\n\nGenerated by proctor ({job['harness']}/{job['model']}), round {job['round']}.\n"
         cenv = {"GIT_AUTHOR_NAME": "proctor", "GIT_AUTHOR_EMAIL": "proctor@localhost",
                 "GIT_COMMITTER_NAME": "proctor", "GIT_COMMITTER_EMAIL": "proctor@localhost"}
         sha = git(mirror, "commit-tree", tree, "-p", job["base_commit"], env=cenv, input=msg).stdout.strip()
         git(mirror, "update-ref", f"refs/proctor/{job['id']}/r{job['round']}", sha)
-        return sha, tree
+        return sha
 
     def after_validate(self, job, project, exit_code):
         stage = f"validate-r{job['round']}"

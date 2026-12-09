@@ -150,6 +150,7 @@ class OpenCodeHarnessTests(unittest.TestCase):
             root = Path(d)
             binary = root / "binary"
             binary.write_bytes(b"original")
+            binary.chmod(0o755)
             obj = object.__new__(supervisor.Supervisor)
             obj.settings = {"harness":{"claude_binary":"/bin/true", "opencode_binary":str(binary)}}
             copy = shutil.copy2
@@ -160,4 +161,4 @@ class OpenCodeHarnessTests(unittest.TestCase):
                 return result
             with patch.object(supervisor,"STATE",root / "state"), patch.object(supervisor,"docker",return_value=SimpleNamespace(returncode=1)), patch.object(supervisor.shutil,"copy2",side_effect=altered):
                 with self.assertRaisesRegex(supervisor.Blocked,"changed during image staging"):
-                    obj.ensure_base()
+                    obj.ensure_base(with_opencode=True)
