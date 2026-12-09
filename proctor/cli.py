@@ -199,6 +199,8 @@ def cmd_cancel(a, conn):
 
 def cmd_retry(a, conn):
     j = need_job(conn, a.id)
+    if (j['idem_key'] or '').startswith('workflow-') or 'workflow_base_guard' in db.meta(j):
+        sys.exit('workflow jobs cannot be retried as independent jobs; inspect the original workflow')
     if j["state"] not in TERMINAL or (j["state"] == "ready_for_review" and not getattr(a, "allow_ready", False)):
         sys.exit(f"{j['id']} is {j['state']}; only failed/blocked/cancelled/interrupted/needs_input jobs can be retried")
     a.project, a.goal, a.title = j["project"], a.goal or j["goal"], j["title"]

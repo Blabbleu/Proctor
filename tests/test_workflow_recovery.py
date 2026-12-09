@@ -23,7 +23,7 @@ class RecoveryTests(unittest.TestCase):
             db.init(conn)
             definition = workflow.read_definition(ROOT / 'tests/fixtures/workflow-diamond.json')
             node = definition['nodes'][0]
-            ns = argparse.Namespace(project='example', title=node['title'], goal=node['goal'], accept=node['accept'], role=node['role'], harness=None, model=None, mock='good', force=False, json=True, workflow_key=workflow.node_key(workflow.definition_hash(definition), node['id']))
+            ns = argparse.Namespace(project='example', title=node['title'], goal=node['goal'], accept=node['accept'], role=node['role'], harness=None, model=None, mock='good', force=False, json=True, workflow_definition=definition, workflow_node=node['id'], workflow_key=workflow.node_key(workflow.definition_hash(definition), node['id']))
             original = orch.submit_as_orchestrator
             def interrupted(*args):
                 original(*args)

@@ -16,7 +16,9 @@ ROOT = Path(__file__).resolve().parents[1]
 
 class WorkflowCliTests(unittest.TestCase):
     def test_interrupted_after_admission_blocks_all_orchestrator_submissions(self):
-        from proctor import common, db, orch
+        from proctor import common, db, orch, workflow
+        definition = workflow.read_definition(ROOT / 'tests/fixtures/workflow-diamond.json')
+        key = workflow.node_key(workflow.definition_hash(definition), 'foundation')
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             shutil.copytree(ROOT / 'config', root / 'etc')
@@ -31,7 +33,7 @@ class WorkflowCliTests(unittest.TestCase):
             db.init(conn)
             ns = argparse.Namespace(project='example', title='Foundation', goal='Implement the shared foundation',
                                     accept=['Foundation tests pass'], role='backend', harness=None, model=None,
-                                    mock='good', force=False, json=True, workflow_key='workflow-test')
+                                    mock='good', force=False, json=True, workflow_key=key, workflow_definition=definition, workflow_node='foundation')
             original = orch.submit_as_orchestrator
             def interrupted(*args):
                 original(*args)
@@ -42,7 +44,7 @@ class WorkflowCliTests(unittest.TestCase):
                         orch.cmd_submit(ns, conn)
                 self.assertEqual(conn.execute('select count(*) from jobs').fetchone()[0], 1)
                 saved = orch.Store('example').snapshot(init=False)
-                self.assertEqual(saved['workflow_pending']['key'], 'workflow-test')
+                self.assertEqual(saved['workflow_pending']['key'], key)
                 with self.assertRaisesRegex(orch.OrchError, 'reconciliation'):
                     orch.cmd_submit(ns, conn)
                 ns.workflow_key = None
@@ -78,9 +80,16 @@ class WorkflowCliTests(unittest.TestCase):
             self.assertEqual(nodes[0]['job']['id'], json.loads(first.stdout)['id'])
             self.assertEqual(nodes[0]['job']['state'], 'queued')
             self.assertEqual(nodes[0]['job']['checks'], [])
+            with closing(sqlite3.connect(state / 'db/proctor.db')) as conn:
+                conn.execute("UPDATE jobs SET state='failed' WHERE id=?", (nodes[0]['job']['id'],))
+                conn.commit()
+            retry = subprocess.run([sys.executable, '-m', 'proctor.cli', 'retry', nodes[0]['job']['id']],
+                                   cwd=ROOT, env=env, text=True, capture_output=True)
+            self.assertNotEqual(retry.returncode, 0, 'generic retry must not strip workflow admission evidence')
+            self.assertIn('workflow', retry.stderr)
             blocked = subprocess.run(cmd[:-1] + ['left'], cwd=ROOT, env=env, text=True, capture_output=True)
             self.assertNotEqual(blocked.returncode, 0)
-            self.assertIn('landing evidence', blocked.stderr)
+            self.assertIn('dependency evidence', blocked.stderr)
             with closing(sqlite3.connect(state / 'db/proctor.db')) as conn:
                 self.assertEqual(conn.execute('select count(*) from jobs').fetchone()[0], 1)
 

@@ -798,7 +798,8 @@ def handle_merge(conn, req, payload):
     base_tip = _rev(owner, repo, f"refs/heads/{base}")
     if base_tip is None:
         raise RuntimeError(f"base branch {base} not found in {repo}")
-    res = {"merged": False, "already": False, "base_before": base_tip, "base_after": base_tip, "post_merge": [], "push": None}
+    res = {"merged": False, "already": False, "base_before": base_tip, "base_after": base_tip, "post_merge": [], "push": None,
+           "project": p['id'], "base_branch": base, "candidate_commit": cand}
     if cur is None:
         # Branch already removed: only acceptable when the base provably has the candidate.
         if _rev(owner, repo, cand) and _is_ancestor(owner, repo, cand, base_tip):
