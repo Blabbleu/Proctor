@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Heuristic release hygiene check; not a replacement for a secret scanner."""
 import argparse
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -13,6 +14,15 @@ SENSITIVE_NAMES = re.compile(r'(^|/)(\.env(?:\..*)?|id_(?:rsa|dsa|ecdsa|ed25519)
 CREDENTIAL = re.compile(r'(?:sk-' + r'[A-Za-z0-9_-]{20,}|gh[pousr]_' + r'[A-Za-z0-9]{20,}|github_pat_' + r'[A-Za-z0-9_]{20,}|-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----|(?:api[_-]?key|access[_-]?token|auth[_-]?token)\s*[=:]\s*[\"\'][A-Za-z0-9_./+-]{20,})', re.I)
 
 
+# Manually inspected screenshots of the fixed CLI demo and synthetic Office
+# fixture. A replacement image needs a fresh review, even at the same path.
+REVIEWED_IMAGES = {
+    'docs/images/hermes-demo.png': 'ffccd84bc9875166f12d1eac20eee16c6da1f68052ad48f720c971c26c66e2ca',
+    'docs/images/office-floor.png': 'b93eeaf78439e7bcd48ad790e24e1c8fda05b8ae065b461deca6db5d67c835db',
+    'docs/images/office-runs.png': '5d0f356d5d685486052329ffc7d1f35cbe6a13fbecbad0b90ae4311ae5ae15fe',
+}
+
+
 def inspect_content(rel, raw, policy=()):
     name = rel.as_posix()
     problems = []
@@ -20,7 +30,7 @@ def inspect_content(rel, raw, policy=()):
         problems.append('sensitive or private filename')
     if any(part.lower() in {'harness', 'harnesses', 'harness-bin'} for part in rel.parts[:-1]):
         problems.append('harness binary directory')
-    if b'\0' in raw:
+    if b'\0' in raw and REVIEWED_IMAGES.get(name) != hashlib.sha256(raw).hexdigest():
         problems.append('binary file requires manual review')
     text = raw.decode('utf-8', 'replace')
     if any(x in text.lower() for x in policy) or ROOT_PATH.search(text):
