@@ -131,7 +131,7 @@ def main():
     before=ledger_bytes()
     env=dict(os.environ,WORKFLOWS_CHECKOUT=str(root))
     trace=Path('/run/proctor-workflow-syscalls.log')
-    server=subprocess.Popen(['strace','-f','-o',str(trace),'-e','trace=openat,readlink,setuid,setgid,setgroups',
+    server=subprocess.Popen(['strace','-f','-o',str(trace),'-e','trace=openat,readlink,%creds',
                              sys.executable,'-m','uvicorn','--app-dir',str(root/'addons/proctor-office/tests'),
                              'hosted_workflows:create_app','--factory','--host','127.0.0.1','--port','18764'],env=env,start_new_session=True)
     try:
@@ -157,10 +157,12 @@ def main():
         os.killpg(server.pid,signal.SIGTERM); server.wait(timeout=10)
         if trace.exists():
             for line in trace.read_text().splitlines():
-                if any(key in line for key in (f'/proc/{pid}/', 'setuid(', 'setgid(', 'setgroups(', 'proctor/cli.py')):
+                if any(key in line for key in (f'/proc/{pid}/', 'setuid(', 'setgid(', 'setreuid(', 'setregid(', 'setresuid(', 'setresgid(', 'setgroups(', 'proctor/cli.py')):
                     print('TRACE',line,flush=True)
     syscalls=trace.read_text()
-    for call in (rf'setgroups\(0, .*\)\s+= 0',rf'setgid\({gid}\)\s+= 0',rf'setuid\({uid}\)\s+= 0',
+    for call in (rf'setgroups\(0, .*\)\s+= 0',
+                 rf'(?:setgid\({gid}\)|setregid\({gid}, {gid}\)|setresgid\({gid}, {gid}, {gid}\))\s+= 0',
+                 rf'(?:setuid\({uid}\)|setreuid\({uid}, {uid}\)|setresuid\({uid}, {uid}, {uid}\))\s+= 0',
                  rf'openat\(.*"/proc/{pid}/environ".*\)\s+= [0-9]+'):
         assert re.search(call,syscalls), 'missing successful syscall '+call
     print('PASS: traced kernel environ access and setgroups/setgid/setuid')
