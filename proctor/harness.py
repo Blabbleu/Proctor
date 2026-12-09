@@ -3,6 +3,9 @@ normalise its event stream. The supervisor never trusts an adapter's claims abou
 from __future__ import annotations
 
 import json
+import os
+import re
+import stat
 from pathlib import Path
 
 from .common import db_meta_role, read_small, role_brief, role_paths
@@ -106,7 +109,7 @@ class Adapter:
     network = True          # needs the model gateway
     resumable = False
 
-    def env(self, job, attempt, token, settings) -> dict:
+    def env(self, job, attempt, token, settings, *, max_turns=120) -> dict:
         return {}
 
     def parse(self, out_dir: Path) -> dict:
@@ -118,7 +121,7 @@ class ClaudeCode(Adapter):
     name = "claude-code"
     resumable = True
 
-    def env(self, job, attempt, token, settings):
+    def env(self, job, attempt, token, settings, *, max_turns=120):
         gw = settings["gateway"]
         return {
             "ANTHROPIC_BASE_URL": f"http://{gw['bind']}:{gw['port']}",
@@ -164,7 +167,7 @@ class Codex(Adapter):
     provider = "openai-codex"
     resumable = True
 
-    def env(self, job, attempt, token, settings):
+    def env(self, job, attempt, token, settings, *, max_turns=120):
         gw = settings["gateway"]
         return {"PROCTOR_GATEWAY_URL": f"http://{gw['bind']}:{gw['port']}/v1", "PROCTOR_GATEWAY_TOKEN": token,
                 "CODEX_HOME": "/home/proctor/.codex", "NO_COLOR": "1", "RUST_LOG": "warn",
@@ -205,6 +208,92 @@ class Codex(Adapter):
         return res
 
 
+def _read_opencode_events(out_dir: Path, max_bytes: int = 50_000_000) -> str | None:
+    """Read a bounded regular single-link file through no-follow directory FDs."""
+    path = Path(out_dir) / "worker.jsonl"
+    parts = path.parts
+    if ".." in parts:
+        return None
+    fds = []
+    try:
+        flags = os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW | os.O_NONBLOCK
+        directory = os.open("/" if path.is_absolute() else ".", flags | os.O_DIRECTORY)
+        fds.append(directory)
+        components = parts[1:] if path.is_absolute() else parts
+        for part in components[:-1]:
+            directory = os.open(part, flags | os.O_DIRECTORY, dir_fd=directory)
+            fds.append(directory)
+        fd = os.open(components[-1], flags, dir_fd=directory)
+        fds.append(fd)
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1 or st.st_size > max_bytes:
+            return None
+        # Even if the file grows after fstat, never consume more than the cap plus one.
+        with os.fdopen(os.dup(fd), "rb") as stream:
+            data = stream.read(max_bytes + 1)
+        return data.decode("utf-8", "replace") if len(data) <= max_bytes else None
+    except OSError:
+        return None
+    finally:
+        for fd in reversed(fds):
+            os.close(fd)
+
+
+class OpenCode(Adapter):
+    """OpenCode's build agent over Proctor's OpenAI Responses gateway, never a host login."""
+    name = "opencode"
+    provider = "openai-codex"
+    resumable = True
+
+    def env(self, job, attempt, token, settings, *, max_turns=120):
+        gw, model = settings["gateway"], job["model"]
+        selected = "openai/" + model
+        config = {
+            "model": selected, "small_model": selected, "enabled_providers": ["openai"],
+            "provider": {"openai": {"whitelist": [model], "options": {
+                "baseURL": f"http://{gw['bind']}:{gw['port']}/v1", "apiKey": "{env:PROCTOR_GATEWAY_TOKEN}"},
+                "models": {model: {"name": model, "options": {"store": False,
+                    "instructions": "Work on the assigned Proctor development task."}}}}},
+            "agents": {"build": {"steps": int(max_turns)}}, "update": "disable", "share": "disabled",
+            "permission": {"*": "deny", "read": "allow", "list": "allow", "glob": "allow", "grep": "allow",
+                           "edit": "allow", "bash": "allow", "external_directory": {"*": "deny", "/job/out/*": "allow"}},
+        }
+        return {"OPENCODE_CONFIG_CONTENT": json.dumps(config), "PROCTOR_GATEWAY_TOKEN": token,
+                **{"OPENCODE_DISABLE_" + flag: "1" for flag in ("AUTOUPDATE", "MODELS_FETCH", "PROJECT_CONFIG",
+                   "DEFAULT_PLUGINS", "LSP_DOWNLOAD", "EXTERNAL_SKILLS", "CLAUDE_CODE")}}
+
+    def parse(self, out_dir):
+        result = {"session_id": None, "result": "", "is_error": False, "subtype": "no_result",
+                  "reported_cost_usd": None, "num_turns": 0, "events": 0, "tools": 0}
+        for line in (_read_opencode_events(out_dir) or "").splitlines():
+            try:
+                event = json.loads(line)
+            except (ValueError, RecursionError):
+                continue
+            if not isinstance(event, dict):
+                continue
+            result["events"] += 1
+            sid, kind = event.get("sessionID"), event.get("type")
+            if isinstance(sid, str) and re.fullmatch(r"ses_[a-zA-Z0-9_-]{1,100}", sid) and not result["session_id"]:
+                result["session_id"] = sid
+            part = event.get("part")
+            if not isinstance(part, dict):
+                part = {}
+            if kind == "step_finish":
+                result["num_turns"] += 1
+                if part.get("reason") == "stop":
+                    result["subtype"] = "success"
+            elif kind == "tool_use":
+                result["tools"] += 1
+            elif kind == "text" and isinstance(part.get("text"), str):
+                result["result"] = part["text"][:4000]
+            elif kind == "error":
+                result["is_error"] = True
+        if result["is_error"]:
+            result["subtype"] = "error"
+        return result
+
+
 class Mock(Adapter):
     """Deterministic scripted worker for pipeline verification. Makes no model calls."""
     name = "mock"
@@ -213,7 +302,7 @@ class Mock(Adapter):
 
     def parse(self, out_dir):
         res = {"session_id": "mock", "result": None, "is_error": False, "subtype": "mock", "events": 0}
-        for line in (read_small(out_dir / "worker.jsonl") or "").splitlines():
+        for line in (read_small(out_dir / "worker.jsonl", 50_000_000) or "").splitlines():
             try:
                 ev = json.loads(line)
             except ValueError:
@@ -224,14 +313,17 @@ class Mock(Adapter):
         return res
 
 
-ADAPTERS = {a.name: a for a in (ClaudeCode(), Codex(), Mock())}
+ADAPTERS = {a.name: a for a in (ClaudeCode(), Codex(), OpenCode(), Mock())}
 
 
 def default_harness_for(model: str, project: dict) -> str:
     """Pick the harness that serves a model's provider (first allowed one for the project)."""
     from .common import provider_for
     prov = provider_for(model)
-    for name in project["harness"].get("allowed", []):
-        if name in ADAPTERS and ADAPTERS[name].provider == prov:
+    allowed = project["harness"].get("allowed", [])
+    if project["harness"]["default"] == "opencode" and "opencode" in allowed and prov == "openai-codex":
+        return "opencode"
+    for name in allowed:
+        if name != "opencode" and name in ADAPTERS and ADAPTERS[name].provider == prov:
             return name
     return project["harness"]["default"]
