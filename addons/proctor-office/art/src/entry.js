@@ -11,7 +11,7 @@ function Page({ ctx }) {
 export default {
   id: ID,
   name: "Proctor",
-  version: "1.2.1",
+  version: "1.3.0",
   register(ctx) {
     ctx.register({
       id: "page",
