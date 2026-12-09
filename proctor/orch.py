@@ -516,7 +516,7 @@ def capacity(conn, settings, pid, p, st, view, model="", t=None, lane="main") ->
     t = t or clock()
     o = p["orchestrator"]
     reasons = []
-    if st.get("workflow_pending"):
+    if "workflow_pending" in st:
         reasons.append("workflow submission requires operator reconciliation before further orchestrator submissions")
     main_subs = [s for s in st["submitted"] if lane_of(s) != "research"]
     act = active_job(conn, pid)
@@ -642,6 +642,10 @@ def submit_as_orchestrator(fn, ns, conn) -> dict:
             conn.execute("ROLLBACK")
             raise OrchError(f"job {res.get('id')} would be {res.get('state')}: {res.get('reason')}")
         conn.execute("UPDATE jobs SET meta=json_set(COALESCE(meta,'{}'), '$.origin', 'orchestrator') WHERE id=?", (res["id"],))
+        reservation = getattr(ns, '_workflow_reservation', None)
+        if reservation:
+            conn.execute("UPDATE jobs SET meta=json_set(meta, '$.workflow_reservation', ?, '$.workflow_lane', ?) WHERE id=?",
+                         (reservation['nonce'], reservation['lane'], res['id']))
         conn.execute("COMMIT")
         return res
     except BaseException:
@@ -667,7 +671,6 @@ def run_cli(fn, ns, conn) -> dict:
 
 def record_submission(st: dict, jid: str, lane: str = "main"):
     st["submitted"].append({"job": jid, "ts": clock(), **({"lane": lane} if lane != "main" else {})})
-    st["submitted"] = st["submitted"][-300:]
 
 
 def mark_handled(st: dict, j, outcome: str, note: str = "", **extra):
@@ -970,7 +973,7 @@ def cmd_submit(a, conn):
     with store.locked() as st:
         workflow_key = getattr(a, "workflow_key", None)
         if workflow_key:
-            if st.get("workflow_pending"):
+            if "workflow_pending" in st:
                 raise OrchError("workflow submission requires operator reconciliation")
             rows = conn.execute("SELECT id, state FROM jobs WHERE project=? AND idem_key=?", (a.project, workflow_key)).fetchall()
             if rows:
@@ -996,20 +999,26 @@ def cmd_submit(a, conn):
             # Persist a write-ahead hold under the same project lock. If the process
             # dies after SQLite admission but before state accounting, later
             # orchestrator submissions fail closed instead of evading caps.
-            st["workflow_pending"] = {"key": key, "lane": lane, "ts": t}
+            from . import workflow_recovery
+            st["workflow_pending"] = workflow_recovery.reservation(key, lane, t, title, goal, acc, role)
             store.write("state.json", json.dumps(st, indent=1, sort_keys=True, default=str) + "\n")
         ns = argparse.Namespace(project=a.project, goal=goal, accept=acc, title=title, harness=a.harness,
                      model=req_model or (p["orchestrator"]["task_model"] or None) if hname != "mock" else None,
                      mock=a.mock, key=key, quiet=True, retry_of=None, role=role)
+        if workflow_key:
+            ns._workflow_auth = _cli()._WORKFLOW_AUTH
+            ns._workflow_reservation = st['workflow_pending']
         res = submit_as_orchestrator(_cli().cmd_submit, ns, conn)
         if res.get("duplicate"):
             if workflow_key:
                 raise OrchError("unexpected duplicate after workflow reservation; operator reconciliation required")
             emit(a, res, f"duplicate: job {res['id']} ({res['state']}) already exists for this title today")
             return
-        record_submission(st, res["id"], lane)
         if workflow_key:
+            st['submitted'].append({'job': res['id'], 'ts': t, **({'lane': lane} if lane != 'main' else {})})
             st.pop("workflow_pending", None)
+        else:
+            record_submission(st, res["id"], lane)
     emit(a, {**res, "lane": lane}, res["id"] + (" (research lane)" if lane == "research" else ""))
 
 

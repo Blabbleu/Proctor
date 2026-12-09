@@ -18,6 +18,7 @@ from proctor.common import (ACTIVE, JOB_ID_RE, STATE, TERMINAL, ProjectError, is
                               PROVIDER_LABEL, QUOTA_ROW, provider_for, role_model)
 from proctor.broker import quota_block_reason, remaining_allowance  # noqa: E402
 
+_WORKFLOW_AUTH = object()
 
 def out(obj, as_json, text):
     print(json.dumps(obj, indent=1, default=str) if as_json else text)
@@ -78,6 +79,8 @@ def cmd_submit(a, conn):
         if not (b.get("per_task_usd", 0) > 0 and b.get("per_day_usd", 0) > 0 and b.get("per_month_usd", 0) > 0):
             sys.exit("no spending ceiling configured in /etc/proctor/settings.toml [budget]; refusing paid runs")
     key = a.key or None
+    if key and key.startswith('workflow-') and getattr(a, '_workflow_auth', None) is not _WORKFLOW_AUTH:
+        sys.exit('workflow idempotency keys are reserved')
     if key:
         ex = conn.execute("SELECT id, state FROM jobs WHERE idem_key=? AND project=?", (key, p["id"])).fetchone()
         if ex:

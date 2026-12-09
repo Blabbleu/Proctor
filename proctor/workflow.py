@@ -130,6 +130,9 @@ def add_parsers(sp):
     advance = sp.add_parser('advance', help='submit one eligible root node through orchestrator policy')
     advance.add_argument('definition')
     advance.add_argument('node')
+    reconcile = sp.add_parser('reconcile', help='recover one interrupted workflow admission')
+    reconcile.add_argument('definition')
+    reconcile.add_argument('node')
 
 
 def dispatch(a, conn):
@@ -137,7 +140,10 @@ def dispatch(a, conn):
     try:
         definition = read_definition(a.definition)
         result = inspect_workflow(definition, conn)
-        if a.workflow_cmd == 'advance':
+        if a.workflow_cmd == 'reconcile':
+            from . import workflow_recovery
+            result = workflow_recovery.reconcile(definition, a.node, conn)
+        elif a.workflow_cmd == 'advance':
             node = next((n for n in definition['nodes'] if n['id'] == a.node), None)
             if node is None:
                 raise WorkflowError('unknown node')
