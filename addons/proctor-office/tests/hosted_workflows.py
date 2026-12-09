@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Disposable GitHub-hosted runner only: actual installed supervisor HTTP smoke."""
+from contextlib import closing
 import hashlib
 import importlib.util
 import json
@@ -66,7 +67,7 @@ def main():
     for _ in range(100):
         if db.exists():
             try:
-                with sqlite3.connect(db.absolute().as_uri()+'?mode=ro',uri=True) as c:
+                with closing(sqlite3.connect(db.absolute().as_uri()+'?mode=ro',uri=True)) as c:
                     if c.execute('select count(*) from jobs').fetchone()[0] == 0: break
             except sqlite3.Error: pass
         time.sleep(.1)
@@ -116,7 +117,7 @@ def main():
                  rf'openat\(.*"/proc/{pid}/environ".*\)\s+= [0-9]+'):
         assert re.search(call,syscalls), 'missing successful syscall '+call
     print('PASS: traced kernel environ access and setgroups/setgid/setuid')
-    with sqlite3.connect(db.absolute().as_uri()+'?mode=ro',uri=True) as c:
+    with closing(sqlite3.connect(db.absolute().as_uri()+'?mode=ro',uri=True)) as c:
         assert c.execute('select count(*) from jobs').fetchone()[0] == 0
     assert ledger_users()=={pid}
     assert ledger_bytes()==before, ('ledger content changed',before,ledger_bytes())
