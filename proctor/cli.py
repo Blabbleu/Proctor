@@ -340,6 +340,10 @@ def main():
     workflow.add_parsers(w.add_subparsers(dest="workflow_cmd", required=True, metavar="COMMAND"))
     a = ap.parse_args()
     os.umask(0o007)
+    if a.cmd == "workflow" and a.workflow_cmd in ("preview", "status"):
+        from contextlib import closing
+        with closing(db.connect_readonly()) as conn:
+            return workflow.dispatch(a, conn)
     conn = db.connect()
     if a.cmd == "orch":
         return orch.dispatch(a, conn)
