@@ -646,6 +646,8 @@ def submit_as_orchestrator(fn, ns, conn) -> dict:
         if reservation:
             conn.execute("UPDATE jobs SET meta=json_set(meta, '$.workflow_reservation', ?, '$.workflow_lane', ?) WHERE id=?",
                          (reservation['nonce'], reservation['lane'], res['id']))
+            conn.execute("UPDATE jobs SET meta=json_set(meta, '$.workflow_base_guard', json(?)) WHERE id=?",
+                         (json.dumps(ns._workflow_base_guard), res['id']))
         conn.execute("COMMIT")
         return res
     except BaseException:
@@ -1006,6 +1008,8 @@ def cmd_submit(a, conn):
                      model=req_model or (p["orchestrator"]["task_model"] or None) if hname != "mock" else None,
                      mock=a.mock, key=key, quiet=True, retry_of=None, role=role)
         if workflow_key:
+            # Only root nodes can reach this point until landed dependencies are verified.
+            ns._workflow_base_guard = {"key": key, "project": a.project, "base_branch": p["base_branch"], "candidates": []}
             ns._workflow_auth = _cli()._WORKFLOW_AUTH
             ns._workflow_reservation = st['workflow_pending']
         res = submit_as_orchestrator(_cli().cmd_submit, ns, conn)
