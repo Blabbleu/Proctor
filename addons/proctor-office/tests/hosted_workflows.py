@@ -60,6 +60,10 @@ def main():
     cfg.write_text(cfg.read_text()+'\n[roles.backend]\nbrief="orchestrator.md"\npaths=["src/*"]\n')
     wf=cfg.parent/'workflows'; wf.mkdir()
     cmd('cp','/opt/proctor/tests/fixtures/workflow-diamond.json',str(wf/'diamond.json'))
+    os.chown(wf,0,0); os.chmod(wf,0o755)
+    os.chown(wf/'diamond.json',0,0); os.chmod(wf/'diamond.json',0o644)
+    for p in (cfg.parent,wf,wf/'diamond.json'):
+        st=p.stat(); print('registration',p,'uid',st.st_uid,'mode',oct(st.st_mode & 0o7777),flush=True)
     for part in ('','db','run','repos','jobs','xfer','build'):
         p=Path('/var/lib/proctor')/part; p.mkdir(exist_ok=True); os.chown(p,uid,gid)
     # Use the actual checked-in unit, without its ancillary broker/docker dependencies.
