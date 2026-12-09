@@ -76,7 +76,22 @@ def main():
     assert pid > 1 and Path(f'/proc/{pid}').stat().st_uid == uid
     assert Path(f'/proc/{pid}/cmdline').read_bytes().split(b'\0')[:2] == [b'/usr/bin/python3',b'/opt/proctor/proctor/supervisor.py']
     # Actual kernel access, no mocked reads or env fallback; do not print environment.
-    Path(f'/proc/{pid}/environ').read_bytes()
+    envdata=Path(f'/proc/{pid}/environ').read_bytes().split(b'\0')
+    for key,expected in ((b'PROCTOR_ETC=',b'/etc/proctor'),(b'PROCTOR_STATE=',b'/var/lib/proctor')):
+        values=[v[len(key):] for v in envdata if v.startswith(key)]
+        print('environment check',key.decode(),len(values),not values or values==[expected],flush=True)
+    spec=importlib.util.spec_from_file_location('diagnostic_office_api',root/'addons/proctor-office/dashboard/plugin_api.py')
+    api=importlib.util.module_from_spec(spec); spec.loader.exec_module(api)
+    ticks=int(Path(f'/proc/{pid}/stat').read_text().rsplit(')',1)[1].split()[19])
+    started=time.time()-float(Path('/proc/uptime').read_text().split()[0])+ticks/os.sysconf('SC_CLK_TCK')
+    try:
+        with api.closing_fd(api.workflow_root(Path('/opt/proctor/proctor'))) as fd:
+            print('package names',api.workflow_entries(fd,512),'age',time.time()-os.fstat(fd).st_ctime,'started',time.time()-started,flush=True)
+            api.workflow_package_trusted(fd,started)
+        print('package verification passed',flush=True)
+    except Exception as exc:
+        print('package verification failed',type(exc).__name__,str(exc),flush=True)
+        raise
     assert any(os.readlink(p)==str(db) for p in Path(f'/proc/{pid}/fd').iterdir() if p.is_symlink())
     def ledger_users():
         p = subprocess.run(['fuser',str(db)],capture_output=True,text=True)
