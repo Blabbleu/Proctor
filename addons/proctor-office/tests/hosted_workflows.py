@@ -35,6 +35,7 @@ def cmd(*args, **kw):
 def main():
     if os.geteuid() != 0 or os.environ.get('GITHUB_ACTIONS') != 'true' or os.environ.get('RUNNER_ENVIRONMENT') != 'github-hosted':
         raise SystemExit('Requires sudo on a disposable GitHub-hosted runner')
+    os.umask(0o022)
     root = Path(sys.argv[1]).resolve()
     for path in ('/opt/proctor', '/etc/proctor', '/var/lib/proctor', '/etc/systemd/system/proctor-supervisor.service'):
         if Path(path).exists(): raise SystemExit('Refusing existing installation: '+path)
@@ -51,6 +52,8 @@ def main():
     subprocess.run(['tar','-x','-C','/opt/proctor'],stdin=archive.stdout,check=True)
     archive.stdout.close()
     if archive.wait(): raise RuntimeError('git archive failed')
+    cmd('chown','-R','root:root','/opt/proctor')
+    cmd('chmod','-R','go-w','/opt/proctor')
     assert not Path('/opt/proctor/proctor/__init__.py').exists()
     cmd('cp','-a','/opt/proctor/config','/etc/proctor')
     cfg=Path('/etc/proctor/projects/example/project.toml')
