@@ -100,6 +100,22 @@ def main():
         for path in (Path('/'),Path('/opt'),Path('/opt/proctor'),Path('/opt/proctor/proctor')):
             st=path.stat(); print('ancestor',path,'uid',st.st_uid,'mode',oct(st.st_mode & 0o7777),flush=True)
         raise
+    with api.closing_fd(api.workflow_root(Path('/etc/proctor/projects'))) as pr:
+        with api.closing_fd(api.workflow_open(pr,'example',True)) as project:
+            with api.closing_fd(api.workflow_open(project,'workflows',True)) as directory:
+                with api.closing_fd(api.workflow_open(directory,'diamond.json')) as definition:
+                    try:
+                        item=api.workflow_item('example','diamond',definition,(Path('/etc/proctor'),'/usr/local/bin/proctor','proctor'))
+                        print('direct item',item,flush=True)
+                    except Exception as exc:
+                        print('direct item failed',type(exc).__name__,str(exc),flush=True)
+                        os.lseek(definition,0,os.SEEK_SET)
+                        script="import sys; sys.path.insert(0, '/opt/proctor'); from proctor.cli import main; main()"
+                        diag=subprocess.run(['/usr/bin/python3','-I','-c',script,'--json','workflow','status',f'/proc/self/fd/{definition}'],
+                            user=uid,group=gid,extra_groups=[],pass_fds=(definition,),capture_output=True,timeout=10,
+                            cwd='/',env={'HOME':'/var/lib/proctor','USER':'proctor','PATH':'/usr/bin:/bin','LC_ALL':'C.UTF-8'})
+                        print('status rc',diag.returncode,'stderr',diag.stderr.decode(errors='replace'),flush=True)
+                        raise
     assert any(os.readlink(p)==str(db) for p in Path(f'/proc/{pid}/fd').iterdir() if p.is_symlink())
     def ledger_users():
         p = subprocess.run(['fuser',str(db)],capture_output=True,text=True)
