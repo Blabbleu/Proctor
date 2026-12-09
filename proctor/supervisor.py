@@ -621,6 +621,12 @@ class Supervisor:
         head = git(mirror, "rev-parse", f"refs/remotes/source/{project['base_branch']}").stdout.strip()
         if head != res["head"]:
             raise Blocked("blocked_environment", "bundle head does not match reported source head")
+        if (job["idem_key"] or "").startswith("workflow-") or "workflow_base_guard" in m:
+            from proctor.workflow_base import verify_base, BaseMismatch
+            try:
+                verify_base(mirror, head, project, job, m)
+            except BaseMismatch as exc:
+                raise Blocked("blocked_environment", str(exc)) from exc
         self.upd(job["id"], base_commit=head)
         job = db.job(self.conn, job["id"])
         self.set_meta(job, source_remote=res.get("remote"))

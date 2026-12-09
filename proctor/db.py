@@ -176,6 +176,24 @@ def connect(path: Path | None = None) -> sqlite3.Connection:
     return conn
 
 
+def connect_readonly(path: Path | None = None) -> sqlite3.Connection:
+    """Open an existing live ledger without writer initialization.
+
+    SQLite may still use WAL shared-memory coordination for a live database;
+    application data is read-only, not an immutable snapshot.
+    """
+    path = path or (STATE / "db" / "proctor.db")
+    conn = sqlite3.connect(path.absolute().as_uri() + "?mode=ro", uri=True,
+                           timeout=30, isolation_level=None)
+    try:
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA query_only=ON")
+    except BaseException:
+        conn.close()
+        raise
+    return conn
+
+
 def init(conn: sqlite3.Connection) -> None:
     conn.executescript(SCHEMA)
     # v2: quota held one row (CHECK id = 1); now one row per provider.
