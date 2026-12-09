@@ -1,0 +1,25 @@
+name: Disposable mock supervisor
+on:
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  mock-supervisor:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: Run mock lifecycle on this disposable runner
+        run: |
+          set -euo pipefail
+          # Use only checked-in bytes. Service users must not need access to the runner's HOME.
+          checkout=$(mktemp -d /tmp/proctor-checked-source.XXXXXXXX)
+          chmod 755 "$checkout"
+          git archive HEAD | tar -x -C "$checkout"
+          sudo /usr/bin/python3 "$checkout/examples/hosted_first_run.py" \
+            --i-understand-this-host-is-disposable \
+            --receipt "$RUNNER_TEMP/proctor-sample-receipt.json"
+          cat "$RUNNER_TEMP/proctor-sample-receipt.json"
