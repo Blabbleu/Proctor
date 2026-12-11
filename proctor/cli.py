@@ -194,7 +194,8 @@ def cmd_cancel(a, conn):
         sys.exit(f"{j['id']} is already {j['state']}")
     conn.execute("UPDATE jobs SET cancel_requested=1 WHERE id=?", (j["id"],))
     db.event(conn, j["id"], "cancel", "cancel requested via cli")
-    print(f"{j['id']} cancel requested (supervisor stops the runner within a few seconds; work in progress is preserved)")
+    print(f"{j['id']} cancel requested; a recorded runner must be verified stopped before the job ends. "
+          "Work preservation is best-effort.")
 
 
 def cmd_retry(a, conn):
