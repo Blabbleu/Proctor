@@ -38,6 +38,10 @@ Read [SECURITY.md](../SECURITY.md) first. Docker-group membership grants root-eq
 
 Do not start a copied broker unit until its Hermes interpreter and credential integration are correct. Do not edit production registry or firewall settings from inside a worker.
 
+## Updating an existing instance
+
+[Keep projects across compatible updates](project-updates.md). Change the shared runtime once, not each project. Let current jobs finish before switching.
+
 ## Inspect the installed system
 
 Run these only in the operator-configured environment; unlike the demo, they address real service state:

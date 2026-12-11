@@ -711,12 +711,18 @@ def analyze(conn, settings, pid, p, st) -> dict:
     rcap = capacity(conn, settings, pid, p, st, view, rmodel, lane="research") \
         if p["orchestrator"]["research_tasks_per_night"] > 0 and rrole in p["roles"] else None
     review = needs_review(conn, pid, st)
+    # Opt in for an imported swe-pilot instance; public Proctor's default remains unchanged.
+    hold_h = p["orchestrator"].get("hold_recheck_hours", 24)
+    holds = bool(os.environ.get("PROCTOR_LEGACY_HOLD_RECHECK") == "1" and hold_h and not review
+                 and not cap["active"] and cap["open_reviews"] >= cap["max_open"]
+                 and clock() - (st["last_wake"] or st["enabled_at"] or 0) > hold_h * 3600)
     return {"pid": pid, "p": p, "st": st, "view": view, "store": store, "cap": cap, "rcap": rcap, "review": review,
             "decisions_sha": dsha, "decisions_changed": dsha is not None and dsha != st["decisions_sha"],
             "needs": [n for n, ok in (("review", bool(review)),
                                       ("decisions", dsha is not None and dsha != st["decisions_sha"]),
                                       ("plan", cap["ok"]),
-                                      ("research", bool(rcap and rcap["ok"]))) if ok]}
+                                      ("research", bool(rcap and rcap["ok"])),
+                                      ("holds", holds)) if ok]}
 
 
 
@@ -796,6 +802,12 @@ def build_context(conn, settings, an, header: list[str] | None = None) -> str:
     if not o["enabled"]:
         L.append("NOTE: [orchestrator].enabled = false for this project; the gate will not wake the agent for it.")
     L += ["", f"needs now: {', '.join(an['needs']) or 'nothing'}", ""]
+    if "holds" in an["needs"]:
+        L += ["HOLDS: every review slot has been held with no wake for "
+              f"{o.get('hold_recheck_hours', 24)} h. Re-check each held job (still fast-forwardable? approval pending or "
+              "unanswered? QA verdict current?). Follow the existing approval and merge rules. Ask the owner only "
+              "for decisions that still need them. If nothing changed and the owner was already reminded in the last 24 h, "
+              "reply [SILENT].", ""]
     view = an["view"].load()
     L.append(f"## Base branch `{p['base_branch']}` of {p['source']['path']}")
     if view.ok:
@@ -886,7 +898,7 @@ def cmd_gate(a, conn):
         else:
             lines.append(f"{pid}: idle — nothing to review, no new decisions; plan blocked: " + "; ".join(an["cap"]["reasons"]))
     if cands:
-        prio = {"review": 0, "decisions": 1, "plan": 2, "research": 2}
+        prio = {"review": 0, "decisions": 1, "plan": 2, "research": 2, "holds": 3}
         cands.sort(key=lambda an: (prio[an["needs"][0]], an["st"]["last_wake"] or 0, an["pid"]))
         an, store = cands[0], cands[0]["store"]
         with store.locked() as st:
