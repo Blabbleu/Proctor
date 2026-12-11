@@ -101,6 +101,26 @@ def inspect(name):
     return {"state": json.loads(st), "labels": json.loads(labels)}
 
 
+def exit_observed(st):
+    return (isinstance(st, dict) and st.get("Status") == "exited"
+            and all(st.get(k) is False for k in ("Running", "Paused", "Restarting", "Dead"))
+            and type(st.get("Pid")) is int and st["Pid"] == 0 and type(st.get("ExitCode")) is int)
+
+
+def created_observed(st):
+    return (st.get("Status") == "created" and type(st.get("Pid")) is int and st["Pid"] == 0
+            and st.get("StartedAt") == "0001-01-01T00:00:00Z"
+            and all(st.get(k) is False for k in ("Running", "Paused", "Restarting", "Dead")))
+
+
+def docker_daemon_id():
+    r = docker("info", "--format", "{{.ID}}", timeout=10)
+    ident = r.stdout.strip()
+    if not r.returncode and re.fullmatch(r"[A-Za-z0-9_:-]{1,128}", ident):
+        return ident
+    return None
+
+
 def proctor_gid():
     return grp.getgrnam("proctor").gr_gid
 
@@ -209,10 +229,26 @@ class Supervisor:
         if job["state"] in TERMINAL:
             return
         self.revoke_tokens(job_id)
+        if state != "cancelled" and job["cancel_requested"]:
+            return  # Only the explicit cancellation path may complete this request.
         if job["phase_container"]:
-            docker("rm", "-f", job["phase_container"])
-        if job["current_attempt"]:
-            self.end_attempt(job["current_attempt"], "aborted" if state != "ready_for_review" else "done", note=reason)
+            if state != "cancelled":
+                intent = {"state": state, "reason": reason[:2000], "preserve": preserve}
+                if db.meta(job).get("finish_pending") != intent:
+                    self.set_meta(job, finish_pending=intent)
+            if not self.retire_phase(job):
+                return self.finish_hold(job, state, "runner identity or exit not verified")
+            job = db.job(self.conn, job_id)
+        if job["current_attempt"] and not self.conn.execute(
+            "SELECT 1 FROM attempts WHERE job_id=? AND id=? AND seq=? AND ended_at IS NOT NULL",
+            (job_id, job["current_attempt"], job["attempt_seq"]),
+        ).fetchone():
+            return self.finish_hold(job, state, "open attempt without a recorded runner")
+        if self.conn.execute("SELECT 1 FROM attempts WHERE job_id=? AND status='lost' AND container IS NOT NULL LIMIT 1",
+                             (job_id,)).fetchone():
+            return self.finish_hold(job, state, "previous runner exit was not verified")
+        if state != "cancelled" and job["cancel_requested"]:
+            return
         if preserve and state != "ready_for_review" and (self.jdir(job_id) / "work" / ".git").exists():
             try:
                 p = self.export(job, tag="preserved")
@@ -220,8 +256,12 @@ class Supervisor:
                     self.ev(job_id, "preserve", f"work in progress saved to {p}", bytes=p.stat().st_size)
             except Exception as e:
                 self.ev(job_id, "preserve", f"could not export work in progress: {e}")
-        self.upd(job_id, state=state, reason=reason[:2000], finished_at=now(), phase_container=None,
-                 phase_deadline=None, current_attempt=None)
+        saved = self.conn.execute("UPDATE jobs SET state=?, reason=?, finished_at=?, phase_deadline=NULL, "
+                                  "current_attempt=NULL WHERE id=? AND phase_container IS NULL "
+                                  "AND (?='cancelled' OR cancel_requested=0)",
+                                  (state, reason[:2000], now(), job_id, state))
+        if saved.rowcount != 1:
+            return
         self.drop_snapshot(job_id)
         self.ev(job_id, "state", f"{state}: {reason}")
         job = db.job(self.conn, job_id)
@@ -449,21 +489,61 @@ class Supervisor:
 
     # ---------------------------------------------------------------- detached phase containers
     def launch(self, job, project, phase, mode, mounts, env, network="none", minutes=30, tmpfs_work=False, kind=None):
-        aid, seq = self.new_attempt(job, kind or phase)
+        jid = job["id"]
+        seq = job["attempt_seq"] + 1
+        aid = f"{jid}-a{seq}"
         name = f"proctor-{job['id']}-{seq}-{phase}"
         labels = {"proctor.job": job["id"], "proctor.attempt": aid, "proctor.phase": phase}
         args = run_args(self.settings, project, name, labels, mounts, {**env, "PROCTOR_ATTEMPT": aid}, network, job["image"],
                         tmpfs_work=tmpfs_work)
-        args.insert(1, "-d")
+        args[0] = "create"
         args += ["bash", "/opt/proctor/run.sh", mode]
         deadline = min(job["deadline"] or now() + minutes * 60, now() + minutes * 60)
+        daemon_id = docker_daemon_id()
+        if daemon_id is None:
+            raise RuntimeError("could not identify Docker daemon before launch")
+
+        # Build the entire command before opening an attempt. Commit the
+        # attempt and its lookup name together before contacting Docker: a
+        # crash cannot leave an open attempt with no recorded runner identity.
+        self.conn.execute("BEGIN IMMEDIATE")
+        try:
+            current = db.job(self.conn, jid)
+            if current["cancel_requested"]:
+                self.conn.execute("ROLLBACK")
+                return None
+            if (current["state"] not in ACTIVE or current["phase_container"] is not None
+                    or current["attempt_seq"] != job["attempt_seq"] or db.meta(current).get("finish_pending")):
+                raise RuntimeError("detached launch no longer matches the current job")
+            self.new_attempt(current, kind or phase)
+            self.conn.execute("UPDATE attempts SET container=? WHERE id=?", (name, aid))
+            self.upd(jid, phase_container=name, phase_started_at=now(), phase_deadline=deadline, kill_reason=None)
+            self.conn.execute("INSERT INTO detached_launches(attempt_id, daemon_id) VALUES (?,?)", (aid, daemon_id))
+            self.conn.execute("COMMIT")
+        except BaseException:
+            if self.conn.in_transaction:
+                self.conn.execute("ROLLBACK")
+            raise
+
         r = docker(*args, timeout=120)
+        cid = r.stdout.strip()
+        if r.returncode or not re.fullmatch(r"[0-9a-f]{64}", cid) or docker_daemon_id() != daemon_id:
+            self.phase_hold(db.job(self.conn, jid), f"Docker create not confirmed (exit {r.returncode})")
+            return None
+        # Only this controller can issue start, and only after committing the
+        # exact ID. A successor never issues start for a previously claimed ID.
+        pinned = self.conn.execute(
+            "UPDATE detached_launches SET container_id=? WHERE attempt_id=? AND container_id IS NULL "
+            "AND EXISTS (SELECT 1 FROM jobs WHERE id=? AND current_attempt=? AND phase_container=? AND cancel_requested=0)",
+            (cid, aid, jid, aid, name),
+        )
+        if pinned.rowcount != 1:
+            return None
+        r = docker("start", cid, timeout=120)
         if r.returncode:
-            self.end_attempt(aid, "error", note=r.stderr[-500:])
-            raise RuntimeError(f"container start failed: {r.stderr.strip()[-500:]}")
-        self.conn.execute("UPDATE attempts SET container=? WHERE id=?", (name, aid))
-        self.upd(job["id"], phase_container=name, phase_started_at=now(), phase_deadline=deadline, kill_reason=None)
-        self.ev(job["id"], "launch", f"{phase} container {name} (attempt {aid})", deadline=iso(deadline))
+            self.phase_hold(db.job(self.conn, jid), f"Docker start not confirmed (exit {r.returncode})")
+            return None
+        self.ev(jid, "launch", f"{phase} container {name} (attempt {aid})", deadline=iso(deadline))
         return aid
 
     def data_mounts(self, job, project, checks):
@@ -702,21 +782,105 @@ class Supervisor:
         res["rows"] = rows
         return res
 
+    def phase_hold(self, job, detail):
+        reason = f"runner observation pending: {detail}"
+        if job["reason"] != reason:
+            self.upd(job["id"], reason=reason)
+            self.ev(job["id"], "phase_hold", reason)
+
+    def detached_claim(self, job):
+        return self.conn.execute("SELECT * FROM detached_launches WHERE attempt_id=?",
+                                 (job["current_attempt"],)).fetchone()
+
+    def phase_attempt(self, job):
+        return self.conn.execute("SELECT * FROM attempts WHERE job_id=? AND id=? AND seq=? AND container=?",
+                                 (job["id"], job["current_attempt"], job["attempt_seq"], job["phase_container"])).fetchone()
+
+    def retire_unstarted(self, job, attempt, claim, observed):
+        """Release create-only attempts, or fence a pinned start by removing its exact ID."""
+        cid = claim["container_id"]
+        try:
+            if cid is None:
+                # An old create may still finish, but cannot execute the worker:
+                # only start by a committed ID can execute it. Never reuse this name.
+                if observed and not created_observed(observed[1]):
+                    return False
+                if observed and docker_daemon_id() == claim["daemon_id"]:
+                    self.remove_stopped_phase(job["id"], observed[0])
+                status = "not_started"
+            else:
+                if not re.fullmatch(r"[0-9a-f]{64}", cid) or docker_daemon_id() != claim["daemon_id"]:
+                    return False
+                if observed and observed[0] == cid and created_observed(observed[1]):
+                    self.conn.execute("UPDATE detached_launches SET retiring=1 WHERE attempt_id=?", (attempt["id"],))
+                    # No -f: a concurrent start must either win (remove fails),
+                    # or lose to removal (the exact ID can never start again).
+                    if docker("rm", cid, timeout=5).returncode:
+                        return False
+                elif observed is None and claim["retiring"]:
+                    # Recover a crash during/after removal. A failed inspect
+                    # alone is not absence; require successful exact inventory
+                    # on the same daemon before and after the read.
+                    listed = docker("ps", "-aq", "--no-trunc", "--filter", f"id={cid}", timeout=5)
+                    if listed.returncode or listed.stdout.strip() or docker_daemon_id() != claim["daemon_id"]:
+                        return False
+                else:
+                    return False
+                status = "launch_discarded"
+        except (OSError, subprocess.TimeoutExpired):
+            return False
+        self.end_attempt(attempt["id"], status, note="detached launch retired without using runner output")
+        self.upd(job["id"], phase_container=None)
+        self.ev(job["id"], "recover", f"retired detached launch {attempt['id']} ({status})")
+        return True
+
     def step_container(self, job, project):
-        c = inspect(job["phase_container"])
-        if c is None:
+        jid, phase_name = job["id"], job["phase_container"]
+        claim = self.detached_claim(job) if phase_name else None
+        attempt = self.phase_attempt(job) if claim is not None else None
+        if claim is not None and attempt is None:
+            return self.phase_hold(job, "recorded launch does not match its attempt")
+        observed = None
+        target = (claim["container_id"] or phase_name) if claim is not None else phase_name
+        try:
+            if attempt is not None:
+                observed = self.cancel_observation(target, job, attempt)
+                c = {"state": observed[1]} if observed else None
+            else:
+                c = inspect(phase_name) if phase_name else None
+        except (ValueError, OSError, subprocess.TimeoutExpired):
+            c = None
+        job = db.job(self.conn, jid)
+        if job["cancel_requested"] or job["phase_container"] != phase_name:
+            return
+        if claim is not None and attempt is not None and (
+                claim["container_id"] is None or (observed and created_observed(observed[1])) or (not observed and claim["retiring"])):
+            if self.retire_unstarted(job, attempt, claim, observed):
+                return self.recover_missing(db.job(self.conn, jid), project)
+            return self.phase_hold(job, "detached launch retirement is unverified")
+        if not phase_name:
+            attempt = self.conn.execute("SELECT ended_at, status FROM attempts WHERE job_id=? AND id=?",
+                                        (jid, job["current_attempt"])).fetchone()
+            if job["current_attempt"] and (attempt is None or attempt["ended_at"] is None or attempt["status"] == "lost"):
+                return self.phase_hold(job, "previous runner was not accounted for")
             return self.recover_missing(job, project)
-        if c["labels"].get("proctor.attempt") != job["current_attempt"]:
-            self.ev(job["id"], "stale", f"ignoring container {job['phase_container']} from attempt {c['labels'].get('proctor.attempt')}")
-            docker("rm", "-f", job["phase_container"])
-            return self.recover_missing(job, project)
+        if not c or not isinstance(c["state"], dict):
+            return self.phase_hold(job, "recorded container is unobservable")
+        labels = c.get("labels")
+        if claim is None and (not isinstance(labels, dict) or labels.get("proctor.job") != jid
+                              or not job["current_attempt"] or labels.get("proctor.attempt") != job["current_attempt"]):
+            return self.phase_hold(job, "recorded container identity does not match")
         st = c["state"]
+        if not st.get("Running") and not exit_observed(st):
+            return self.phase_hold(job, "recorded container exit is unverified")
+        if (job["reason"] or "").startswith("runner observation pending: "):
+            self.upd(jid, reason="")
         if st.get("Running"):
             if now() > (job["phase_deadline"] or 1e18):
                 reason = "task time limit reached" if now() >= (job["deadline"] or 1e18) else "phase time limit reached"
                 self.upd(job["id"], kill_reason=reason)
-                docker("kill", job["phase_container"])
-                self.ev(job["id"], "timeout", f"{reason}; killed {job['phase_container']}")
+                docker("kill", target)
+                self.ev(job["id"], "timeout", f"{reason}; stop requested for {phase_name}")
             return
         exit_code = st.get("ExitCode")
         oom = st.get("OOMKilled")
@@ -726,14 +890,18 @@ class Supervisor:
             # phase did not finish, so its output must not be judged. Treat it like a lost container.
             self.ev(job["id"], "recover", f"{job['phase_container']} was stopped by a docker/host restart "
                                           f"(exit {exit_code}); not treating it as finished")
-            docker("rm", "-f", job["phase_container"])
-            return self.recover_missing(job, project)
-        docker("rm", "-f", job["phase_container"])
+            self.end_attempt(job["current_attempt"], "infra_exit", exit_code, note="observed infrastructure exit")
+            self.upd(jid, phase_container=None)
+            self.remove_stopped_phase(jid, target)
+            return self.recover_missing(db.job(self.conn, jid), project)
         aid = job["current_attempt"]
         self.end_attempt(aid, "oom" if oom else ("timeout" if job["kill_reason"] else ("ok" if exit_code == 0 else "exit")),
                          exit_code, note=job["kill_reason"] or "")
         self.upd(job["id"], phase_container=None)
+        self.remove_stopped_phase(jid, target)
         job = db.job(self.conn, job["id"])
+        if job["cancel_requested"]:
+            return
         phase = job["step"]
         if job["kill_reason"]:
             if phase == "worker" and job["kill_reason"].startswith("task"):
@@ -1014,16 +1182,16 @@ class Supervisor:
         return float(v) if v.replace(".", "", 1).isdigit() else None
 
     def recover_missing(self, job, project):
-        """The phase container is gone (host reboot, docker restart, manual removal)."""
+        """Recover an already cleared phase, not an ambiguous Docker inspection."""
+        if job["cancel_requested"]:
+            return
         lim = project["limits"]
-        aid = job["current_attempt"]
-        if aid:
-            self.end_attempt(aid, "lost", note="container disappeared")
-        self.upd(job["id"], phase_container=None)
         if job["infra_retries"] >= lim["infra_retries"] or now() > (job["deadline"] or 0) - 120:
             raise Blocked("interrupted", f"{job['step']} container lost and no infrastructure retry remains")
         self.upd(job["id"], infra_retries=job["infra_retries"] + 1)
         job = db.job(self.conn, job["id"])
+        if job["cancel_requested"]:
+            return
         self.ev(job["id"], "recover", f"relaunching {job['step']} (infrastructure retry {job['infra_retries']})")
         if job["step"] == "baseline":
             self.launch_checks(job, project, "baseline", job["base_commit"])
@@ -1072,42 +1240,175 @@ class Supervisor:
         return True
 
     # ---------------------------------------------------------------- cancellation
+    def cancel_observation(self, target, job, attempt):
+        """Read a phase's immutable Docker ID only if its name and labels agree."""
+        r = docker("inspect", "--type", "container", "--format",
+                   "{{.Id}}\t{{.Name}}\t{{json .State}}\t{{json .Config.Labels}}", target, timeout=5)
+        if r.returncode:
+            return None
+        try:
+            cid, name, raw_state, raw_labels = r.stdout.strip().split("\t")
+            st, labels = json.loads(raw_state), json.loads(raw_labels)
+        except (AttributeError, ValueError):
+            return None
+        if not (re.fullmatch(r"[0-9a-f]{64}", cid) and target in (cid, name.removeprefix("/"))
+                and name == "/" + job["phase_container"] and isinstance(st, dict) and isinstance(labels, dict)):
+            return None
+        phase = labels.get("proctor.phase")
+        if not (isinstance(phase, str) and re.fullmatch(r"[a-z0-9-]+", phase)
+                and name == f"/proctor-{job['id']}-{attempt['seq']}-{phase}"
+                and labels.get("proctor.job") == job["id"] and labels.get("proctor.attempt") == attempt["id"]):
+            return None
+        return cid, st
+
+    def cancel_exit(self, job, attempt, first):
+        phase = job["phase_container"]
+        if not phase.startswith(f"proctor-{job['id']}-{attempt['seq']}-") or attempt["container"] != phase:
+            return None
+
+        if first is None:
+            return None
+        cid, st = first
+        if st.get("Status") == "running" and st.get("Running") is True:
+            # A worker can exit on its own between inspect and kill. Only wait
+            # plus a fresh inspect counts as exit evidence, not kill's status.
+            docker("kill", cid, timeout=5)
+        elif st.get("Status") != "exited":
+            return None
+        wait = docker("wait", cid, timeout=5)
+        code = wait.stdout.strip()
+        if wait.returncode or not re.fullmatch(r"[0-9]{1,3}", code):
+            return None
+        last = self.cancel_observation(cid, job, attempt)
+        if last is None:
+            return None
+        st = last[1]
+        if not exit_observed(st) or st["ExitCode"] != int(code):
+            return None
+        return cid, int(code)
+
+    def remove_stopped_phase(self, jid, target):
+        try:
+            if docker("rm", target, timeout=5).returncode == 0:
+                return
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+        self.ev(jid, "cleanup", "confirmed stopped runner container could not be removed")
+
+    def finish_hold(self, job, state, detail):
+        kind, prefix = ("cancel_hold", "cancellation") if state == "cancelled" else ("finish_hold", "termination")
+        reason = f"{prefix} pending: {detail}"
+        if job["reason"] != reason:
+            self.upd(job["id"], reason=reason)
+            self.ev(job["id"], kind, reason)
+
+    def retire_phase(self, job):
+        jid = job["id"]
+        attempt = self.phase_attempt(job)
+        if attempt is None:
+            return False
+        try:
+            claim = self.detached_claim(job)
+            target = (claim["container_id"] or job["phase_container"]) if claim is not None else job["phase_container"]
+            try:
+                observed = self.cancel_observation(target, job, attempt)
+            except (OSError, subprocess.TimeoutExpired):
+                observed = None
+            if claim is not None and (claim["container_id"] is None or (observed and created_observed(observed[1]))
+                                      or (not observed and claim["retiring"])):
+                return self.retire_unstarted(job, attempt, claim, observed)
+            stopped = self.cancel_exit(job, attempt, observed)
+        except (OSError, subprocess.TimeoutExpired):
+            return False
+        if stopped is None:
+            return False
+        cid, code = stopped
+        # Until the ledger records exit, keep the stopped container available
+        # for retry. A crash before removal can only leave an inert orphan.
+        self.end_attempt(attempt["id"], "aborted", code, note="runner exit verified before terminal transition")
+        self.upd(jid, phase_container=None)
+        self.remove_stopped_phase(jid, cid)
+        return True
+
     def handle_cancel(self, job):
-        self.ev(job["id"], "cancel", "cancellation requested")
-        if job["state"] == "queued":
+        jid = job["id"]
+        if job["state"] == "queued" and not (job["phase_container"] or job["current_attempt"]):
+            self.ev(jid, "cancel", "cancellation requested")
             self.upd(job["id"], state="cancelled", reason="cancelled before start", finished_at=now())
             self.notify(job["id"], f"⏹ **proctor {job['id']}** cancelled before start")
             return
-        if job["phase_container"]:
-            docker("kill", job["phase_container"], timeout=60)
-        self.finish(job["id"], "cancelled", "cancelled by user")
+        self.finish(jid, "cancelled", "cancelled by user")
 
     # ---------------------------------------------------------------- startup recovery
+    def startup_inventory(self, known):
+        r = docker("ps", "-a", "--filter", "label=proctor.job", "--format", "{{.Names}}", timeout=15)
+        names = r.stdout.splitlines()
+        if r.returncode or any(not re.fullmatch(r"proctor-[A-Za-z0-9][A-Za-z0-9_.-]*", name) for name in names):
+            return None
+        return set(names) - known
+
+    def startup_reconcile(self):
+        nonterminal = ",".join("?" * len(TERMINAL))
+        known = {r[0] for r in self.conn.execute(
+            f"SELECT phase_container FROM jobs WHERE state NOT IN ({nonterminal}) AND phase_container IS NOT NULL "
+            f"UNION SELECT a.container FROM attempts a JOIN jobs j ON j.id=a.job_id "
+            f"WHERE j.state NOT IN ({nonterminal}) AND a.status='lost' AND a.container IS NOT NULL",
+            (*TERMINAL, *TERMINAL))}
+        detail = None
+        try:
+            orphans = self.startup_inventory(known)
+            if orphans:
+                for name in sorted(orphans):
+                    # Dedicated daemon only. Don't forcibly stop an unclaimed
+                    # running container or infer its removal from a client result.
+                    docker("rm", name, timeout=5)
+                orphans = self.startup_inventory(known)
+            if orphans is None:
+                detail = "Docker inventory unavailable"
+            elif orphans:
+                detail = "unresolved runner containers: " + ", ".join(sorted(orphans))[:500]
+        except (OSError, subprocess.TimeoutExpired):
+            detail = "Docker startup reconciliation did not complete"
+        self.startup_ready = detail is None
+        if detail != getattr(self, "startup_hold_reason", None):
+            self.startup_hold_reason = detail
+            db.event(self.conn, None, "recover", f"startup hold: {detail}" if detail else "startup inventory reconciled")
+            if detail:
+                log.warning("startup hold: %s", detail)
+        return self.startup_ready
+
     def recover(self):
-        known = {r["phase_container"] for r in self.conn.execute(
-            f"SELECT phase_container FROM jobs WHERE state IN ({','.join('?' * len(ACTIVE))})", ACTIVE) if r["phase_container"]}
-        r = docker("ps", "-a", "--filter", "label=proctor.job", "--format", "{{.Names}}")
-        for name in r.stdout.split():
-            if name not in known:
-                docker("rm", "-f", name)
-                log.warning("removed orphan container %s", name)
-                db.event(self.conn, None, "recover", f"removed orphan container {name}")
+        self.startup_reconcile()
         for j in self.conn.execute(f"SELECT * FROM jobs WHERE state IN ({','.join('?' * len(ACTIVE))})", ACTIVE).fetchall():
-            c = inspect(j["phase_container"]) if j["phase_container"] else None
-            what = "running, reattached" if c and c["state"].get("Running") else ("finished while down" if c else "no container")
-            self.ev(j["id"], "recover", f"supervisor restart: {j['state']}/{j['step']} — {what}")
+            self.ev(j["id"], "recover", f"supervisor restart: reconciling {j['state']}/{j['step']}")
 
     # ---------------------------------------------------------------- main loop
     def tick(self):
         self.settings = load_settings()
-        for j in self.conn.execute("SELECT * FROM jobs WHERE cancel_requested=1 AND state NOT IN (%s)" %
-                                   ",".join("?" * len(TERMINAL)), TERMINAL).fetchall():
-            self.guard(j, self.handle_cancel)
+        pending = "cancel_requested=1 AND state NOT IN (%s)" % ",".join("?" * len(TERMINAL))
+        for j in self.conn.execute(f"SELECT * FROM jobs WHERE {pending}", TERMINAL).fetchall():
+            try:
+                self.handle_cancel(j)
+            except Exception:
+                # The ordinary phase error path can finish a job and clear its
+                # slot. It is not valid when the stop has not been confirmed.
+                log.exception("job %s cancellation not completed", j["id"])
+        if not getattr(self, "startup_ready", True) and not self.startup_reconcile():
+            return  # No phase advance or new launch until daemon inventory is reconciled.
         active = self.conn.execute(f"SELECT * FROM jobs WHERE state IN ({','.join('?' * len(ACTIVE))}) ORDER BY created_at",
                                    ACTIVE).fetchall()
         for j in active:
-            self.guard(j, self.advance)
-        if not active:
+            if j["cancel_requested"]:
+                continue
+            intent = db.meta(j).get("finish_pending")
+            if intent:
+                try:
+                    self.finish(j["id"], **intent)
+                except Exception:
+                    log.exception("job %s pending termination not completed", j["id"])
+            else:
+                self.guard(j, self.advance)
+        if not active and not self.conn.execute(f"SELECT 1 FROM jobs WHERE {pending} LIMIT 1", TERMINAL).fetchone():
             # A job paused on one provider's quota resumes first; while it waits, queued jobs on a
             # provider that is not blocked may run (still one active worker at a time).
             blocked = set()
@@ -1120,7 +1421,7 @@ class Supervisor:
                 if db.job(self.conn, w["id"])["state"] != "waiting_quota":
                     return
                 blocked.add(prov)
-            for q in self.conn.execute("SELECT * FROM jobs WHERE state='queued' ORDER BY created_at").fetchall():
+            for q in self.conn.execute("SELECT * FROM jobs WHERE state='queued' AND cancel_requested=0 ORDER BY created_at").fetchall():
                 if q["harness"] != "mock" and provider_for(q["model"]) in blocked:
                     continue
                 self.guard(q, self.start_job)

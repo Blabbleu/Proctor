@@ -60,6 +60,12 @@ CREATE TABLE IF NOT EXISTS attempts (
   exit_code INTEGER,
   note TEXT NOT NULL DEFAULT ''
 );
+CREATE TABLE IF NOT EXISTS detached_launches (
+  attempt_id TEXT PRIMARY KEY REFERENCES attempts(id),
+  daemon_id TEXT NOT NULL,
+  container_id TEXT,
+  retiring INTEGER NOT NULL DEFAULT 0
+);
 CREATE TABLE IF NOT EXISTS events (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   job_id TEXT,

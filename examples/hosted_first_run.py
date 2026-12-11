@@ -96,6 +96,7 @@ allowed = ["mock"]
 models = []
 [limits]
 repair_rounds = 0
+infra_retries = 1
 [publish]
 local_branch = false
 remote_push = false
@@ -107,7 +108,7 @@ push = false
 '''
 
 
-def verified_receipt(conn, jid, mirror):
+def verified_receipt(conn, jid, mirror, retired_attempt=None):
     job = conn.execute('SELECT * FROM jobs WHERE id=?', (jid,)).fetchone()
     if not job or job['project'] != 'proctor-sample' or job['harness'] != 'mock' or job['state'] != 'ready_for_review':
         raise ValueError('job did not reach ready_for_review as mock')
@@ -121,8 +122,13 @@ def verified_receipt(conn, jid, mirror):
         rows = conn.execute('SELECT * FROM checks WHERE job_id=? AND stage=?', (jid, stage)).fetchall()
         if len(rows) != 1 or rows[0]['name'] != 'sample' or rows[0]['required'] != 1 or rows[0]['commit_sha'] != expected or rows[0]['status'] != 'pass' or rows[0]['exit_code'] != 0:
             raise ValueError('baseline check invalid' if stage == 'baseline' else 'candidate check invalid')
-    attempts = conn.execute('SELECT kind,status,exit_code FROM attempts WHERE job_id=? ORDER BY seq', (jid,)).fetchall()
-    if [(r['kind'], r['status'], r['exit_code']) for r in attempts] != [('baseline','ok',0), ('initial','ok',0), ('validate-r0','ok',0)]:
+    attempts = conn.execute('SELECT id,kind,status,exit_code FROM attempts WHERE job_id=? ORDER BY seq', (jid,)).fetchall()
+    expected_attempts = [('baseline','ok',0), ('initial','ok',0), ('validate-r0','ok',0)]
+    if retired_attempt is not None:
+        expected_attempts.insert(0, ('baseline', 'launch_discarded', None))
+        if not attempts or attempts[0]['id'] != retired_attempt:
+            raise ValueError('retired attempt mismatch')
+    if [(r['kind'], r['status'], r['exit_code']) for r in attempts] != expected_attempts:
         raise ValueError('expected successful separate supervisor attempts')
     def git(*args):
         env = {'PATH': '/usr/bin:/bin', 'HOME': str(mirror.parent), 'GIT_CONFIG_NOSYSTEM': '1', 'GIT_TERMINAL_PROMPT': '0'}
@@ -136,8 +142,56 @@ def verified_receipt(conn, jid, mirror):
     return {'schema': 1, 'project': 'proctor-sample', 'job_id': jid, 'candidate_sha': sha, 'check': 'sample', 'passed': True}
 
 
-def run_host(receipt_path):
-    """Create a disposable local registry and run the unmodified supervisor and broker loop."""
+# Fixed, fixture-local instrumentation: it wraps only supervisor.docker, not
+# PATH, the image, or any candidate-controlled code. Both processes otherwise
+# run the real supervisor entrypoint and real Docker commands.
+CONTROLLER = '''
+import os, sys
+from proctor import supervisor
+original = supervisor.docker
+mode, retired, retired_name = sys.argv[1:]
+def guarded(*args, **kwargs):
+    if args and args[0] == "start":
+        if mode == "crash":
+            os._exit(86)
+        if any(arg.lstrip('/') == retired_name or
+               (len(arg) >= 12 and retired.startswith(arg)) for arg in args[1:] if isinstance(arg, str)):
+            os._exit(87)
+    result = original(*args, **kwargs)
+    if mode == "guard" and args == ("rm", retired) and result.returncode == 0:
+        print("REHEARSAL_REMOVED " + retired, flush=True)
+    return result
+supervisor.docker = guarded
+supervisor.main()
+'''
+
+
+def verify_created_snapshot(conn, jid, cid, item):
+    if not re.fullmatch(r'[0-9a-f]{64}', cid) or item.get('Id') != cid:
+        raise ValueError('invalid full Docker ID')
+    job = conn.execute('SELECT * FROM jobs WHERE id=?', (jid,)).fetchone()
+    attempts = conn.execute('SELECT * FROM attempts WHERE job_id=? ORDER BY seq', (jid,)).fetchall()
+    if not job or len(attempts) != 1 or job['current_attempt'] != attempts[0]['id'] or attempts[0]['kind'] != 'baseline' or attempts[0]['status'] != 'running':
+        raise ValueError('invalid pre-crash baseline attempt')
+    attempt = attempts[0]
+    claim = conn.execute('SELECT * FROM detached_launches WHERE attempt_id=?', (attempt['id'],)).fetchone()
+    if not claim or claim['container_id'] != cid or claim['retiring'] != 0 or not claim['daemon_id']:
+        raise ValueError('full Docker ID not pinned in ledger')
+    if job['phase_container'] != attempt['container'] or job['phase_container'] != f"proctor-{jid}-{attempt['seq']}-baseline":
+        raise ValueError('ledger container identity mismatch')
+    labels = item.get('Config', {}).get('Labels') or {}
+    if (item.get('Name') != f"/proctor-{jid}-{attempt['seq']}-baseline" or
+            labels.get('proctor.job') != jid or labels.get('proctor.attempt') != attempt['id'] or labels.get('proctor.phase') != 'baseline'):
+        raise ValueError('container identity mismatch')
+    state = item.get('State') or {}
+    if (state.get('Status') != 'created' or state.get('Running') is not False or
+            state.get('Pid') != 0 or state.get('StartedAt') != '0001-01-01T00:00:00Z'):
+        raise ValueError('container not created and never started')
+    return attempt['id']
+
+
+def run_host(receipt_path, rehearse_start_crash=False):
+    """Run the real supervisor and broker on a disposable registry, with optional fault injection."""
     def cmd(*args, **kwargs):
         return subprocess.run(args, check=True, text=True, timeout=60, **kwargs)
 
@@ -234,7 +288,11 @@ claude_binary = "/bin/false"
             log = open(root / 'supervisor.log', 'w+', encoding='utf-8', errors='replace')
             broker_log = open(root / 'broker.log', 'w+', encoding='utf-8', errors='replace')
             try:
-                processes.append(subprocess.Popen(['runuser', '-u', 'proctor', '--', '/usr/bin/python3', '-m', 'proctor.supervisor'], cwd=ROOT, env=env, stdout=log, stderr=subprocess.STDOUT, start_new_session=True))
+                supervisor_args = ['/usr/bin/python3', '-m', 'proctor.supervisor']
+                if rehearse_start_crash:
+                    supervisor_args = ['/usr/bin/python3', '-c', CONTROLLER, 'crash', '', '']
+                first = subprocess.Popen(['runuser', '-u', 'proctor', '--', *supervisor_args], cwd=ROOT, env=env, stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
+                processes.append(first)
                 broker_code = 'from proctor import db; from proctor.broker import broker_loop; broker_loop(db.connect)'
                 processes.append(subprocess.Popen(['/usr/bin/python3', '-c', broker_code], cwd=ROOT, env=broker_env, stdout=broker_log, stderr=subprocess.STDOUT, start_new_session=True))
                 submitted = cmd('runuser', '-u', 'proctor', '--', '/usr/bin/python3', '-m', 'proctor.cli', '--json', 'submit', 'proctor-sample', 'Add a mock regression test', '--accept', 'The sample regression passes', '--harness', 'mock', '--mock', 'good', '--quiet', cwd=ROOT, env=env, capture_output=True)
@@ -242,6 +300,30 @@ claude_binary = "/bin/false"
                 if payload['state'] != 'queued':
                     raise RuntimeError(f'submit did not queue: {payload}')
                 jid = payload['id']
+                retired_attempt = retired_id = None
+                if rehearse_start_crash:
+                    try:
+                        exit_code = first.wait(timeout=600)
+                    except subprocess.TimeoutExpired:
+                        raise RuntimeError('supervisor did not reach detached start') from None
+                    if exit_code != 86:
+                        raise RuntimeError(f'first supervisor did not crash at start: {exit_code}')
+                    processes.remove(first)
+                    ids = cmd('docker', 'ps', '-aq', '--no-trunc', '--filter', f'label=proctor.job={jid}', capture_output=True).stdout.split()
+                    if len(ids) != 1:
+                        raise RuntimeError('expected exactly one created fixture container')
+                    retired_id = ids[0]
+                    inspected = json.loads(cmd('docker', 'inspect', '--type', 'container', retired_id, capture_output=True).stdout)
+                    if len(inspected) != 1:
+                        raise RuntimeError('unexpected Docker inspect response')
+                    snapshot = db.connect_readonly(state / 'db' / 'proctor.db')
+                    try:
+                        retired_attempt = verify_created_snapshot(snapshot, jid, retired_id, inspected[0])
+                    finally:
+                        snapshot.close()
+                    print(f'Crash rehearsal: confirmed never-started baseline {retired_id} ({retired_attempt})', flush=True)
+                    restarted = subprocess.Popen(['runuser', '-u', 'proctor', '--', '/usr/bin/python3', '-c', CONTROLLER, 'guard', retired_id, inspected[0]['Name'].lstrip('/')], cwd=ROOT, env=env, stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
+                    processes.append(restarted)
                 deadline = time.monotonic() + 600
                 conn = db.connect(state / 'db' / 'proctor.db')
                 try:
@@ -256,7 +338,19 @@ claude_binary = "/bin/false"
                         raise RuntimeError('supervisor job timed out')
                     if job['state'] != 'ready_for_review':
                         raise RuntimeError(f"job {jid} ended {job['state']}: {job['reason']}")
-                    receipt = verified_receipt(conn, jid, state / 'repos' / 'proctor-sample.git')
+                    receipt = verified_receipt(conn, jid, state / 'repos' / 'proctor-sample.git', retired_attempt=retired_attempt)
+                    if retired_id is not None:
+                        remaining = cmd('docker', 'ps', '-aq', '--no-trunc', '--filter', f'id={retired_id}', capture_output=True).stdout.split()
+                        missing = subprocess.run(['docker', 'inspect', '--type', 'container', retired_id], capture_output=True, text=True, timeout=20)
+                        if remaining or missing.returncode == 0 or not re.search(r'No such (?:object|container)', missing.stderr, re.I):
+                            raise RuntimeError('retired full ID still exists or Docker disappearance is unconfirmed')
+                        with (root / 'supervisor.log').open(encoding='utf-8', errors='replace') as observed_log:
+                            removal_lines = [line for line in observed_log if line == f'REHEARSAL_REMOVED {retired_id}\n']
+                        if len(removal_lines) != 1:
+                            raise RuntimeError('expected exactly one successful non-forced removal by full ID')
+                        if restarted.poll() is not None:
+                            raise RuntimeError(f'restarted supervisor exited unexpectedly: {restarted.returncode}')
+                        print(f'Crash rehearsal: retired {retired_id}; one recovery and all stages passed', flush=True)
                 finally:
                     conn.close()
             except BaseException:
@@ -295,6 +389,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--receipt', required=True, type=Path)
     parser.add_argument('--i-understand-this-host-is-disposable', action='store_true')
+    parser.add_argument('--rehearse-start-crash', action='store_true', help='crash before first detached start and verify recovery')
     args = parser.parse_args()
     if not args.i_understand_this_host_is_disposable:
         parser.error('explicit disposable host acknowledgement required')
@@ -302,7 +397,7 @@ def main():
         parser.error('run with sudo on a fresh disposable Linux host')
     if args.receipt.exists() or args.receipt.is_symlink():
         parser.error('receipt destination already exists')
-    run_host(args.receipt.absolute())
+    run_host(args.receipt.absolute(), rehearse_start_crash=args.rehearse_start_crash)
 
 
 if __name__ == '__main__':
