@@ -48,6 +48,9 @@ def commit_accounting(store, st, conn, project, job, pending):
     boundary blocks admission until reconcile proves the reservation and debit.
     Never manufacture a receipt from a bare job or a bare submitted row.
     """
+    waits = workflow.capacity_waits(st)
+    if any(pin != pending.get('disk_policy') for pin in waits.values()):
+        raise workflow.WorkflowError('workflow capacity wait policy mismatch; refusing recovery')
     expected = {'job': job, 'ts': pending['ts'], **({'lane': pending['lane']} if pending['lane'] != 'main' else {})}
     matching = [s for s in st['submitted'] if s.get('job') == job]
     if matching and matching != [expected]:
@@ -67,7 +70,9 @@ def commit_accounting(store, st, conn, project, job, pending):
         raise workflow.WorkflowError('ambiguous receipt; refusing recovery')
     if prior is None:
         conn.execute('INSERT INTO workflow_accounting_receipts VALUES (?,?,?,?,?,?,?)', values)
+    waits.pop(pending['key'], None)
     del st['workflow_pending']
+    durable_state(store, st)
 
 
 def verify_receipt(conn, project, key, job, st, title, goal, accept, role, now):
@@ -128,6 +133,8 @@ def reconcile(definition, node_id, conn):
         if (version not in (1, 2) or
                 set(pending) != base_fields | ({'disk_policy'} if version == 2 else set())):
             raise workflow.WorkflowError('malformed or legacy reservation; refusing recovery')
+        if any(pin != pending.get('disk_policy') for pin in workflow.capacity_waits(st).values()):
+            raise workflow.WorkflowError('workflow capacity wait policy mismatch; refusing recovery')
         ts, lane = pending['ts'], pending['lane']
         if (pending['key'] != key
             or lane not in ('main', 'research') or type(ts) not in (int, float) or not math.isfinite(ts) or ts <= 0

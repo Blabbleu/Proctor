@@ -1002,9 +1002,12 @@ def cmd_submit(a, conn):
     with store.locked() as st:
         workflow_key = getattr(a, "workflow_key", None)
         if workflow_key:
-            from . import workflow_recovery, disk_capacity
+            from . import workflow_recovery, disk_capacity, workflow
             try:
                 disk_policy = disk_capacity.check_policy(conn, settings)
+                waits = workflow.capacity_waits(st)
+                if any(pin != disk_policy for pin in waits.values()):
+                    raise OrchError('workflow capacity wait policy changed or unavailable')
             except disk_capacity.CapacityError as exc:
                 raise OrchError(str(exc)) from exc
             if "workflow_pending" in st:
@@ -1027,6 +1030,8 @@ def cmd_submit(a, conn):
             workflow_recovery.receipts(conn)
             if conn.execute('SELECT 1 FROM workflow_accounting_receipts WHERE project=? AND key=?', (a.project, workflow_key)).fetchone():
                 raise OrchError("workflow receipt without job; operator reconciliation required")
+            if workflow_key not in waits and len(waits) >= 128:
+                raise OrchError('workflow capacity wait limit reached')
             candidates = dependency_proof.collect(conn, p, st, definition, node_id)
         t = clock()
         lane = pick_lane(conn, settings, a.project, p, st, model, t, role)
@@ -1065,7 +1070,10 @@ def cmd_submit(a, conn):
             if (workflow_key and not conn.in_transaction
                     and not conn.execute('SELECT 1 FROM jobs WHERE project=? AND idem_key=?',
                                          (a.project, workflow_key)).fetchone()
-                    and not disk_capacity.claim_exists(conn, a.project, workflow_key)):
+                    and not disk_capacity.claim_exists(conn, a.project, workflow_key)
+                    and not conn.execute('SELECT 1 FROM workflow_accounting_receipts WHERE project=? AND key=?',
+                                         (a.project, workflow_key)).fetchone()):
+                st.setdefault('workflow_capacity_waits', {})[workflow_key] = disk_policy
                 del st['workflow_pending']
                 workflow_recovery.durable_state(store, st)
             raise OrchError(str(exc)) from exc

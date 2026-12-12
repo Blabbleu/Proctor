@@ -74,6 +74,24 @@ def node_key(digest, node):
     return f"workflow-{digest}-{node}"
 
 
+def capacity_waits(state):
+    """Validate the bounded advisory index, including its canonical policy pins."""
+    from . import disk_capacity
+    waits = state.get('workflow_capacity_waits', {})
+    if not isinstance(waits, dict) or len(waits) > 128:
+        raise WorkflowError('malformed workflow capacity waits')
+    for key, pin in waits.items():
+        if not isinstance(key, str) or not re.fullmatch(r'workflow-[0-9a-f]{64}-[a-z][a-z0-9_-]{0,31}', key) or not isinstance(pin, str):
+            raise WorkflowError('malformed workflow capacity waits')
+        try:
+            values = json.loads(pin)
+            if not isinstance(values, dict) or disk_capacity.policy({'workflow_disk_capacity': {'enabled': True, 'isolated_lab': True, **values}}) != pin:
+                raise ValueError('invalid pin')
+        except (ValueError, TypeError):
+            raise WorkflowError('malformed workflow capacity waits') from None
+    return waits
+
+
 def read_definition(path):
     try:
         with open(path, 'rb') as f:
@@ -102,6 +120,7 @@ def inspect_workflow(definition, conn):
         raise WorkflowError(str(exc)) from exc
     validate_definition(definition, p['id'], p['roles'])
     state = orch.Store(p['id']).snapshot(init=False)
+    waits = capacity_waits(state)
     digest = definition_hash(definition)
     nodes = []
     for node in definition['nodes']:
@@ -122,7 +141,8 @@ def inspect_workflow(definition, conn):
                 reason = str(exc)
         nodes.append({'id': node['id'], 'role': node['role'], 'depends_on': node['depends_on'],
                       'eligibility': ('submitted' if job else 'blocked' if reason else 'eligible'),
-                      'reason': reason, 'job': job})
+                      'reason': reason, 'job': job,
+                      'capacity_wait': node_key(digest, node['id']) in waits})
     return {'project': p['id'], 'definition_sha256': digest,
             'notice': 'dependency eligibility only; admission, capacity and execution are separate',
             'nodes': nodes}

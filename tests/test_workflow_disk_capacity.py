@@ -259,6 +259,185 @@ class DiskCapacityTests(unittest.TestCase):
         settings['workflow_disk_capacity'] = POLICY
         return etc, settings, definition, node, ns
 
+    def test_capacity_wait_denial_restart_status_and_retry(self):
+        etc, settings, definition, node, ns = self.setup_submit()
+        with mock.patch.object(common, 'ETC', etc), mock.patch.object(orch, 'load_settings', return_value=settings), contextlib.redirect_stdout(io.StringIO()):
+            with mock.patch.object(disk_capacity, 'available_bytes', return_value=24*G):
+                for _ in range(2):
+                    with self.assertRaisesRegex(orch.OrchError, 'insufficient disk capacity'):
+                        orch.cmd_submit(ns, self.conn)
+                path = self.root / 'workflow.json'
+                path.write_text(json.dumps(definition))
+                with self.assertRaises(SystemExit) as refused:
+                    workflow.dispatch(argparse.Namespace(workflow_cmd='advance', definition=str(path), node=node['id']), self.conn)
+                self.assertIn('insufficient disk capacity', str(refused.exception.code))
+            store = orch.Store('example')
+            before = store.snapshot(init=False)
+            self.assertEqual(before['workflow_capacity_waits'], {ns.workflow_key: disk_capacity.policy(settings)})
+            self.assertNotIn('workflow_pending', before)
+            self.assertEqual(before['submitted'], [])
+            self.assertEqual(self.conn.execute('select count(*) from jobs').fetchone()[0], 0)
+            self.assertFalse(disk_capacity.claim_exists(self.conn, 'example', ns.workflow_key))
+            self.assertEqual(self.conn.execute('select count(*) from workflow_accounting_receipts').fetchone()[0], 0)
+            self.conn.close(); self.conn = connect(self.state / 'db/proctor.db')
+            state_path = store.path('state.json'); data = state_path.read_bytes()
+            info = workflow.inspect_workflow(definition, self.conn)
+            self.assertEqual(state_path.read_bytes(), data)
+            self.assertTrue(info['nodes'][0]['capacity_wait'])
+            self.assertEqual(info['nodes'][0]['eligibility'], 'eligible')
+            self.assertFalse(info['nodes'][1]['capacity_wait'])
+            self.assertEqual(info['nodes'][1]['eligibility'], 'blocked')
+            with mock.patch('proctor.dependency_proof.collect', side_effect=orch.OrchError('dependency blocked')):
+                blocked = workflow.inspect_workflow(definition, self.conn)['nodes'][0]
+                self.assertTrue(blocked['capacity_wait'])
+                self.assertEqual((blocked['eligibility'], blocked['reason'], blocked['job']), ('blocked', 'dependency blocked', None))
+                with self.assertRaisesRegex(orch.OrchError, 'dependency blocked'):
+                    orch.cmd_submit(ns, self.conn)
+            altered = json.loads(json.dumps(definition)); altered['nodes'][0]['title'] += ' other'
+            self.assertFalse(workflow.inspect_workflow(altered, self.conn)['nodes'][0]['capacity_wait'])
+            for drift in ({}, {'workflow_disk_capacity': dict(POLICY, worker_gib=4)}):
+                with mock.patch.object(orch, 'load_settings', return_value=drift), mock.patch.object(disk_capacity, 'available_bytes', return_value=100*G):
+                    with self.assertRaises(orch.OrchError): orch.cmd_submit(ns, self.conn)
+                self.assertEqual(store.snapshot(init=False)['workflow_capacity_waits'], before['workflow_capacity_waits'])
+            with mock.patch.object(disk_capacity, 'available_bytes', return_value=100*G) as measured:
+                orch.cmd_submit(ns, self.conn)
+                orch.cmd_submit(ns, self.conn)
+                self.assertEqual(measured.call_count, 1)
+            after = store.snapshot(init=False)
+            self.assertFalse(after.get('workflow_capacity_waits'))
+            self.assertEqual(len(after['submitted']), 1)
+            self.assertEqual(self.conn.execute('select count(*) from jobs').fetchone()[0], 1)
+            self.assertEqual(self.conn.execute('select count(*),sum(bytes) from workflow_disk_claims').fetchone()[:], (1, 6*G))
+            self.assertEqual(self.conn.execute('select count(*) from workflow_accounting_receipts').fetchone()[0], 1)
+
+    def test_capacity_wait_unknown_reconcile_and_crash_recovery(self):
+        etc, settings, definition, node, ns = self.setup_submit()
+        with mock.patch.object(common, 'ETC', etc), mock.patch.object(orch, 'load_settings', return_value=settings), contextlib.redirect_stdout(io.StringIO()):
+            with mock.patch.object(disk_capacity, 'available_bytes', side_effect=OSError('unknown')):
+                with self.assertRaises(orch.OrchError): orch.cmd_submit(ns, self.conn)
+            store = orch.Store('example')
+            self.assertFalse(store.snapshot(init=False).get('workflow_capacity_waits'))
+            workflow_recovery.reconcile(definition, node['id'], self.conn)
+            with mock.patch.object(disk_capacity, 'available_bytes', return_value=24*G):
+                with self.assertRaises(orch.OrchError): orch.cmd_submit(ns, self.conn)
+            with mock.patch.object(disk_capacity, 'available_bytes', side_effect=OSError('unknown')):
+                with self.assertRaises(orch.OrchError): orch.cmd_submit(ns, self.conn)
+            self.assertTrue(store.snapshot(init=False)['workflow_capacity_waits'])
+            workflow_recovery.reconcile(definition, node['id'], self.conn)
+            self.assertTrue(store.snapshot(init=False)['workflow_capacity_waits'])
+            real = orch.submit_as_orchestrator
+            def crash(*args):
+                real(*args)
+                raise RuntimeError('after commit')
+            with mock.patch.object(disk_capacity, 'available_bytes', return_value=100*G), mock.patch.object(orch, 'submit_as_orchestrator', side_effect=crash):
+                with self.assertRaises(RuntimeError): orch.cmd_submit(ns, self.conn)
+            self.assertTrue(store.snapshot(init=False)['workflow_capacity_waits'])
+            self.assertEqual(workflow_recovery.reconcile(definition, node['id'], self.conn)['result'], 'recovered')
+            self.assertFalse(store.snapshot(init=False).get('workflow_capacity_waits'))
+            self.assertEqual(self.conn.execute('select count(*) from workflow_disk_claims').fetchone()[0], 1)
+
+    def test_capacity_wait_malformed_fails_closed(self):
+        etc, settings, definition, node, ns = self.setup_submit()
+        with mock.patch.object(common, 'ETC', etc), mock.patch.object(orch, 'load_settings', return_value=settings), contextlib.redirect_stdout(io.StringIO()):
+            store = orch.Store('example')
+            for bad in ([], {'bad': 'bad'}, {ns.workflow_key: 'bad'}, {ns.workflow_key: None}):
+                with store.locked() as st: st['workflow_capacity_waits'] = bad
+                with self.assertRaises(workflow.WorkflowError): workflow.inspect_workflow(definition, self.conn)
+                with self.assertRaises((orch.OrchError, workflow.WorkflowError)):
+                    orch.cmd_submit(ns, self.conn)
+                self.assertEqual(store.snapshot(init=False)['workflow_capacity_waits'], bad)
+            self.assertEqual(self.conn.execute('select count(*) from jobs').fetchone()[0], 0)
+
+    def test_capacity_wait_bound_and_ambiguous_denial(self):
+        etc, settings, definition, node, ns = self.setup_submit()
+        with mock.patch.object(common, 'ETC', etc), mock.patch.object(orch, 'load_settings', return_value=settings), contextlib.redirect_stdout(io.StringIO()):
+            store = orch.Store('example')
+            pin = disk_capacity.policy(settings)
+            waits = {workflow.node_key(f'{i:064x}', 'node'): pin for i in range(128)}
+            with store.locked() as st: st['workflow_capacity_waits'] = waits
+            with self.assertRaisesRegex(orch.OrchError, 'limit'):
+                orch.cmd_submit(ns, self.conn)
+            self.assertEqual(store.snapshot(init=False)['workflow_capacity_waits'], waits)
+            self.assertNotIn('workflow_pending', store.snapshot(init=False))
+            with store.locked() as st: st['workflow_capacity_waits'] = dict(waits, **{ns.workflow_key: pin})
+            with self.assertRaises(workflow.WorkflowError): workflow.inspect_workflow(definition, self.conn)
+            with store.locked() as st: st['workflow_capacity_waits'] = {}
+            def ambiguous(*args):
+                self.conn.execute('BEGIN IMMEDIATE')
+                raise disk_capacity.CapacityDenied('ambiguous rollback')
+            try:
+                with mock.patch.object(orch, 'submit_as_orchestrator', side_effect=ambiguous):
+                    with self.assertRaises(orch.OrchError): orch.cmd_submit(ns, self.conn)
+                state = store.snapshot(init=False)
+                self.assertIn('workflow_pending', state)
+                self.assertFalse(state['workflow_capacity_waits'])
+            finally:
+                if self.conn.in_transaction: self.conn.execute('ROLLBACK')
+
+    def test_capacity_wait_process_restart_and_exact_clear(self):
+        etc, settings, definition, node, ns = self.setup_submit()
+        settings_file = etc / 'settings.toml'
+        settings_file.write_text(settings_file.read_text() + '\n[workflow_disk_capacity]\nenabled = true\nisolated_lab = true\nworker_gib = 3\nvalidation_gib = 2\nintegration_gib = 1\n')
+        fixture = self.root / 'definition.json'
+        fixture.write_text(json.dumps(definition))
+        second = json.loads(json.dumps(definition))
+        second['nodes'][0]['title'] = 'A different synthetic workflow title'
+        fixture2 = self.root / 'definition2.json'
+        fixture2.write_text(json.dumps(second))
+        key2 = workflow.node_key(workflow.definition_hash(second), node['id'])
+        script = '''import argparse, contextlib, io, json, os, sys
+from proctor import db, disk_capacity, orch, workflow, workflow_recovery
+conn = db.connect(os.environ['PROCTOR_STATE'] + '/db/proctor.db')
+definition = workflow.read_definition(sys.argv[1])
+node = definition['nodes'][0]
+key = workflow.node_key(workflow.definition_hash(definition), node['id'])
+ns = argparse.Namespace(project='example', title=node['title'], goal=node['goal'], accept=node['accept'], role=node['role'], harness=None, model=None, mock='good', force=False, json=True, workflow_definition=definition, workflow_node=node['id'], workflow_key=key)
+action = sys.argv[2]
+disk_capacity.available_bytes = lambda: (24 if action == 'deny' else 100) * 1024 ** 3
+if action == 'status':
+    print(json.dumps(workflow.inspect_workflow(definition, conn)))
+elif action == 'recover':
+    print(json.dumps(workflow_recovery.reconcile(definition, node['id'], conn)))
+else:
+    if action == 'crash':
+        submit = orch.submit_as_orchestrator
+        def crash(*args):
+            submit(*args)
+            os._exit(77)
+        orch.submit_as_orchestrator = crash
+    with contextlib.redirect_stdout(io.StringIO()):
+        try:
+            orch.cmd_submit(ns, conn)
+        except orch.OrchError as exc:
+            if action != 'deny' or 'insufficient disk capacity' not in str(exc): raise
+            sys.exit(5)
+    if action == 'deny': sys.exit(1)
+'''
+        env = dict(os.environ, PROCTOR_ETC=str(etc), PROCTOR_STATE=str(self.state))
+        def run(path, action):
+            return subprocess.run([sys.executable, '-B', '-c', script, str(path), action], cwd=ROOT, env=env, capture_output=True, text=True, timeout=60)
+        for path in (fixture, fixture, fixture2):
+            result = run(path, 'deny')
+            self.assertEqual(result.returncode, 5, result.stderr)
+        state_path = self.state / 'orch/example/state.json'
+        before = state_path.read_bytes()
+        result = run(fixture, 'status')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue(json.loads(result.stdout)['nodes'][0]['capacity_wait'])
+        self.assertEqual(state_path.read_bytes(), before)
+        self.assertEqual(set(json.loads(before)['workflow_capacity_waits']), {ns.workflow_key, key2})
+        result = run(fixture, 'crash')
+        self.assertEqual(result.returncode, 77, result.stderr)
+        result = run(fixture, 'recover')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(result.stdout)['result'], 'recovered')
+        saved = json.loads(state_path.read_text())
+        self.assertEqual(set(saved['workflow_capacity_waits']), {key2})
+        self.assertEqual(len(saved['submitted']), 1)
+        self.assertEqual(self.conn.execute('SELECT count(*) FROM jobs').fetchone()[0], 1)
+        self.assertEqual(self.conn.execute('SELECT count(*) FROM workflow_disk_claims').fetchone()[0], 1)
+        self.assertEqual(self.conn.execute('SELECT count(*) FROM workflow_accounting_receipts').fetchone()[0], 1)
+
     def test_lab_process_death_around_job_claim_commit(self):
         child_script = '''import argparse, contextlib, io, json, os, sys
 from proctor import db, disk_capacity, orch, workflow, workflow_recovery
