@@ -1,0 +1,54 @@
+# Update one runtime, keep every project
+
+A project belongs to an **instance**, not to a Proctor release. Register it once. The repository, project IDs, effective checks, routing, budgets, orchestrator files, approval decisions, job history, artifacts and Git refs live outside the Python package. The existing CLI, service paths and ledger stay put. No worktree or project needs an updater of its own.
+
+## What changes when
+
+1. A trusted operator selects a tested, compatible release for the instance. There is **no automatic pull from a branch** and no new permission for a planner or worker.
+2. The updater compares both policy readers on every registration. It refuses an unknown ledger, another installation layout or a changed effective policy. It reports changed field names, not values. Treat a default change as a migration, not an invisible upgrade.
+3. Active jobs, queued work, requests and unaccounted launches hold the switch. `--wait` lets ordinary work finish on its original release; it never kills or replays a task. If the queue stays busy, the updater exits 75 without a cutover. Schedule a quiet window on continuously busy systems.
+4. At idle the operator tool holds the project locks, fences the CLI and ledger admissions, verifies a WAL-aware snapshot and the registry/planner archive, stops both consumers and exchanges the Python package in one Linux rename operation. A short service interruption is expected. A client receiving maintenance exit 75 should retry with the same idempotency key; check the ledger first. Unchanged scheduled callers use the same launcher after restart.
+5. Health, service identity, Docker inventory, ledger rows and project settings must still agree before admissions reopen. The next job uses the updated code. `proctor --json version` identifies the on-disk Python package, not daemon readiness. The supervisor records the release and effective policy hashes in a `runtime` event with the durable launch claim. Old jobs are not rewritten.
+
+## One-time setup for existing installations
+
+Check `admission_guard.installed` and `admission_guard.candidate` in the report. Both must be true for an online switch, even when the ledger is empty. The small `cli.py` entry point takes a shared lock on the stable parent directory and rejects an old package generation. `commands.py` contains the actual CLI features and can change between releases. The updater takes the exclusive side of the lock, including for projects without a planner directory. Changes to the guard itself need separate review. Do not call the command implementation directly.
+
+If the current CLI predates this protocol, use the **reviewed source tree** to build a copy, not to alter the running installation:
+
+```sh
+/usr/bin/python3 -IB scripts/prepare_guarded_cli.py /opt/swe-pilot/swe_pilot ./first-release --from-id "$CURRENT_SHA256"
+```
+
+The output is private and **not installed**. It keeps the old command implementations and all other runtime modules. Review and test the copy and stage it in a trusted location readable by the service. The first installation requires one coordinated offline maintenance window: exclude every CLI and scheduler producer, drain jobs, stop both services, verify old clients are gone, preserve backups, then install the guarded package via the site's reviewed offline procedure. Verify service identities, ledger, policy and CLI behavior before reopening. Never use the online updater to bootstrap itself. No project needs to be registered again. This CLI-only setup does not backport new supervisor features.
+
+The online path supports standard package metadata only: administrator ownership, directory mode `0755`, module mode `0644`, and no ACLs or extended attributes. It refuses other layouts rather than widening access. Bytecode caches stay with their old directory. Store releases outside the project registry and keep the original installation path stable.
+
+## Operator procedure
+
+This is a same-layout **Python-only** upgrade for dedicated Linux/systemd hosts. It is not a bootstrap installer, a hot reload, a cross-namespace conversion or a database migration. The runner image, helper scripts, units, model credentials, API protocol, planner format and firewall must already be compatible and remain unchanged. A change in one of these needs its own reviewed release procedure. Do not substitute a public `proctor/` tree for a `swe_pilot/` installation. Use a release built for the installed namespace, including its existing CLI flags, quota refresh, review policy and runner paths. A bare source checkout is not a trust anchor.
+
+Keep the operator tool outside the runtime being replaced. Install the reviewed `scripts/update_runtime.py`, `proctor/project_update.py`, `proctor/release.py`, `proctor/common.py` and `proctor/ledger_contract.py` with that relative layout in a separate, administrator-owned directory. Use the system Python in isolated mode. Stage the complete flat Python package in a separate, root-owned, service-readable directory. Use immutable build inputs; never execute a candidate from a worker-owned path. `digest` identifies bytes, **not their trustworthiness**. Verify both digests against the approved builds and inspect the exact diff. Rehearse forward and reverse with a disposable worker and production-compatible fixtures first. `plan` executes the trusted candidate configuration reader under the service identity without supplementary groups; do not use this as a sandbox for untrusted code.
+
+```sh
+cd /usr/local/lib/proctor-update
+update() { /usr/bin/python3 -IB scripts/update_runtime.py "$@"; }
+update digest /opt/proctor/proctor
+update digest /opt/releases/approved/proctor
+update plan /opt/releases/approved/proctor --instance proctor --to-id "$REVIEWED_SHA256"
+update check /opt/releases/approved/proctor --instance proctor --to-id "$REVIEWED_SHA256"
+update apply /opt/releases/approved/proctor --instance proctor \
+  --from-id "$CURRENT_SHA256" --to-id "$REVIEWED_SHA256" --wait 900
+```
+
+For an existing legacy service use `--instance swe-pilot` and an approved package directory named `swe_pilot`. `plan` reports compatibility, not readiness: `apply` repeats the checks with actual unit PIDs, locks and Docker. Use exactly one administrator, stop unrelated direct writers, and exclude other deployments, host maintenance and independent Docker controllers during the window. Do not start a second service or change scheduler targets. Verify the receipt, current PIDs, CLI doctor, registrations and the next ordinary run. Running the same update again returns `current` without a restart.
+
+## Format compatibility
+
+Old project files need no changes. A top-level integer `schema_version = 1` is equivalent to leaving it out. Do not start writing the key while older readers still need access. The existing legacy runtime retains its own held-review behavior. For a separately migrated public instance only, `PROCTOR_LEGACY_HOLD_RECHECK=1` opts planner invocations into the legacy interval (24 hours by default; zero disables). Keep the setting consistent across scheduled and manual planner invocations. This is not a conversion of a legacy installation.
+
+## Failure and reversal
+
+Before a stop, ordinary failures restore admissions. After the stop, treat a `hold` receipt or any interruption as a maintenance incident. Check `/var/backups/update-*/receipt.json`, process generations, package digests, temporary CLI, `proctor_updating_*` triggers and runner identities before touching anything. The CLI and DB fences are separate; a kill or power loss can leave only one installed. Do not remove them just to get a green status. Under exclusive control, preserve the current ledger, reconcile all outstanding work and complete the verified release or recover the last compatible binaries before reopening. Do not automatically roll back on a failed health check.
+
+For a healthy release, the receipt's `previous` directory is a candidate for a new **reverse** plan, not permission to downgrade. Rehearse the old binaries against all post-update writes, check the old reader can still handle them, then use the same plan/apply procedure with reversed digests. **Never copy a pre-update database over newer history.** The restricted backup contains the ledger, registry and planner files; it is not a backup of repositories, external approval stores or the whole host. Retain those separately.

@@ -58,6 +58,21 @@ def load_project(pid: str) -> dict:
         raise ProjectError(f"project {pid!r} is not registered")
     with open(f, "rb") as fh:
         p = tomllib.load(fh)
+    version = p.pop("schema_version", 1)
+    if type(version) is not int or version != 1:
+        raise ProjectError(f"{f}: unsupported schema_version {version!r}; expected integer 1")
+    def reject_nested_version(value, location):
+        if isinstance(value, dict):
+            if "schema_version" in value:
+                raise ProjectError(f"{f}: schema_version ended up inside [{location}]; move it to the top level")
+            for key, child in value.items():
+                reject_nested_version(child, f"{location}.{key}")
+        elif isinstance(value, list):
+            for child in value:
+                reject_nested_version(child, location)
+
+    for key, value in p.items():
+        reject_nested_version(value, key)
     if p.get("id") != pid:
         raise ProjectError(f"{f}: id must be {pid!r}")
     allowed = {"id", "name", "enabled", "base_branch", "source", "harness", "limits", "runner", "publish",

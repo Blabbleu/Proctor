@@ -29,6 +29,14 @@ from proctor.common import (ACTIVE, APP, STATE, TERMINAL, ProjectError, db_meta_
                               role_violations, tail_text, read_regular_bytes)
 from proctor.broker import quota_block_reason, remaining_allowance  # noqa: E402
 
+from proctor.release import record_attempt, release_id
+
+def runtime_id():
+    # The CLI is a maintenance stub while the service boots. Fingerprint the
+    # complete release only once we can actually admit a launch.
+    return release_id(Path(__file__).resolve().parent)
+
+
 log = logging.getLogger("proctor-supervisor")
 RUNNER = APP.parent / "runner"
 STOP = False
@@ -519,6 +527,7 @@ class Supervisor:
             self.conn.execute("UPDATE attempts SET container=? WHERE id=?", (name, aid))
             self.upd(jid, phase_container=name, phase_started_at=now(), phase_deadline=deadline, kill_reason=None)
             self.conn.execute("INSERT INTO detached_launches(attempt_id, daemon_id) VALUES (?,?)", (aid, daemon_id))
+            record_attempt(self.conn, jid, aid, runtime_id(), project, self.settings)
             self.conn.execute("COMMIT")
         except BaseException:
             if self.conn.in_transaction:
@@ -1454,6 +1463,9 @@ class Supervisor:
 
     def run(self):
         self.recover()
+        # This is after ledger initialization and startup recovery writes, not
+        # merely after the jobs table becomes visible to other processes.
+        log.info("startup recovery complete")
         while not STOP:
             try:
                 self.tick()
