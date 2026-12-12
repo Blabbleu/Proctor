@@ -21,6 +21,12 @@ class SyncTests(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.root = Path(self.tmp.name)
+        # Patch imported aliases as well as common.STATE: disk checks and job
+        # paths must stay inside the fixture even on an installed host.
+        for target in ('proctor.common.STATE', 'proctor.supervisor.STATE', 'proctor.db.STATE'):
+            state_patch = patch(target, self.root)
+            state_patch.start()
+            self.addCleanup(state_patch.stop)
         self.src = self.root / 'src'; self.src.mkdir()
         git(self.src, 'init', '-q', '-b', 'main')
         git(self.src, 'config', 'user.name', 'Test')

@@ -87,7 +87,10 @@ class PairProofTests(unittest.TestCase):
         git('add', '.')
         git('commit', '-qm', 'base')
         self.base = git('rev-parse', 'HEAD')
-        self.patchers = [mock.patch.object(common, 'STATE', self.state), mock.patch.object(common, 'ETC', etc)]
+        # Supervisor and db import STATE by value; keep disk checks and any
+        # job paths in this fixture, not the host's installed state directory.
+        self.patchers = [mock.patch.object(common, 'STATE', self.state), mock.patch.object(common, 'ETC', etc),
+                         mock.patch('proctor.supervisor.STATE', self.state), mock.patch.object(db, 'STATE', self.state)]
         for p in self.patchers:
             p.start()
             self.addCleanup(p.stop)
