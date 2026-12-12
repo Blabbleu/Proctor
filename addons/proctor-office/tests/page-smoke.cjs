@@ -68,9 +68,14 @@ async function main() {
     let online = true;
     const preview=process.env.BRIEF_PREVIEW_JSON?JSON.parse(fs.readFileSync(process.env.BRIEF_PREVIEW_JSON,'utf8')):null;
     let submitted=0,cancelled=0,consoleDenied=false, decided=false;
-    let workflowMode='404', workflowPosts=[], workflowReads=0;
+    let workflowMode='404', workflowPosts=[], workflowReads=0, storageMode='low', storageReads=0;
     const workflow = {project:'app',id:'release',title:'Release workflow',definition_sha256:'a'.repeat(64),nodes:[{id:'build',role:'frontend',depends_on:[],eligibility:'eligible',reason:'',job_id:null},{id:'ship',role:'reviewer',depends_on:['build'],eligibility:'blocked',reason:'Waiting for build',job_id:null}]};
     await page.exposeFunction("read", (p,o) => {
+      if (online && p.startsWith('/storage?')) {
+        storageReads++; assert.equal(new URL(p,'https://t.invalid').searchParams.get('instance'),'test-store');
+        if (storageMode==='error') throw Error('private storage diagnostic');
+        return {instance:storageMode==='wrong'?'wrong':'test-store',observed_at:Date.now()/1000+(storageMode==='stale'?-600:storageMode==='future'?600:0),status:storageMode==='unknown'?'unknown':storageMode==='ok'?'ok':'low',reason:'private server reason',available_bytes:storageMode==='unknown'?null:storageMode==='ok'?3221225472:1073741824,threshold_bytes:2147483648,reserved_bytes:null,preview_eligible_bytes:null,last_recovered_bytes:null};
+      }
       if(consoleDenied && p==="/console") throw Error("HTTP 403 forbidden [private diagnostic detail]");
       if(online && p==="/console")return {instance:data.instance,ticket:"fixture-control",controls:true,states:{implementing:1},projects:[{id:"app",name:"Fixture project",roles:["frontend"],total:1,states:{implementing:1},registered:true,enabled:true,checks:["unit"],requests:1,cost_usd:0.125}]};
       if(online && p.startsWith('/approvals?')){const group=new URL(p,'https://t.invalid').searchParams.get('group');if(group==='other')return {counts:{other:1},rows:[{card_id:'unverified',project:'app',aid:'A8',digest:'b'.repeat(64),title:'Unverified fixture',body:'No receipt',state:'consumed',action:null,updated_at:1}],can_decide:false};return {counts:{pending:+!decided,approved:+decided},rows:(group===(decided?'approved':'pending'))?[{card_id:'c1',project:'app',aid:'A7',digest:'a'.repeat(64),title:'Owner fixture',body:'## A7 — Owner fixture\n- **What:** Accept **only this candidate** after `node --test`.\n- **Why:** The baseline failed; the candidate passed.\n- **Risk:** Keep the existing checks. Do not merge.\n- **Asked:** 2026-12-07T23:42:12Z',cands:JSON.stringify([['j1207-835cba','03d15e5b0a70ee24940a34c62e11192c9b9288ad']]),state:decided?'consumed':'open',action:decided?'approve':null,updated_at:1,...(preview||{})}]:[],can_decide:true,ticket:'owner-only'};}
@@ -125,6 +130,44 @@ async function main() {
     await page.addScriptTag({ content: built.outputFiles[0].text });
     await page.evaluate(()=>{ const original=CanvasRenderingContext2D.prototype.fillRect; window.testCanvasPaints=0; CanvasRenderingContext2D.prototype.fillRect=function(...args){if(this.canvas.classList.contains('po-world')) window.testCanvasPaints++; return original.apply(this,args)}; });
     await page.getByRole("heading",{name:"Proctor"}).waitFor({timeout:2500});
+    const storage=page.locator('[data-storage]');
+    await storage.getByText('Storage: low',{exact:true}).waitFor({timeout:3000});
+    assert.match(await storage.innerText(),/Available\s+1\.00 GiB/);
+    assert.match(await storage.innerText(),/Minimum\s+2\.00 GiB/);
+    for (const label of ['Reserved','Preview eligible','Last recovered']) assert.match(await storage.innerText(),new RegExp(label+'\\s+Unknown'));
+    assert.ok(!(await storage.innerText()).includes('private server reason'));
+    await page.setViewportSize({width:390,height:844});
+    assert.ok(await page.locator('.pc-content').evaluate(el=>el.scrollWidth<=el.clientWidth+1),'storage fits mobile');
+    await page.setViewportSize({width:930,height:790});
+    for (const mode of ['wrong','stale','future','unknown','error']) {
+      storageMode=mode; const before=storageReads;
+      await page.getByRole('button',{name:'Refresh console'}).click();
+      for(let i=0;i<30 && storageReads===before;i++) await page.waitForTimeout(50);
+      assert.ok(storageReads>before,mode+' request made');
+      await page.waitForTimeout(150);
+      await page.locator('[data-storage][data-fetching="false"]').waitFor({timeout:3000});
+      await storage.getByText('Storage: unknown',{exact:true}).waitFor({timeout:3000});
+      assert.ok(!(await storage.innerText()).includes('1.00 GiB'),mode+' retains prior reading');
+      assert.ok(!(await storage.innerText()).includes('private'));
+      storageMode='low'; await page.getByRole('button',{name:'Refresh console'}).click();
+      await storage.getByText('Storage: low',{exact:true}).waitFor({timeout:3000});
+    }
+    await page.evaluate(()=>{window.storageRealNow=Date.now;Date.now=()=>window.storageRealNow()+120000});
+    await storage.getByText('Storage: unknown',{exact:true}).waitFor({timeout:4000});
+    await page.evaluate(()=>{Date.now=window.storageRealNow});
+    storageMode='ok'; await page.getByRole('button',{name:'Refresh console'}).click();
+    await storage.getByText('Storage: ok',{exact:true}).waitFor({timeout:3000});
+    assert.match(await storage.innerText(),/Available\s+3\.00 GiB/);
+    data.instance={key:'archive',unit:'proctor-supervisor.service',status:'stored'};
+    await page.getByRole('button',{name:'Refresh console'}).click();
+    await storage.getByText('Storage: unknown',{exact:true}).waitFor({timeout:3000});
+    await page.locator('.pc-instance').getByText(/stored/i).waitFor();
+    await page.waitForTimeout(200); const stoppedReads=storageReads;
+    await page.waitForTimeout(500); assert.equal(storageReads,stoppedReads,'stored instance must not be queried');
+    assert.ok(!(await storage.innerText()).includes('3.00 GiB'),'switch clears previous reading');
+    data.instance={key:'test-store',unit:'proctor-supervisor.service',status:'running'};
+    storageMode='low'; await page.getByRole('button',{name:'Refresh console'}).click();
+    await storage.getByText('Storage: low',{exact:true}).waitFor({timeout:3000});
     await page.getByRole('tab',{name:'Workflows',exact:true}).click({timeout:3000});
     await page.getByText(/backend upgrade/i).waitFor();
     assert.equal(workflowPosts.length,0);
