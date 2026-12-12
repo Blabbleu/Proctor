@@ -3,7 +3,9 @@
 // NODE_PATH=<scratch>/node_modules CHROME=<chromium executable> node tests/page-smoke.cjs [snapshot.json] [screenshot.png]
 const assert = require("node:assert/strict"),
   fs = require("node:fs"),
-  path = require("node:path");
+  path = require("node:path"),
+  os = require("node:os"),
+  { execFileSync } = require("node:child_process");
 const { chromium } = require("playwright-core");
 const deps = (process.env.NODE_PATH || path.resolve(__dirname, '..', 'node_modules')).split(path.delimiter);
 const entry = path.resolve(__dirname, "../desktop/plugin.js");
@@ -57,6 +59,9 @@ async function main() {
   try {
     // Exercise the built entry with no gateway: these modes must never call REST.
     const local = await browser.newPage({viewport:{width:390,height:844}});
+    const localRequests=[];
+    local.on('request', request=>localRequests.push(request.url()));
+    await local.route('**/*', route=>route.abort());
     let localReads=0;
     await local.exposeFunction('read',()=>{localReads++; throw Error('unexpected local-mode request')});
     await local.setContent('<main></main>');
@@ -76,6 +81,28 @@ async function main() {
     await local.getByRole('button',{name:'Saved receipt',exact:true}).click();
     const input=local.getByLabel('Choose receipt JSON');
     const select=async value=>input.setInputFiles({name:'sensitive-path-secret.json',mimeType:'application/json',buffer:Buffer.from(value)});
+    // Generate and import the actual first-run artifact, not a reconstructed fixture.
+    const receiptDir=fs.mkdtempSync(path.join(os.tmpdir(),'office-first-run-'));
+    try {
+      const receiptPath=path.join(receiptDir,'receipt.json');
+      const script=path.resolve(__dirname,'../../../examples/first_run.py');
+      const output=execFileSync('/usr/bin/python3',['-B',script,'--receipt',receiptPath],{encoding:'utf8',timeout:120000});
+      const generated=JSON.parse(fs.readFileSync(receiptPath,'utf8'));
+      assert.deepEqual(JSON.parse(output),generated,'first-run stdout matches the saved artifact');
+      assert.match(generated.job_id,/^sample-[0-9a-f]{32}$/);
+      assert.match(generated.candidate_sha,/^[0-9a-f]{40}$/);
+      assert.equal(generated.check,'sample');
+      assert.equal(generated.passed,true);
+      await input.setInputFiles(receiptPath);
+      await local.getByText('Saved receipt · local snapshot').waitFor({timeout:3000});
+      const fields=local.locator('[data-local-snapshot] dd');
+      assert.deepEqual(await fields.allTextContents(),[generated.project,generated.job_id,generated.candidate_sha,generated.check,generated.passed ? 'Yes' : 'No']);
+      assert.equal(localReads,0,'generated receipt must not call the gateway');
+      assert.deepEqual(localRequests,[],'generated receipt must not make browser network requests');
+      console.log('PASS genuine first-run receipt import, exact fields and no live calls:', generated.job_id, generated.candidate_sha, generated.check, generated.passed);
+    } finally {
+      fs.rmSync(receiptDir,{recursive:true,force:true});
+    }
     const receipt={schema:1,project:'proctor-sample',job_id:'j0101-abcdef',candidate_sha:'a'.repeat(40),check:'sample',passed:true};
     await select(JSON.stringify(receipt));
     await local.getByText('Saved receipt · local snapshot').waitFor({timeout:3000});
@@ -110,6 +137,7 @@ async function main() {
     await local.getByRole('button',{name:'Connected experience',exact:true}).click();
     await local.getByText('Connect to a gateway to view Proctor.').waitFor();
     assert.equal(localReads,0,'offline and local modes never query');
+    assert.deepEqual(localRequests,[],'offline and local modes make no browser network requests');
     assert.ok(await local.evaluate(()=>document.documentElement.scrollWidth<=innerWidth));
     await local.close();
     console.log('PASS offline onboarding, receipt validation and registration');
