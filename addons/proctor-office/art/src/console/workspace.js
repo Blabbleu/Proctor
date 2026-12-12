@@ -1,7 +1,11 @@
+// Each mounted console gets a fresh verification; cached observers from a previous
+// local-mode visit must not supply authority or start subordinate reads.
+let consoleMountSequence = 0;
 function ConsolePage({ ctx, connection, profile }) {
+  const [mount] = useState(() => ++consoleMountSequence);
   const rest = safeRest(ctx, connection, profile);
   const q = useQuery({
-    queryKey: [ID, "console", connection, profile],
+    queryKey: [ID, "console", connection, profile, mount],
     enabled: connection != null,
     queryFn: async () => {
       const v = await rest("/console");
@@ -59,6 +63,7 @@ function Workspace({ ctx, connection, profile, rest, q }) {
     tabTo("Runs");
   };
   const nav = (t) => {
+    if (!data) return;
     if (t === 'Projects') {setP('');pageTo([]);setState('');}
     tabTo(t);
     setForm(false);
@@ -122,7 +127,7 @@ function Workspace({ ctx, connection, profile, rest, q }) {
   return h(
     "div",
     { className: "po pc" },
-    h("style", null, CSS),
+
     h(
       "div",
       { className: "pc-main" },
@@ -148,7 +153,7 @@ function Workspace({ ctx, connection, profile, rest, q }) {
         "nav",
         { className: "pc-nav pc-tabs", role: "tablist", "aria-label": "Proctor sections" },
         ...["Runs", "Approvals", "Projects", "Usage", "Workflows", "Signal House"].map((t, index, tabs) =>
-          btn(h('span',{className:'pc-tab-content'},h('svg',{viewBox:'0 0 16 16',width:15,height:15,'aria-hidden':true,fill:'none',stroke:'currentColor',strokeWidth:1.5},h('path',{d:['M2 3h12v3H2z M2 9h12v4H2z','M3 2h10v12H3z M5 6l2 2 4-4','M2 4h5l2 2h5v7H2z','M2 13h12 M4 11V7 M8 11V3 M12 11V5','M2 4h4v4H2z M10 8h4v4h-4z M6 6h3v4h1','M2 8l6-5 6 5v6H2z'][index]})),t, (t==='Runs' || t==='Approvals') && h('span',{'aria-hidden':true,className:'pc-tab-count'},t==='Runs'?projects.reduce((n,p)=>n+activeStates.reduce((s,k)=>s+(p.states?.[k]||0),0),0):(approvalCount.isError||!approvalCount.data?'—':approvalCount.data.counts?.pending??0))), () => nav(t), { key: t, 'aria-label':t, role: "tab", "aria-selected": t === tab, tabIndex: t === tab ? 0 : -1,
+          btn(h('span',{className:'pc-tab-content'},h('svg',{viewBox:'0 0 16 16',width:15,height:15,'aria-hidden':true,fill:'none',stroke:'currentColor',strokeWidth:1.5},h('path',{d:['M2 3h12v3H2z M2 9h12v4H2z','M3 2h10v12H3z M5 6l2 2 4-4','M2 4h5l2 2h5v7H2z','M2 13h12 M4 11V7 M8 11V3 M12 11V5','M2 4h4v4H2z M10 8h4v4h-4z M6 6h3v4h1','M2 8l6-5 6 5v6H2z'][index]})),t, (t==='Runs' || t==='Approvals') && h('span',{'aria-hidden':true,className:'pc-tab-count'},t==='Runs'?projects.reduce((n,p)=>n+activeStates.reduce((s,k)=>s+(p.states?.[k]||0),0),0):(approvalCount.isError||!approvalCount.data?'—':approvalCount.data.counts?.pending??0))), () => nav(t), { key: t, 'aria-label':t, role: "tab", disabled:!data, "aria-selected": t === tab, tabIndex: t === tab ? 0 : -1,
             onKeyDown: (e) => {
               if (!['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(e.key)) return;
               e.preventDefault();

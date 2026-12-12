@@ -11,6 +11,16 @@ One sidebar entry, **Proctor**, with six views:
 
 The unified package keeps the `proctor-office` ID and `/proctor-office` route so an existing installation upgrades in place. Install `plugin.yaml`, `__init__.py`, `dashboard/` and `desktop/plugin.js` under `$HERMES_HOME/plugins/proctor-office/` on the gateway; enable with `hermes plugins enable proctor-office --no-allow-tool-override`. On a separate Desktop machine install the Desktop-only release from [Blabbleu/proctor-office](https://github.com/Blabbleu/proctor-office) via **Capabilities → Plugins → Install from Git → Desktop**. Updating the gateway does not replace the PC’s local renderer. No new port or supervisor restart.
 
+### Local first-run experiences
+
+**Explore locally**, above the existing workspace, offers a synthetic **Local demo**, a **Saved receipt**, and a return to the **Connected experience**. The connected workspace remains the default. Local modes unmount the connected workspace: they do not upload or persist the selection, query the gateway, or offer live controls. The demo reuses Signal House sample assignments; it is not a real supervisor. Returning to connected mode resumes its normal reads and permissions. Already in-flight connected requests may finish after switching.
+
+A receipt is explicitly selected on this device, parsed in memory, and discarded when leaving the mode or changing profile or connection. This is an inert, unauthenticated snapshot, not proof of a run or a live ledger; do not use it for operational decisions. Files must be JSON of at most 65,536 bytes with exactly the keys shown and schema 1. Project and check are 1–64 ASCII letters, digits, underscores or hyphens, starting with a letter or digit. The job ID must match `j` plus four digits, a hyphen and six lowercase hex digits, or `sample-` plus 32 lowercase hex digits; the candidate SHA must be 40 lowercase hex digits, and passed must be a boolean. Extra fields, invalid values and unsupported schemas are rejected; no raw data or file path is displayed. This matches the receipts from the repository's `examples/hosted_first_run.py` and `examples/first_run.py`, not an arbitrary Proctor API response or gateway export:
+
+```json
+{"schema":1,"project":"proctor-sample","job_id":"j0101-abcdef","candidate_sha":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","check":"sample","passed":true}
+```
+
 ### Storage capacity in Runs
 
 The Runs view shows a read-only, instance-pinned storage reading for an authenticated session and a selected running supervisor. It reports available filesystem capacity and the configured minimum in GiB, with low/ok/unknown status; readings older than 60 seconds, from the future, or from a different instance are discarded. Reserved, preview-eligible and last-recovered amounts are explicitly unknown when unavailable. This is not a cleanup preview or a guarantee that a job can run, and provides no cleanup or other write action.
