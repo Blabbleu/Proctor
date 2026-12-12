@@ -8,7 +8,7 @@ from contextlib import closing, redirect_stdout
 from pathlib import Path
 from unittest.mock import patch
 
-from proctor import cli, db
+from proctor import commands as cli, db
 
 
 class UsageDisplayTests(unittest.TestCase):

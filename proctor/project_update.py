@@ -1,0 +1,368 @@
+"""Compare reviewed, same-layout Python releases against a single persistent registry.
+
+Never import an arbitrary candidate into the operator's Python interpreter.
+The input pin authorizes executing a *reviewed* release, not a sandbox.
+"""
+import ast
+import contextlib
+import ctypes
+import fcntl
+import hashlib
+import json
+import os
+import pwd
+import re
+import sqlite3
+import stat
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+from .release import fingerprint, release_id
+
+REQUIRED = {'common.py', 'db.py', 'supervisor.py', 'broker.py', 'harness.py', 'cli.py', 'orch.py'}
+GUARD_SHA256 = '3db24f37eef8e3f53816d9443486b52b9e3b5e283e617c4e10b539657eafa504'
+
+
+def guarded(package):
+    return ((package/'commands.py').is_file() and
+            hashlib.sha256((package/'cli.py').read_bytes()).hexdigest() == GUARD_SHA256)
+
+
+def check(ok, message):
+    if not ok:
+        raise ValueError(message)
+
+
+def payload(path):
+    check(path.name in ('proctor', 'swe_pilot') and path.resolve() == path.absolute(), 'invalid package path')
+    names = set()
+    for p in path.iterdir():
+        if p.name == '__pycache__' and not p.is_symlink() and p.is_dir():
+            continue
+        st = p.lstat()
+        check(stat.S_ISREG(st.st_mode) and st.st_nlink == 1 and st.st_size <= 2_000_000
+              and re.fullmatch(r'[a-zA-Z_][a-zA-Z_0-9]*[.]py', p.name), 'unexpected package entry')
+        names.add(p.name)
+        compile(p.read_bytes(), p.name, 'exec')
+    check(REQUIRED <= names, 'incomplete runtime')
+    check((path / "cli.py").read_bytes() != STUB, "maintenance in progress: inspect the previous receipt")
+    return release_id(path)
+
+
+def schema(package):
+    for node in ast.parse((package / 'db.py').read_bytes()).body:
+        if isinstance(node, ast.Assign) and any(isinstance(t, ast.Name) and t.id == 'SCHEMA' for t in node.targets):
+            value = ast.literal_eval(node.value)
+            check(isinstance(value, str), 'nonliteral schema')
+            return value
+    raise ValueError('schema not found')
+
+
+# Use a separate process per version. No gateway credentials, no Docker group,
+# no imports from the calling directory, no service startup or ledger open.
+PROBE = """
+import sys, json, importlib.util, pathlib
+path=pathlib.Path(sys.argv[1])/'common.py'
+spec=importlib.util.spec_from_file_location('project_reader', path)
+m=importlib.util.module_from_spec(spec)
+sys.modules[spec.name]=m
+spec.loader.exec_module(m)
+assert m.ETC == pathlib.Path(sys.argv[2]) and m.STATE == pathlib.Path(sys.argv[3])
+projects={name:m.load_project(name) for name in m.list_projects()}
+print(json.dumps([projects, m.load_settings()], sort_keys=True, default=str, allow_nan=False))
+"""
+
+
+def effective(path, etc, state):
+    prefix, user = ('SWE', 'swe') if path.name == 'swe_pilot' else ('PROCTOR', 'proctor')
+    env = {'PATH':'/usr/bin:/bin', prefix+'_ETC':str(etc), prefix+'_STATE':str(state)}
+    user_id = group_id = groups = None
+    if os.geteuid() == 0:
+        account = pwd.getpwnam(user)
+        user_id, group_id, groups = account.pw_uid, account.pw_gid, []
+    result = subprocess.run([sys.executable, '-IB', '-X', 'pycache_prefix=/dev/null', '-c',
+                             PROBE, str(path), str(etc), str(state)], env=env, cwd='/', timeout=15,
+                            stdin=subprocess.DEVNULL, capture_output=True, user=user_id, group=group_id, extra_groups=groups)
+    check(result.returncode == 0, 'project or settings reader rejected this installation: ' + str(path))
+    return json.loads(result.stdout)
+
+
+def changes(a, b, prefix=''):
+    if isinstance(a, dict) and isinstance(b, dict):
+        for key in sorted(a.keys() | b.keys()):
+            field = prefix + '.' + key if prefix else key
+            if key not in a or key not in b:
+                yield field
+            else:
+                yield from changes(a[key], b[key], field)
+    elif fingerprint(a) != fingerprint(b):
+        yield prefix
+
+
+def compare(current, candidate, etc, state, expected):
+    check(current.name == candidate.name, 'different instance layouts require a bridge')
+    before = payload(current)
+    after = payload(candidate)
+    check(after == expected, 'candidate digest changed')
+    check(schema(current) == schema(candidate), 'ledger migration required')
+    projects, settings = effective(current, etc, state)
+    future, config = effective(candidate, etc, state)
+    inventory = sorted(p.name for p in (etc / 'projects').iterdir() if p.is_dir())
+    check(inventory == sorted(projects) == sorted(future), 'registration missing or unexpected')
+    check(all(p['id'] == key == future[key]['id'] for key,p in projects.items()), 'project identity changed')
+    check(payload(candidate) == expected and payload(current) == before, 'source changed during comparison')
+    return dict(current=before, target=after, projects=inventory, policy_sha256=fingerprint([projects, settings]),
+                policy_changes=list(changes(projects, future)) + list(changes(settings, config, 'settings')))
+
+def ledger_path(current, state):
+    return state / 'db' / ('swe.db' if current.name == 'swe_pilot' else 'proctor.db')
+
+
+def plan(current, candidate, etc, state, expected):
+    from .ledger_contract import inspect_ledger
+    result = compare(current, candidate, etc, state, expected)
+    path = ledger_path(current, state)
+    check(path.is_file() and path.resolve() == path.absolute(), 'ledger missing or indirect')
+    ledger = inspect_ledger(path, schema(current))
+    busy = {k:v for k,v in ledger['busy'].items() if v}
+    orch = state / 'orch'
+    for directory in orch.iterdir():
+        check(directory.is_dir() and not directory.is_symlink() and directory.name in result['projects'],
+              'unexpected planner directory')
+        saved = directory / 'state.json'
+        if saved.exists():
+            check(not saved.is_symlink() and saved.is_file() and saved.stat().st_size <= 16_000_000,
+                  'invalid planner state')
+            record = json.loads(saved.read_text())
+            check(isinstance(record, dict) and isinstance(record.get('handled', {}), dict)
+                  and isinstance(record.get('submitted', []), list), 'invalid planner record')
+            if 'workflow_pending' in record:
+                busy['workflow_pending'] = busy.get('workflow_pending', 0) + 1
+    status = ('blocked' if result['policy_changes'] else 'current' if result['current'] == expected
+              else 'busy' if busy else 'compatible')
+    return dict(result, status=status, busy=busy, rows=ledger['counts'], schema_sha256=ledger['schema_sha256'],
+                admission_guard={'installed':guarded(current),'candidate':guarded(candidate)})
+
+
+def exchange(left, right):
+    # One namespace operation, even on interruption. No symlinks or partial tree.
+    fn = ctypes.CDLL(None, use_errno=True).renameat2
+    if fn(-100, os.fsencode(left), -100, os.fsencode(right), 2):
+        err = ctypes.get_errno()
+        raise OSError(err, os.strerror(err))
+    for parent in {left.parent, right.parent}:
+        fd = os.open(parent, os.O_DIRECTORY | os.O_RDONLY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+
+
+@contextlib.contextmanager
+def lock(path):
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, 'rb') as handle:
+        check(stat.S_ISREG(os.fstat(fd).st_mode), 'invalid lock')
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        yield handle
+
+
+@contextlib.contextmanager
+def exclusive(db):
+    db.execute('BEGIN IMMEDIATE')
+    try:
+        yield
+        db.execute('COMMIT')
+    finally:
+        if db.in_transaction:
+            db.execute('ROLLBACK')
+
+
+def fence(conn, enable):
+    for table in ('jobs', 'tokens', 'requests'):
+        for verb in ('insert','update','delete'):
+            name = f'proctor_updating_{table}_{verb}'
+            conn.execute(f"create trigger {name} before {verb} on {table} begin select raise(abort,'maintenance'); end"
+                         if enable else f'drop trigger {name}')
+
+
+def contents(conn):
+    tables = conn.execute("select name from sqlite_master where type='table' order by name")
+    result = {}
+    for name, in tables:
+        check(re.fullmatch('[a-z_]+',name), 'unexpected table')
+        h = hashlib.sha256()
+        for row in conn.execute(f'select * from {name} order by rowid'):
+            h.update(repr(tuple(row)).encode() + b'\0')
+        result[name] = h.hexdigest()
+    return result
+
+
+def verify_files(directory, etc, state, save=False):
+    args = ['tar', '--acls', '--xattrs', '-cpf', str(directory/'policies.tar'), '-C', '/',
+            str(etc.absolute().relative_to('/')), str((state/'orch').absolute().relative_to('/'))]
+    if save:
+        subprocess.run(args, check=True, timeout=60)
+    subprocess.run(['tar','-df',str(directory/'policies.tar'),'-C','/'], check=True, timeout=60)
+
+
+def backup(source, directory, etc, state):
+    with contextlib.closing(sqlite3.connect(directory / 'ledger.sqlite')) as out:
+        source.backup(out)
+        check(out.execute('pragma integrity_check').fetchall() == [('ok',)] and not
+              out.execute('pragma foreign_key_check').fetchall(), 'backup failed verification')
+        original = contents(out)
+    check(contents(source) == original, 'snapshot changed')
+    verify_files(directory, etc, state, save=True)
+    return original
+
+
+def standard_metadata(path, mode):
+    st = path.lstat()
+    check(not stat.S_ISLNK(st.st_mode) and stat.S_IMODE(st.st_mode) == mode
+          and st.st_uid == os.geteuid() and st.st_gid == os.getegid()
+          and not os.listxattr(path, follow_symlinks=False),
+          'nonstandard security metadata: ' + str(path))
+
+
+def package_metadata(package):
+    standard_metadata(package, 0o755)
+    # Bytecode is never staged, copied or chmodded. It stays with the old
+    # directory and the interpreter regenerates it under the service umask.
+    for p in package.iterdir():
+        if p.name == '__pycache__' and not p.is_symlink() and p.is_dir():
+            continue
+        standard_metadata(p, 0o644)
+
+
+def stage(package, target):
+    target.mkdir(mode=0o755)
+    for src in package.glob('*.py'):
+        dest = target / src.name
+        with dest.open('xb') as f:
+            f.write(src.read_bytes())
+            os.fchmod(f.fileno(), 0o644)
+            f.flush()
+            os.fsync(f.fileno())
+    target.chmod(0o755)
+
+
+STUB = b'import sys\nsys.exit(75)  # Proctor update: retry shortly\n'
+
+
+def activate(current, candidate, etc, state, source, expected, backups, services):
+    """One operator, one installation. Never restore a previous database."""
+    info = plan(current, candidate, etc, state, expected)
+    if info['status'] == 'current':
+        return info
+    check(info['current'] == source, 'another release is active')
+    check(info['status'] == 'compatible', 'upgrade ' + info['status'])
+    package_metadata(current)
+    # Only this reviewed admission protocol is eligible for an online switch.
+    # Installing it on an older runtime requires separately coordinated downtime.
+    for package in (current, candidate):
+        check(guarded(package), 'unguarded or unrecognized CLI; coordinated bootstrap required')
+    path = ledger_path(current, state)
+    backups.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with contextlib.ExitStack() as stack:
+        slot_fd = os.open(current.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        stack.callback(os.close, slot_fd)
+        fcntl.flock(slot_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        stack.enter_context(lock(current / 'supervisor.py'))
+        for project in info['projects']:
+            directory = state / 'orch' / project
+            if directory.exists():
+                stack.enter_context(lock(directory / '.lock'))
+        services.idle()
+        check(plan(current, candidate, etc, state, expected) == info, 'plan changed')
+        directory = Path(tempfile.mkdtemp(prefix='update-', dir=backups))
+        standard_metadata(directory, 0o700)
+        # Staging must be on the same mount. Retain the previous, complete
+        # package outside the private ledger backup for a verified reverse plan.
+        slot = Path(tempfile.mkdtemp(prefix='.release-', dir=current.parent))
+        slot.chmod(0o755)
+        standard_metadata(slot, 0o755)
+        staged = slot / current.name
+        stage(candidate, staged)
+        package_metadata(staged)
+        check(payload(staged) == expected, 'staged payload mismatch')
+        previous = slot / 'previous-cli'
+        incoming = slot / 'next-cli'
+        for p in [previous, incoming]:
+            p.write_bytes(STUB)
+            p.chmod(0o644)
+            standard_metadata(p, 0o644)
+        package_metadata(current)
+        package_metadata(staged)
+        exchange(incoming, staged / 'cli.py')
+        writer = stack.enter_context(contextlib.closing(sqlite3.connect(path.as_uri()+'?mode=rw', uri=True, isolation_level=None)))
+        reader = stack.enter_context(contextlib.closing(sqlite3.connect(path.as_uri()+'?mode=ro', uri=True, isolation_level=None)))
+        reader.execute('pragma query_only=on')
+        check(reader.execute('pragma journal_mode').fetchone()[0] == 'wal', 'expected WAL ledger')
+        approved = dict(info)
+        info.update(previous=str(staged), backup=str(directory))
+        def note(status):
+            info['status'] = status
+            tmp = directory / 'progress.tmp'
+            tmp.write_text(json.dumps(info, sort_keys=True, indent=2))
+            os.replace(tmp, directory/'receipt.json')
+        note('prepared')
+        gated = stopping = False
+        try:
+            with exclusive(writer):
+                check(plan(current, candidate, etc, state, expected) == approved,
+                      'unexpected plan before fencing')
+                standard_metadata(slot, 0o755)
+                standard_metadata(directory, 0o700)
+                standard_metadata(previous, 0o644)
+                standard_metadata(incoming, 0o644)
+                package_metadata(current)
+                package_metadata(staged)
+                exchange(previous, current / 'cli.py')
+                original = backup(reader, directory, etc, state)
+                services.idle()
+                fence(writer, True)
+            gated = True
+            note('fenced')
+            stopping = True
+            services.stop()
+            with lock(state/'run/supervisor.lock'), exclusive(writer):
+                check(contents(reader) == original, 'ledger changed during drain')
+                verify_files(directory, etc, state)
+                standard_metadata(slot, 0o755)
+                standard_metadata(previous, 0o644)
+                standard_metadata(incoming, 0o644)
+                package_metadata(current)
+                package_metadata(staged)
+                exchange(current, staged)
+                exchange(previous, staged/'cli.py')
+                check(payload(staged) == source, 'old package drift')
+            note('switched')
+            services.start()
+            check(services.healthy(), 'new runtime not healthy')
+            with exclusive(writer):
+                check(contents(reader) == original, 'unexpected writes at startup')
+                verify_files(directory, etc, state)
+                check(fingerprint(effective(current, etc, state)) == info['policy_sha256'], 'policy changed at restart')
+                exchange(incoming, current/'cli.py')
+                try:
+                    check(payload(current) == expected, 'installed package drift')
+                    fence(writer, False)
+                except BaseException:
+                    exchange(incoming, current/'cli.py')
+                    raise
+            note('updated')
+            return info
+        except BaseException:
+            if not stopping:
+                if gated:
+                    with exclusive(writer):
+                        fence(writer, False)
+                if (current/'cli.py').read_bytes() == STUB:
+                    exchange(previous, current/'cli.py')
+                note('aborted')
+            else:
+                note('hold')
+            raise

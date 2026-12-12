@@ -32,6 +32,24 @@ def cmd(*args, **kw):
     return subprocess.run(args, check=True, text=True, **kw)
 
 
+def wait_for_supervisor_ready(db, pid, read_journal=None, invocation=None):
+    if read_journal is None:
+        if not invocation or not re.fullmatch(r'[0-9a-f]{32}', invocation):
+            raise RuntimeError('missing supervisor invocation ID')
+        def read_journal(pid):
+            result = cmd('journalctl', '-q', '-b', '--no-pager', '-o', 'cat',
+                         '_SYSTEMD_UNIT=proctor-supervisor.service', f'_PID={pid}',
+                         f'_SYSTEMD_INVOCATION_ID={invocation}', capture_output=True)
+            return any(line.endswith(' INFO startup recovery complete') for line in result.stdout.splitlines())
+    for _ in range(100):
+        if read_journal(pid):
+            with closing(sqlite3.connect(db.absolute().as_uri()+'?mode=ro',uri=True)) as c:
+                assert c.execute('select count(*) from jobs').fetchone()[0] == 0
+            return
+        time.sleep(.1)
+    raise RuntimeError('supervisor did not complete startup recovery')
+
+
 def main():
     if os.geteuid() != 0 or os.environ.get('GITHUB_ACTIONS') != 'true' or os.environ.get('RUNNER_ENVIRONMENT') != 'github-hosted':
         raise SystemExit('Requires sudo on a disposable GitHub-hosted runner')
@@ -74,16 +92,13 @@ def main():
     time.sleep(3)  # installed bytes must predate supervisor start
     cmd('systemctl','daemon-reload'); cmd('systemctl','start','proctor-supervisor.service')
     db=Path('/var/lib/proctor/db/proctor.db')
-    for _ in range(100):
-        if db.exists():
-            try:
-                with closing(sqlite3.connect(db.absolute().as_uri()+'?mode=ro',uri=True)) as c:
-                    if c.execute('select count(*) from jobs').fetchone()[0] == 0: break
-            except sqlite3.Error: pass
-        time.sleep(.1)
-    else: raise RuntimeError('supervisor did not initialize empty ledger')
     pid=int(cmd('systemctl','show','-p','MainPID','--value','proctor-supervisor.service',capture_output=True).stdout)
-    assert pid > 1 and Path(f'/proc/{pid}').stat().st_uid == uid
+    invocation=cmd('systemctl','show','-p','InvocationID','--value','proctor-supervisor.service',capture_output=True).stdout.strip()
+    assert pid > 1
+    wait_for_supervisor_ready(db, pid, invocation=invocation)
+    assert int(cmd('systemctl','show','-p','MainPID','--value','proctor-supervisor.service',capture_output=True).stdout)==pid
+    assert cmd('systemctl','show','-p','InvocationID','--value','proctor-supervisor.service',capture_output=True).stdout.strip()==invocation
+    assert Path(f'/proc/{pid}').stat().st_uid == uid
     assert Path(f'/proc/{pid}/cmdline').read_bytes().split(b'\0')[:2] == [b'/usr/bin/python3',b'/opt/proctor/proctor/supervisor.py']
     # Actual kernel access, no mocked reads or env fallback; do not print environment.
     envdata=Path(f'/proc/{pid}/environ').read_bytes().split(b'\0')
