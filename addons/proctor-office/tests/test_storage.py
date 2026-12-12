@@ -3,6 +3,7 @@ import os
 import tempfile
 import unittest
 from pathlib import Path
+from contextlib import contextmanager
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -134,9 +135,160 @@ class Storage(unittest.TestCase):
              patch.object(self.m.os, 'statvfs', side_effect=change):
             self.assertEqual(self.client.get('/storage',params={'instance':'fixture'}).status_code, 409)
 
+    def test_only_settings_and_its_directory_ctime_must_predate_service(self):
+        original=self.m.storage_config_root
+        @contextmanager
+        def recent_ancestors(path):
+            with original(path) as (fd, ancestors):
+                # Represent an unrelated pre-observation /etc or / update.
+                changed=[SimpleNamespace(st_ctime=10**12) for _ in ancestors[:-1]]+[ancestors[-1]]
+                yield fd,changed
+        with patch.object(self.m,'trusted_workflow_stat',return_value=True), \
+             patch.object(self.m,'storage_config_root',side_effect=recent_ancestors), \
+             patch.object(self.m,'storage_runtime',return_value=('123',1)) as runtime:
+            self.m.storage_threshold(self.layout,self.path,self.inst)
+            actual=runtime.call_args.args[3]
+            self.assertEqual(actual,max(self.config.stat().st_ctime,self.etc.stat().st_ctime))
+        # A recent change to the actual settings directory remains significant.
+        @contextmanager
+        def recent_settings_dir(path):
+            with original(path) as (fd, ancestors):
+                yield fd,ancestors[:-1]+[SimpleNamespace(st_ctime=10**12)]
+        with patch.object(self.m,'trusted_workflow_stat',return_value=True), \
+             patch.object(self.m,'storage_config_root',side_effect=recent_settings_dir), \
+             patch.object(self.m,'storage_runtime',side_effect=lambda p,i,l,ctime: ctime<10**12):
+            with self.assertRaises(ValueError):
+                self.m.storage_threshold(self.layout,self.path,self.inst)
+
+    def test_ancestor_changed_during_observation_is_rejected(self):
+        with patch.object(self.m,'trusted_workflow_stat',return_value=True):
+            with self.assertRaises(ValueError):
+                with self.m.storage_config_root(self.etc):
+                    (self.root/'unrelated').write_text('changed')
+
+    def test_reopened_settings_and_directories_detect_replacement(self):
+        with patch.object(self.m,'trusted_workflow_stat',return_value=True):
+            def replace_file(*args):
+                self.config.rename(self.etc/'old.toml')
+                self.config.write_text('[runner]\nmin_free_disk_gb = 2\n')
+                return ('123',1)
+            with patch.object(self.m,'storage_runtime',side_effect=replace_file):
+                with self.assertRaises((ValueError,OSError)):
+                    self.m.storage_threshold(self.layout,self.path,self.inst)
+            def replace_directory(*args):
+                self.etc.rename(self.root/'old-etc')
+                self.etc.mkdir()
+                (self.etc/'settings.toml').write_text('[runner]\nmin_free_disk_gb = 2\n')
+                return ('123',1)
+            with patch.object(self.m,'storage_runtime',side_effect=replace_directory):
+                with self.assertRaises((ValueError,OSError)):
+                    self.m.storage_threshold(self.layout,self.path,self.inst)
+
+    def test_synthetic_runtime_profiles_and_ledger_identity(self):
+        profiles = [
+            ('proctor', '/etc/proctor', '/var/lib/proctor', '/opt/proctor/proctor/supervisor.py', 'proctor.db'),
+            ('swe', '/etc/swe-pilot', '/var/lib/swe-pilot', '/opt/swe-pilot/swe_pilot/supervisor.py', 'swe.db'),
+        ]
+        for user, etc, state, script, name in profiles:
+            with self.subTest(user=user):
+                unit=user+'-supervisor.service'; path=Path(state)/'db'/name
+                layout=(Path(etc), '/usr/local/bin/'+user, user)
+                inst=dict(unit=unit,status='running',key='fixture')
+                output=f'Id={unit}\nMainPID=123\nActiveState=active\nSubState=running\n'
+                proc=self.root/'proc'; (proc/'123'/'fd').mkdir(parents=True,exist_ok=True)
+                ledger=self.root/'ledger'; ledger.write_text('fixture')
+                fd=proc/'123'/'fd'/'5'; fd.unlink(missing_ok=True); fd.symlink_to(ledger)
+                (proc/'123'/'cmdline').write_bytes(b'/usr/bin/python3\0'+script.encode()+b'\0')
+                prefix=user.upper().encode()
+                environ=prefix+b'_ETC='+etc.encode()+b'\0'+prefix+b'_STATE='+state.encode()+b'\0'
+                (proc/'123'/'environ').write_bytes(environ)
+                (proc/'123'/'stat').write_text('123 (python) '+' '.join(['0']*19+['10000']))
+                (proc/'uptime').write_text('200 0')
+                original_stat=Path.stat; original_resolve=Path.resolve
+                def fake_resolve(p,*a,**kw):
+                    return p if p==path else original_resolve(p,*a,**kw)
+                def fake_stat(p,*a,**kw):
+                    if p==path: return ledger.stat()
+                    if str(p)=='/proc/123': return SimpleNamespace(st_uid=1234)
+                    return original_stat(p,*a,**kw)
+                original_read_bytes=Path.read_bytes; original_read_text=Path.read_text
+                def local(p): return proc / str(p).removeprefix('/proc/')
+                def read_bytes(p): return original_read_bytes(local(p))
+                def read_text(p,*a,**kw): return original_read_text(local(p),*a,**kw)
+                real_scandir=os.scandir
+                def scandir(p): return real_scandir(local(Path(p)))
+                with patch.dict(self.m.os.environ,{},clear=True), \
+                     patch.object(self.m.subprocess,'run',return_value=SimpleNamespace(returncode=0,stdout=output)), \
+                     patch.object(self.m.pwd,'getpwnam',return_value=SimpleNamespace(pw_uid=1234)), \
+                     patch.object(Path,'stat',fake_stat), patch.object(Path,'resolve',fake_resolve), patch.object(Path,'read_bytes',read_bytes), \
+                     patch.object(Path,'read_text',read_text), patch.object(self.m.os,'scandir',scandir), \
+                     patch.object(self.m.time,'time',return_value=1000), patch.object(self.m.os,'sysconf',return_value=100):
+                    self.assertTrue(self.m.storage_runtime(path,inst,layout,800))
+                    # Exercise the HTTP path with real threshold parsing and runtime
+                    # verification; only proc, systemd, filesystem and roots are fixtures.
+                    config_root=self.m.storage_config_root
+                    with patch.object(self.m,'storage_config_root',side_effect=lambda _: config_root(self.etc)), \
+                         patch.object(self.m,'trusted_workflow_stat',return_value=True), \
+                         patch.object(self.m,'discover',return_value=(path,inst)), \
+                         patch.object(self.m.time,'time',return_value=20000000000), \
+                         patch.object(self.m.os,'statvfs',return_value=SimpleNamespace(f_bavail=3*2**30,f_bfree=4*2**30,f_blocks=5*2**30,f_frsize=1)):
+                        response=self.client.get('/storage?instance=fixture')
+                        self.assertEqual(response.status_code,200,response.text)
+                        self.assertEqual(response.json()['status'],'ok')
+                        self.assertEqual(response.headers['cache-control'],'no-store')
+                        self.assertNotIn(state,response.text)
+                        self.assertNotIn(etc,response.text)
+                    self.assertFalse(self.m.storage_runtime(path,inst,layout,899))
+                    self.assertFalse(self.m.storage_runtime(path,inst,(Path('/etc/other'),layout[1],user),800))
+                    (proc/'123'/'environ').write_bytes(b'')
+                    self.assertTrue(self.m.storage_runtime(path,inst,layout,800))
+                    (proc/'123'/'environ').write_bytes(environ+prefix+b'_ETC='+etc.encode()+b'\0')
+                    self.assertFalse(self.m.storage_runtime(path,inst,layout,800))
+                    (proc/'123'/'environ').write_bytes(environ)
+                    with patch.object(self.m.subprocess,'run',return_value=SimpleNamespace(returncode=0,stdout=output+output)):
+                        self.assertFalse(self.m.storage_runtime(path,inst,layout,800))
+                    with patch.object(self.m.subprocess,'run',side_effect=[SimpleNamespace(returncode=0,stdout=output),SimpleNamespace(returncode=0,stdout=output.replace('123','124'))]):
+                        self.assertFalse(self.m.storage_runtime(path,inst,layout,800))
+                    with patch.object(self.m.os,'scandir',side_effect=PermissionError('private')):
+                        self.assertFalse(self.m.storage_runtime(path,inst,layout,800))
+                    reads=[]
+                    def changed_ticks(p,*args,**kwargs):
+                        text=read_text(p,*args,**kwargs)
+                        if str(p)=='/proc/123/stat':
+                            reads.append(1)
+                            if len(reads)>1: return text.replace('10000','10001')
+                        return text
+                    with patch.object(Path,'read_text',changed_ticks):
+                        self.assertFalse(self.m.storage_runtime(path,inst,layout,800))
+                    observations=[]
+                    def replaced(p,*args,**kwargs):
+                        if p==path:
+                            observations.append(1)
+                            if len(observations)>1: return original_stat(other)
+                        return fake_stat(p,*args,**kwargs)
+                    other=self.root/'other'; other.write_text('other')
+                    with patch.object(Path,'stat',replaced):
+                        self.assertFalse(self.m.storage_runtime(path,inst,layout,800))
+                    with patch.dict(self.m.os.environ,{'PROCTOR_OFFICE_DB':'/custom'},clear=True):
+                        self.assertFalse(self.m.storage_runtime(path,inst,layout,800))
+                    with patch.dict(self.m.os.environ,{'PROCTOR_STATE':'/custom','PROCTOR_ETC':'/custom'},clear=True):
+                        self.assertFalse(self.m.storage_runtime(path,inst,layout,800))
+                    (proc/'123'/'environ').write_bytes(prefix+b'_ETC='+etc.encode()+b'\0')
+                    self.assertTrue(self.m.storage_runtime(path,inst,layout,800))
+                    (proc/'123'/'environ').write_bytes(prefix+b'_STATE='+state.encode()+b'\0')
+                    self.assertTrue(self.m.storage_runtime(path,inst,layout,800))
+                    (proc/'123'/'environ').write_bytes(prefix+b'_ETC=/custom\0')
+                    self.assertFalse(self.m.storage_runtime(path,inst,layout,800))
+                    (proc/'123'/'environ').write_bytes(environ+b'SWE_STATE=/custom\0')
+                    self.assertFalse(self.m.storage_runtime(path,inst,layout,800))
+                    (proc/'123'/'environ').write_bytes(environ)
+                    other=self.root/'other'; other.write_text('other')
+                    fd.unlink(); fd.symlink_to(other)
+                    self.assertFalse(self.m.storage_runtime(path,inst,layout,800))
+
     def test_real_runtime_verifier_uses_only_matching_defaults(self):
         path=Path('/var/lib/proctor/db/proctor.db')
-        layout=(Path('/etc/proctor'),'unused','proctor')
+        layout=(Path('/etc/proctor'),'/usr/local/bin/proctor','proctor')
         output='Id=proctor-supervisor.service\nMainPID=123\nActiveState=active\nSubState=running\n'
         original_stat=Path.stat
         def fake_stat(p, *a, **kw):
@@ -155,8 +307,6 @@ class Storage(unittest.TestCase):
              patch.object(Path, 'stat', fake_stat), patch.object(Path,'read_bytes',read_bytes), \
              patch.object(Path,'read_text',read_text), patch.object(self.m.time,'time',return_value=1000), \
              patch.object(self.m.os,'sysconf',return_value=100):
-            self.assertEqual(self.m.storage_runtime(path,self.inst,layout,800),('123',10000))
-            self.assertFalse(self.m.storage_runtime(path,self.inst,layout,899))
             self.assertFalse(self.m.storage_runtime(self.path,self.inst,layout,800))
             self.assertFalse(self.m.storage_runtime(path,dict(self.inst,unit='swe-supervisor.service'),layout,800))
 

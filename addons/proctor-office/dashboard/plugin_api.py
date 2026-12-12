@@ -240,35 +240,98 @@ def workflow_root(path):
     except BaseException:
         os.close(fd); raise
 
+STORAGE_PROFILES = {
+    'proctor-supervisor.service': (Path('/var/lib/proctor/db/proctor.db'), (Path('/etc/proctor'), '/usr/local/bin/proctor', 'proctor'), b'/opt/proctor/proctor/supervisor.py', b'PROCTOR'),
+    'swe-supervisor.service': (Path('/var/lib/swe-pilot/db/swe.db'), (Path('/etc/swe-pilot'), '/usr/local/bin/swe', 'swe'), b'/opt/swe-pilot/swe_pilot/supervisor.py', b'SWE'),
+}
+
 def storage_runtime(path, inst, layout, config_ctime):
-    """Prove that these default paths and settings predate the running service."""
-    if (inst.get('unit') != 'proctor-supervisor.service' or
-        path != Path('/var/lib/proctor/db/proctor.db') or layout[0] != Path('/etc/proctor')):
-        return False
+    """Verify a default service, its process, and the actual selected ledger."""
+    unit=inst.get('unit'); profile=STORAGE_PROFILES.get(unit)
+    if not profile or inst.get('status')!='running' or (path,layout)!=(profile[0],profile[1]): return False
     try:
-        result=subprocess.run(['/usr/bin/systemctl','show','--no-pager','-p','Id,MainPID,ActiveState,SubState','proctor-supervisor.service'],
-            stdin=subprocess.DEVNULL,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,text=True,timeout=2,
-            env={'PATH':'/usr/bin:/bin','LC_ALL':'C'})
-        data=dict(line.split('=',1) for line in result.stdout.splitlines() if '=' in line)
-        pid=data.get('MainPID','')
-        if (result.returncode or data.get('Id')!='proctor-supervisor.service' or
-            data.get('ActiveState')!='active' or data.get('SubState')!='running' or
-            not pid.isdecimal() or int(pid)<1): return False
-        proc=Path('/proc')/pid
-        if proc.stat().st_uid!=pwd.getpwnam('proctor').pw_uid: return False
-        if (proc/'cmdline').read_bytes().split(b'\0')[:2]!=[b'/usr/bin/python3',b'/opt/proctor/proctor/supervisor.py']: return False
+        # A separate dashboard override must not silently select a mixed profile.
+        override=os.environ.get('PROCTOR_OFFICE_DB'); state=os.environ.get('PROCTOR_STATE')
+        if override and override!=str(path) or state and state!=str(path.parent.parent): return False
+        def service():
+            result=subprocess.run(['/usr/bin/systemctl','show','--no-pager','-p','Id,MainPID,ActiveState,SubState',unit],
+                stdin=subprocess.DEVNULL,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,text=True,timeout=2,
+                env={'PATH':'/usr/bin:/bin','LC_ALL':'C'})
+            if result.returncode: raise ValueError('service unavailable')
+            data={}
+            for line in result.stdout.splitlines():
+                if '=' not in line: raise ValueError('ambiguous service')
+                key,value=line.split('=',1)
+                if key in data: raise ValueError('ambiguous service')
+                data[key]=value
+            pid=data.get('MainPID','')
+            if data.get('Id')!=unit or data.get('ActiveState')!='active' or data.get('SubState')!='running' or not pid.isdecimal() or int(pid)<1:
+                raise ValueError('service inactive')
+            return pid
+        pid=service(); proc=Path('/proc')/pid
+        def start_ticks(): return int((proc/'stat').read_text().rsplit(')',1)[1].split()[19])
+        ticks=start_ticks()
+        if proc.stat().st_uid!=pwd.getpwnam(layout[2]).pw_uid: return False
+        if (proc/'cmdline').read_bytes().split(b'\0')!=[b'/usr/bin/python3',profile[2],b'']: return False
         env=(proc/'environ').read_bytes().split(b'\0')
-        for key,default in ((b'PROCTOR_ETC=',b'/etc/proctor'),(b'PROCTOR_STATE=',b'/var/lib/proctor')):
-            values=[v[len(key):] for v in env if v.startswith(key)]
-            if len(values)>1 or values and values[0]!=default: return False
-        ticks=int((proc/'stat').read_text().rsplit(')',1)[1].split()[19])
+        expected={profile[3]+b'_ETC':str(layout[0]).encode(),profile[3]+b'_STATE':str(path.parent.parent).encode()}
+        observed={}
+        for item in env:
+            key,sep,value=item.partition(b'=')
+            if sep and key in (b'PROCTOR_ETC',b'PROCTOR_STATE',b'SWE_ETC',b'SWE_STATE'):
+                if key in observed: return False
+                observed[key]=value
+        # Both implementations use these paths when their variables are absent.
+        for key,value in expected.items(): observed.setdefault(key,value)
+        if observed!=expected: return False
         started=time.time()-float(Path('/proc/uptime').read_text().split()[0])+ticks/os.sysconf('SC_CLK_TCK')
-        return (pid,ticks) if config_ctime < started-2 else False
-    except (OSError,ValueError,KeyError,IndexError,subprocess.SubprocessError): return False
+        if config_ctime>=started-2: return False
+        def identity(st): return (st.st_dev,st.st_ino,st.st_ctime_ns)
+        if path.resolve(strict=True)!=path: return False
+        selected=path.stat()
+        if not stat.S_ISREG(selected.st_mode): return False
+        found=False
+        with os.scandir(proc/'fd') as fds:
+            for index,fd in enumerate(fds):
+                if index>=2048: return False
+                if identity(os.stat(fd.path))==identity(selected): found=True
+        if not found or identity(path.stat())!=identity(selected) or start_ticks()!=ticks or service()!=pid or start_ticks()!=ticks: return False
+        return (pid,ticks,identity(selected))
+    except (OSError,ValueError,KeyError,IndexError,RuntimeError,subprocess.SubprocessError): return False
+
+@contextmanager
+def storage_config_root(path):
+    """Keep trusted directory handles open and include their change times."""
+    if not path.is_absolute(): raise ValueError('non-absolute path')
+    fds=[]
+    try:
+        fds.append(os.open('/',os.O_RDONLY|os.O_DIRECTORY))
+        root_stat=os.fstat(fds[0])
+        if not trusted_workflow_stat(root_stat): raise ValueError('untrusted root')
+        for part in path.parts[1:]: fds.append(workflow_open(fds[-1],part,True))
+        before=[os.fstat(fd) for fd in fds]
+        yield fds[-1],before
+        after=[os.fstat(fd) for fd in fds]
+        if any((a.st_dev,a.st_ino,a.st_ctime_ns)!=(b.st_dev,b.st_ino,b.st_ctime_ns) for a,b in zip(before,after)):
+            raise ValueError('settings directory changed')
+        # Reopen from /: a previously opened directory can have been detached.
+        reopened=[]
+        try:
+            reopened.append(os.open('/',os.O_RDONLY|os.O_DIRECTORY))
+            if not trusted_workflow_stat(os.fstat(reopened[0])): raise ValueError('untrusted root')
+            for part in path.parts[1:]: reopened.append(workflow_open(reopened[-1],part,True))
+            for old,fd in zip(after,reopened):
+                current=os.fstat(fd)
+                if (old.st_dev,old.st_ino,old.st_ctime_ns)!=(current.st_dev,current.st_ino,current.st_ctime_ns):
+                    raise ValueError('settings directory replaced')
+        finally:
+            for fd in reversed(reopened): os.close(fd)
+    finally:
+        for fd in reversed(fds): os.close(fd)
 
 def storage_threshold(layout, path, inst):
     import math
-    with closing_fd(workflow_root(layout[0])) as root, closing_fd(workflow_open(root,'settings.toml')) as fd:
+    with storage_config_root(layout[0]) as (root, ancestors), closing_fd(workflow_open(root,'settings.toml')) as fd:
         before=os.fstat(fd)
         if before.st_size>256000: raise ValueError('settings too large')
         chunks=[]; remaining=256001
@@ -282,9 +345,14 @@ def storage_threshold(layout, path, inst):
         value=tomllib.loads(raw.decode('utf-8'))['runner']['min_free_disk_gb']
         if isinstance(value,bool) or not isinstance(value,(int,float)) or not math.isfinite(value) or value<0 or value>2**40:
             raise ValueError('invalid threshold')
-        runtime=storage_runtime(path,inst,layout,after.st_ctime)
+        config_ctime=max(after.st_ctime,ancestors[-1].st_ctime)
+        runtime=storage_runtime(path,inst,layout,config_ctime)
         if not runtime: raise ValueError('runtime unverified')
-        return value*2**30, runtime, after.st_ctime
+        def signature(st): return (st.st_dev,st.st_ino,st.st_size,st.st_mtime_ns,st.st_ctime_ns)
+        with closing_fd(workflow_open(root,'settings.toml')) as check:
+            if signature(after)!=signature(os.fstat(fd)) or signature(after)!=signature(os.fstat(check)):
+                raise ValueError('settings replaced or changed')
+        return value*2**30, runtime, config_ctime
 
 @router.get('/storage')
 def storage(request: Request, response: Response, instance: str):
