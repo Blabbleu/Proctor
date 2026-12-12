@@ -1463,6 +1463,9 @@ class Supervisor:
 
     def run(self):
         self.recover()
+        # This is after ledger initialization and startup recovery writes, not
+        # merely after the jobs table becomes visible to other processes.
+        log.info("startup recovery complete")
         while not STOP:
             try:
                 self.tick()
