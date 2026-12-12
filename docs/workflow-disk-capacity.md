@@ -24,9 +24,24 @@ can exhaust its own capacity. It has no supported release flag or lifecycle
 proof. Do not delete claims to recover space: use operator investigation and a
 separately designed reconciliation procedure. There is no automatic reclamation.
 
-A definitive low-space refusal rolls back the job and claim and clears the
-workflow hold only after checking no work survives, so retry may be attempted
-when space is available. An unknown measurement or other ambiguous failure
+A definitive low-space refusal rolls back the job and claim and, after checking
+that no job, claim or receipt survives, atomically replaces the workflow hold
+with a durable advisory capacity wait in the project's existing JSON state. The
+command still refuses; no job is queued and no accounting debit occurs. Waits
+are deduplicated by definition hash and node, bounded to 128 per project, and
+pin the canonical disk policy. At the limit, a new key is refused before
+admission. Malformed waits, or changed or removed policy while waits exist,
+fail closed, including before the first successful disk claim. Protect the state
+file from deletion or replacement: a removed wait cannot be detected.
+
+Workflow status/preview reports `capacity_wait` for the exact definition and
+node, separately from dependency eligibility and its reason. A wait is not a
+job, admission authorization, queue position, or promise of future capacity.
+There is no scheduler or automatic retry: use explicit workflow advance to try
+again after investigating capacity. Every normal dependency and admission gate
+and a fresh disk measurement still apply. Successful accounting, including
+crash reconciliation, clears only the matching wait; empty reconciliation
+preserves it. An unknown measurement or other ambiguous failure
 retains the hold and blocks admission; use explicit workflow reconciliation
 against the same STATE ledger, inspect the resulting evidence, and resolve
 ambiguity operationally rather than blindly retrying. Reconciliation checks
