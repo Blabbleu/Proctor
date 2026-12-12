@@ -1,0 +1,50 @@
+# Isolated-lab workflow disk reservations
+
+This is an **opt-in for a trusted isolated lab**, not a host-wide disk quota or a
+scheduler resource manager. Do not enable it on a shared production system.
+The workflow settings accept the `workflow_disk_capacity` table with both
+`enabled = true` and `isolated_lab = true`, and positive integer GiB values for
+`worker_gib`, `validation_gib` and `integration_gib`. Optional `start_gib`
+(default 25, minimum 25) and `floor_gib` (default 10, minimum 10) cannot be
+reduced below those minima; start must be at least floor. All keys are strict.
+This document does not alter any configuration.
+
+For each new workflow job the claim is `(worker_gib + validation_gib +
+integration_gib) * 2^30` bytes. Admission requires fresh STATE filesystem
+unprivileged-available bytes >= start, and available bytes minus all existing
+claims minus the new claim >= floor. The job and claim commit in one SQLite
+write transaction on the shared STATE ledger. Existing claims are counted even
+if actual disk consumption is already reflected in free space: this is
+conservative, not a prediction of physical usage. Non-workflow writers and
+other machines can still consume space between measurement and use.
+
+Claims are **not automatically released**, even for terminal jobs; a terminal
+state is not proof that validation or integration cannot use disk. The feature
+can exhaust its own capacity. It has no supported release flag or lifecycle
+proof. Do not delete claims to recover space: use operator investigation and a
+separately designed reconciliation procedure. There is no automatic reclamation.
+
+A definitive low-space refusal rolls back the job and claim and clears the
+workflow hold only after checking no work survives, so retry may be attempted
+when space is available. An unknown measurement or other ambiguous failure
+retains the hold and blocks admission; use explicit workflow reconciliation
+against the same STATE ledger, inspect the resulting evidence, and resolve
+ambiguity operationally rather than blindly retrying. Reconciliation checks
+policy, claims and job ownership, and refuses orphan accounting receipts.
+Before insertion, a lab admission durably pins its canonical policy in a v2
+hold. Reconciliation requires the same policy and the shared STATE ledger,
+even if the first admission crashed before either capacity table existed.
+Legacy serial v1 holds can be reconciled without reading settings only when
+neither capacity table exists; either table makes a v1 hold ambiguous and
+recovery is refused. A v2 hold maliciously downgraded before any lab table
+exists cannot be distinguished from a genuine serial v1 hold: protect state
+from modification. Capacity ledger checks use a short consistent read snapshot
+and preserve any caller-owned transaction.
+Changing/removing the policy with a surviving policy/claims ledger, missing one
+ledger table, inconsistent claims or wrong ledger fails closed. Preserve both
+settings and ledger across restart. If both capacity tables and the opt-in are
+removed, the system cannot distinguish that destruction from a lab where this
+feature was never enabled; protect these records from deletion or replacement.
+A same-path wholesale replacement of the database is also not independently
+identifiable. Filesystem measurement and ledger durability are assumptions,
+not protection against a malicious administrator or external resource use.
