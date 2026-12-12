@@ -14,7 +14,7 @@ from pathlib import Path
 
 # Install this tool separately from the package being exchanged.
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from proctor.project_update import activate, check, ledger_path, payload, plan
+from proctor.project_update import StorageDeferred, activate, check, ledger_path, payload, plan
 
 
 def run(*args):
@@ -166,11 +166,11 @@ def main():
         if args.operation=='check':
             if report['busy']:
                 report['status'] = 'busy'
-            elif report['status'] != 'blocked':
+            elif report['status'] not in ('blocked', 'deferred'):
                 host.idle()
                 report['verified_pids'] = host.previous
         print(json.dumps(report,indent=2))
-        return {'blocked':2,'busy':75}.get(report['status'],0)
+        return {'blocked':2,'busy':75,'deferred':75}.get(report['status'],0)
     check(os.geteuid()==0 and sys.flags.isolated, 'use administrator /usr/bin/python3 -IB')
     trusted(Path(__file__).absolute())
     trusted(Path('/var/backups'))
@@ -178,13 +178,21 @@ def main():
     deadline=time.monotonic()+args.wait
     while True:
         report=plan(*params,args.to_id)
+        if report['status'] == 'deferred':
+            print(json.dumps(report, indent=2))
+            return 75
         if report['status']!='busy':
             break
         if time.monotonic() >= deadline:
             print(json.dumps(report))
             return 75
         time.sleep(min(10, max(0,deadline-time.monotonic())))
-    report=activate(*params,args.from_id,args.to_id,Path('/var/backups'),host)
+    try:
+        report=activate(*params,args.from_id,args.to_id,Path('/var/backups'),host)
+    except StorageDeferred as exc:
+        print(json.dumps({'status':'deferred', 'reason':str(exc),
+                          'message':'Check the maintenance receipt before retrying.'}, indent=2))
+        return 75
     print(json.dumps(report,indent=2))
     return 0
 

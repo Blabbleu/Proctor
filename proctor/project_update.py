@@ -120,7 +120,105 @@ def ledger_path(current, state):
     return state / 'db' / ('swe.db' if current.name == 'swe_pilot' else 'proctor.db')
 
 
-def plan(current, candidate, etc, state, expected):
+class StorageDeferred(ValueError):
+    """Capacity is insufficient or cannot be established safely."""
+
+
+def require_storage(report, message):
+    if not report['sufficient']:
+        raise StorageDeferred(message)
+
+
+def _existing_directory(path):
+    """Locate the filesystem of a not-yet-created destination, without writes."""
+    path = path.absolute()
+    while not path.exists():
+        check(path != path.parent, 'storage destination unavailable')
+        path = path.parent
+    check(path.is_dir() and path.resolve() == path, 'storage destination indirect or not a directory')
+    return path
+
+
+def _archive_size(root):
+    # Tar stores logical file contents (including sparse holes), names, ACLs and
+    # xattrs. Reject special files rather than reading devices or guessing.
+    total = 0
+    stack = [root]
+    while stack:
+        path = stack.pop()
+        st = path.lstat()
+        check(stat.S_ISREG(st.st_mode) or stat.S_ISDIR(st.st_mode) or stat.S_ISLNK(st.st_mode),
+              'storage estimate: unsupported archive entry')
+        attrs = sum(len(os.fsencode(name)) + len(os.getxattr(path, name, follow_symlinks=False))
+                    for name in os.listxattr(path, follow_symlinks=False))
+        total += (st.st_size if stat.S_ISREG(st.st_mode) else 0) + 16384 + 2 * attrs
+        if stat.S_ISDIR(st.st_mode):
+            with os.scandir(path) as entries:
+                stack.extend(Path(entry.path) for entry in entries)
+    return total
+
+
+def storage_preflight(current, candidate, etc, state, backups, staged=False, backup_done=False):
+    """Conservative additional space by filesystem; no filesystem writes."""
+    try:
+        ledger = ledger_path(current, state)
+        db_stat = ledger.lstat()
+        check(stat.S_ISREG(db_stat.st_mode), 'storage ledger is not regular')
+        db_bytes = db_stat.st_size
+        wal = Path(str(ledger) + '-wal')
+        try:
+            wal_stat = wal.lstat()
+        except FileNotFoundError:
+            wal_bytes = 0
+        else:
+            check(stat.S_ISREG(wal_stat.st_mode), 'storage WAL is not regular')
+            wal_bytes = wal_stat.st_size
+        check(db_bytes > 0 and wal_bytes >= 0, 'storage ledger size unknown')
+        snapshot = db_bytes + wal_bytes
+        archive = _archive_size(etc) + _archive_size(state/'orch') + 10240
+        package_files = list(candidate.glob('*.py'))
+        stage_bytes = 0 if staged else sum(p.stat().st_size + 16384 for p in package_files) + 65536
+        # WAL may grow during fencing/recovery. Keep room for a further complete
+        # database copy for manual recovery; never restore that copy automatically.
+        costs = [(current.parent, stage_bytes, 8 + len(package_files)),
+                 (backups, snapshot + (0 if backup_done else snapshot + archive) + 2*1024*1024, 8),
+                 (ledger.parent, 2*snapshot + 16*1024*1024, 8)]
+        groups = {}
+        observations = []
+        for destination, amount, inodes in costs:
+            directory = _existing_directory(destination)
+            st, fs = directory.stat(), os.statvfs(directory)
+            check(fs.f_frsize > 0 and fs.f_blocks > 0 and fs.f_files > 0 and
+                  fs.f_bavail >= 0 and fs.f_favail >= 0, 'storage capacity unknown')
+            observations.append((destination, amount, inodes, st, fs))
+        unknown_identity = any(getattr(fs, 'f_fsid', None) is None for _, _, _, _, fs in observations)
+        for destination, amount, inodes, st, fs in observations:
+            fsid = getattr(fs, 'f_fsid', None)
+            key = ('conservative', 0) if unknown_identity else ('fsid', fsid)
+            item = groups.setdefault(key, {'paths': [], 'needed': 0, 'inodes': 0,
+                                                 'device': st.st_dev, 'filesystem_id': None if unknown_identity else fsid,
+                                                 'available': fs.f_bavail * fs.f_frsize,
+                                                 'available_inodes': fs.f_favail})
+            item['paths'].append(str(destination))
+            item['needed'] += amount
+            item['inodes'] += inodes
+            item['available'] = min(item['available'], fs.f_bavail * fs.f_frsize)
+            item['available_inodes'] = min(item['available_inodes'], fs.f_favail)
+        filesystems = []
+        for _, item in sorted(groups.items()):
+            item['reserve'] = max(64*1024*1024, (item['needed'] + 3)//4)
+            item['inode_reserve'] = max(128, (item['inodes'] + 3)//4)
+            item['sufficient'] = (item['available'] >= item['needed'] + item['reserve'] and
+                                  item['available_inodes'] >= item['inodes'] + item['inode_reserve'])
+            filesystems.append(item)
+        return {'sufficient': all(item['sufficient'] for item in filesystems),
+                'filesystems': filesystems, 'ledger_bytes': db_bytes, 'wal_bytes': wal_bytes,
+                'archive_bytes': archive, 'staged': staged}
+    except (OSError, ValueError, OverflowError) as exc:
+        return {'sufficient': False, 'error': 'storage capacity or estimate unavailable: ' + str(exc)}
+
+
+def plan(current, candidate, etc, state, expected, backups=Path('/var/backups'), staged=False):
     from .ledger_contract import inspect_ledger
     result = compare(current, candidate, etc, state, expected)
     path = ledger_path(current, state)
@@ -140,10 +238,11 @@ def plan(current, candidate, etc, state, expected):
                   and isinstance(record.get('submitted', []), list), 'invalid planner record')
             if 'workflow_pending' in record:
                 busy['workflow_pending'] = busy.get('workflow_pending', 0) + 1
+    storage = storage_preflight(current, candidate, etc, state, backups, staged)
     status = ('blocked' if result['policy_changes'] else 'current' if result['current'] == expected
-              else 'busy' if busy else 'compatible')
+              else 'busy' if busy else 'deferred' if not storage['sufficient'] else 'compatible')
     return dict(result, status=status, busy=busy, rows=ledger['counts'], schema_sha256=ledger['schema_sha256'],
-                admission_guard={'installed':guarded(current),'candidate':guarded(candidate)})
+                storage=storage, admission_guard={'installed':guarded(current),'candidate':guarded(candidate)})
 
 
 def exchange(left, right):
@@ -254,10 +353,11 @@ STUB = b'import sys\nsys.exit(75)  # Proctor update: retry shortly\n'
 
 def activate(current, candidate, etc, state, source, expected, backups, services):
     """One operator, one installation. Never restore a previous database."""
-    info = plan(current, candidate, etc, state, expected)
+    info = plan(current, candidate, etc, state, expected, backups)
     if info['status'] == 'current':
         return info
     check(info['current'] == source, 'another release is active')
+    require_storage(info['storage'], 'storage preflight deferred')
     check(info['status'] == 'compatible', 'upgrade ' + info['status'])
     package_metadata(current)
     # Only this reviewed admission protocol is eligible for an online switch.
@@ -276,7 +376,10 @@ def activate(current, candidate, etc, state, source, expected, backups, services
             if directory.exists():
                 stack.enter_context(lock(directory / '.lock'))
         services.idle()
-        check(plan(current, candidate, etc, state, expected) == info, 'plan changed')
+        fresh = plan(current, candidate, etc, state, expected, backups)
+        require_storage(fresh['storage'], 'storage preflight deferred')
+        check({k:v for k,v in fresh.items() if k != 'storage'} ==
+              {k:v for k,v in info.items() if k != 'storage'}, 'plan changed')
         directory = Path(tempfile.mkdtemp(prefix='update-', dir=backups))
         standard_metadata(directory, 0o700)
         # Staging must be on the same mount. Retain the previous, complete
@@ -312,7 +415,10 @@ def activate(current, candidate, etc, state, source, expected, backups, services
         gated = stopping = False
         try:
             with exclusive(writer):
-                check(plan(current, candidate, etc, state, expected) == approved,
+                fresh = plan(current, candidate, etc, state, expected, backups, staged=True)
+                require_storage(fresh['storage'], 'storage preflight deferred before fencing')
+                check({k:v for k,v in fresh.items() if k != 'storage'} ==
+                      {k:v for k,v in approved.items() if k != 'storage'},
                       'unexpected plan before fencing')
                 standard_metadata(slot, 0o755)
                 standard_metadata(directory, 0o700)
@@ -323,6 +429,9 @@ def activate(current, candidate, etc, state, source, expected, backups, services
                 exchange(previous, current / 'cli.py')
                 original = backup(reader, directory, etc, state)
                 services.idle()
+                remaining = storage_preflight(current, candidate, etc, state, backups,
+                                              staged=True, backup_done=True)
+                require_storage(remaining, 'storage preflight deferred before stop')
                 fence(writer, True)
             gated = True
             note('fenced')
