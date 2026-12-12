@@ -48,7 +48,32 @@ def _expected(schema):
         conn.close()
 
 
-def inspect_ledger(path: Path, expected_schema: str) -> dict:
+# Explicit, versioned schema sets. Never derive DDL from a candidate package.
+OPTIONAL = {
+    'workflow-accounting-v1': '''CREATE TABLE IF NOT EXISTS workflow_accounting_receipts (
+        project TEXT NOT NULL, key TEXT NOT NULL, job TEXT NOT NULL,
+        ts REAL NOT NULL, lane TEXT NOT NULL, payload TEXT NOT NULL, nonce TEXT NOT NULL,
+        PRIMARY KEY(project, key), UNIQUE(job));''',
+    'workflow-capacity-v1': '''CREATE TABLE IF NOT EXISTS workflow_disk_policy (id INTEGER PRIMARY KEY CHECK (id=1), policy TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS workflow_disk_claims (
+        project TEXT NOT NULL, key TEXT NOT NULL, nonce TEXT NOT NULL, job TEXT NOT NULL UNIQUE,
+        bytes INTEGER NOT NULL CHECK (bytes > 0), PRIMARY KEY(project,key));''',
+    'workflow-release-v2': '''CREATE TABLE workflow_disk_releases (job TEXT PRIMARY KEY NOT NULL, project TEXT NOT NULL, key TEXT NOT NULL, nonce TEXT NOT NULL, evidence TEXT NOT NULL, UNIQUE(project,key))''',
+}
+
+
+def strict_json(text):
+    def object_pairs(pairs):
+        result = {}
+        for key, value in pairs:
+            if key in result:
+                raise ValueError('duplicate JSON key')
+            result[key] = value
+        return result
+    return json.loads(text, object_pairs_hook=object_pairs)
+
+
+def inspect_ledger(path: Path, expected_schema: str, planner_states=None, settings=None) -> dict:
     """Inspect an existing ledger in a single WAL-aware read transaction.
 
     Raises ValueError if unavailable, malformed, versioned or incompatible.
@@ -64,7 +89,14 @@ def inspect_ledger(path: Path, expected_schema: str) -> dict:
             if any(conn.execute('PRAGMA '+field).fetchone()[0] for field in ('user_version','application_id')):
                 raise ValueError("unknown ledger schema version")
             signature = _signature(conn)
-            if signature != expected:
+            supported = None
+            for mask in range(1 << len(OPTIONAL)):
+                selected = [name for i, name in enumerate(OPTIONAL) if mask & (1 << i)]
+                if signature == _expected(expected_schema + '\n' + '\n'.join(OPTIONAL[n] for n in selected)):
+                    supported = selected
+                    break
+            if supported is None or ('workflow-release-v2' in supported and not
+                                     {'workflow-accounting-v1', 'workflow-capacity-v1'} <= set(supported)):
                 raise ValueError("incompatible ledger schema")
             encoded = json.dumps(signature, ensure_ascii=True, separators=(",", ":")).encode()
             counts = {}
@@ -101,6 +133,61 @@ def inspect_ledger(path: Path, expected_schema: str) -> dict:
                 "pending_outbox": count("SELECT count(*) FROM outbox WHERE status NOT IN ('sent','skipped')"),
                 "unrevoked_tokens": count("SELECT count(*) FROM tokens WHERE revoked != 1"),
             }
-            return {"schema_sha256": hashlib.sha256(encoded).hexdigest(), "busy": busy, "counts": counts}
+            missing_receipts = 0
+            has_receipts = 'workflow-accounting-v1' in supported
+            for jid, key, raw in conn.execute('SELECT id,idem_key,meta FROM jobs'):
+                try:
+                    meta = strict_json(raw)
+                    if not isinstance(meta, dict):
+                        raise ValueError('invalid job metadata')
+                except (TypeError, ValueError):
+                    # Corrupt metadata may hide a workflow reservation.
+                    missing_receipts += 1
+                    continue
+                if (isinstance(key, str) and key.startswith('workflow-')) or 'workflow_reservation' in meta:
+                    if not has_receipts or not conn.execute(
+                            'SELECT 1 FROM workflow_accounting_receipts WHERE job=?', (jid,)).fetchone():
+                        missing_receipts += 1
+            if missing_receipts:
+                busy['unresolved_workflow_receipts'] = missing_receipts
+            if has_receipts:
+                from .workflow_recovery import verify_receipt
+                import time
+                conn.row_factory = sqlite3.Row
+                for receipt in conn.execute('SELECT project,key,job FROM workflow_accounting_receipts').fetchall():
+                    project, key, jid = tuple(receipt)
+                    job = conn.execute('SELECT * FROM jobs WHERE id=?', (jid,)).fetchone()
+                    try:
+                        meta = strict_json(job['meta']) if job is not None else None
+                        acceptance = strict_json(job['acceptance']) if job is not None else None
+                        state = (planner_states or {})[project]
+                        valid = (isinstance(key, str) and re.fullmatch(r'workflow-[0-9a-f]{64}-[a-z][a-z0-9_-]{0,31}', key)
+                                 and job is not None and job['project'] == project and job['idem_key'] == key
+                                 and conn.execute('SELECT count(*) FROM jobs WHERE project=? AND idem_key=?', (project, key)).fetchone()[0] == 1
+                                 and isinstance(meta, dict) and isinstance(meta.get('role'), str)
+                                 and isinstance(acceptance, list) and all(isinstance(x, str) for x in acceptance)
+                                 and verify_receipt(conn, project, key, job, state, job['title'], job['goal'],
+                                                    acceptance, meta['role'], time.time()))
+                    except (KeyError, TypeError, ValueError, AttributeError):
+                        valid = False
+                    if not valid:
+                        raise ValueError('unresolved or mismatched workflow receipt')
+            if 'workflow-capacity-v1' in supported:
+                from . import disk_capacity, capacity_release
+                policies = [tuple(row) for row in conn.execute('SELECT id,policy FROM workflow_disk_policy')]
+                claims = [tuple(row) for row in conn.execute('SELECT job FROM workflow_disk_claims')]
+                if policies:
+                    if len(policies) != 1 or policies[0] != (1, disk_capacity.policy(settings or {})) or not claims:
+                        raise ValueError('disk capacity policy changed or unexplained')
+                    disk_capacity._verify_claims(conn, policies[0][1])
+                elif claims:
+                    raise ValueError('disk capacity policy missing')
+                elif (disk_capacity.policy(settings or {}) is None or count('SELECT count(*) FROM jobs')
+                      or 'workflow-release-v2' in supported):
+                    raise ValueError('empty disk capacity ledger not eligible for restart')
+                released = capacity_release.validate_releases(conn) if 'workflow-release-v2' in supported else set()
+                busy['workflow_disk_claims'] = sum(job not in released for (job,) in claims)
+            return {"schema_sha256": hashlib.sha256(encoded).hexdigest(), "busy": busy, "counts": counts,
+                    "optional": supported}
     except (sqlite3.Error, OSError, TypeError, UnicodeError) as exc:
         raise ValueError("invalid or unreadable ledger or expected schema") from exc

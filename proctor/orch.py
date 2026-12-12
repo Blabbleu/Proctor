@@ -166,7 +166,7 @@ class Store:
         return st
 
     @contextlib.contextmanager
-    def locked(self):
+    def locked(self, *, durable=False):
         """Exclusive lock + state load; the state dict is written back atomically on normal exit."""
         if self._held:
             raise RuntimeError("state lock is not re-entrant")
@@ -182,7 +182,11 @@ class Store:
                 yield st
                 if 'workflow_pending' not in st:
                     prune_submitted(st, clock())
-                self.write("state.json", json.dumps(st, indent=1, sort_keys=True, default=str) + "\n")
+                if durable:
+                    from . import workflow_recovery
+                    workflow_recovery.durable_state(self, st)
+                else:
+                    self.write("state.json", json.dumps(st, indent=1, sort_keys=True, default=str) + "\n")
             finally:
                 self._held = False
                 fcntl.flock(lk, fcntl.LOCK_UN)
@@ -666,6 +670,15 @@ def submit_as_orchestrator(fn, ns, conn) -> dict:
                          (reservation['nonce'], reservation['lane'], res['id']))
             conn.execute("UPDATE jobs SET meta=json_set(meta, '$.workflow_base_guard', json(?)) WHERE id=?",
                          (json.dumps(ns._workflow_base_guard), res['id']))
+            from . import disk_capacity
+            try:
+                disk_capacity.reserve(conn, ns._workflow_disk_settings, ns.project,
+                                      reservation['key'], reservation['nonce'], res['id'])
+            except disk_capacity.CapacityDenied:
+                # Propagate only after the outer handler successfully rolls back.
+                raise
+            except disk_capacity.CapacityError as exc:
+                raise OrchError(str(exc)) from exc
         conn.execute("COMMIT")
         return res
     except BaseException:
@@ -1002,10 +1015,19 @@ def cmd_submit(a, conn):
                             if role else None)
     model = resolve_model(p, req_model, hname)
     store = Store(a.project)
-    with store.locked() as st:
+    with store.locked(durable=bool(getattr(a, 'workflow_key', None))) as st:
         workflow_key = getattr(a, "workflow_key", None)
         if workflow_key:
-            from . import workflow_recovery
+            from . import workflow_recovery, disk_capacity, workflow
+            try:
+                disk_policy = disk_capacity.check_policy(conn, settings)
+                waits = workflow.capacity_waits(st)
+                if getattr(a, '_workflow_wait_only', False) and workflow_key not in waits:
+                    raise OrchError('workflow capacity wait no longer exists')
+                if any(pin != disk_policy for pin in waits.values()):
+                    raise OrchError('workflow capacity wait policy changed or unavailable')
+            except disk_capacity.CapacityError as exc:
+                raise OrchError(str(exc)) from exc
             if "workflow_pending" in st:
                 raise OrchError("workflow submission requires operator reconciliation")
             from . import dependency_proof, workflow
@@ -1016,11 +1038,18 @@ def cmd_submit(a, conn):
             if rows:
                 if len(rows) != 1 or not workflow_recovery.verify_receipt(conn, a.project, workflow_key, rows[0], st, title, goal, acc, role, clock()):
                     raise OrchError("workflow job accounting mismatch; operator reconciliation required")
+                try:
+                    disk_capacity.verify_job(conn, settings, a.project, workflow_key,
+                                             json.loads(rows[0]['meta'])['workflow_reservation'], rows[0]['id'])
+                except (disk_capacity.CapacityError, ValueError, KeyError, TypeError) as exc:
+                    raise OrchError(f"disk capacity replay refused: {exc}") from exc
                 emit(a, {"id": rows[0]["id"], "state": rows[0]["state"], "duplicate": True}, "duplicate workflow job")
                 return
             workflow_recovery.receipts(conn)
             if conn.execute('SELECT 1 FROM workflow_accounting_receipts WHERE project=? AND key=?', (a.project, workflow_key)).fetchone():
                 raise OrchError("workflow receipt without job; operator reconciliation required")
+            if workflow_key not in waits and len(waits) >= 128:
+                raise OrchError('workflow capacity wait limit reached')
             candidates = dependency_proof.collect(conn, p, st, definition, node_id)
         t = clock()
         lane = pick_lane(conn, settings, a.project, p, st, model, t, role)
@@ -1040,7 +1069,7 @@ def cmd_submit(a, conn):
             # Persist a write-ahead hold under the same project lock. If the process
             # dies after SQLite admission but before state accounting, later
             # orchestrator submissions fail closed instead of evading caps.
-            st["workflow_pending"] = workflow_recovery.reservation(key, lane, t, title, goal, acc, role)
+            st["workflow_pending"] = workflow_recovery.reservation(key, lane, t, title, goal, acc, role, disk_policy)
             workflow_recovery.durable_state(store, st)
         ns = argparse.Namespace(project=a.project, goal=goal, accept=acc, title=title, harness=a.harness,
                      model=req_model or (p["orchestrator"]["task_model"] or None) if hname != "mock" else None,
@@ -1049,7 +1078,23 @@ def cmd_submit(a, conn):
             ns._workflow_base_guard = {"key": key, "project": a.project, "base_branch": p["base_branch"], "candidates": candidates}
             ns._workflow_auth = _cli()._WORKFLOW_AUTH
             ns._workflow_reservation = st['workflow_pending']
-        res = submit_as_orchestrator(_cli().cmd_submit, ns, conn)
+            ns._workflow_disk_settings = settings
+        from . import disk_capacity
+        try:
+            res = submit_as_orchestrator(_cli().cmd_submit, ns, conn)
+        except disk_capacity.CapacityDenied as exc:
+            # This specific denial occurs before COMMIT, after the transaction
+            # rollback. Do not clear holds for ambiguous failures or surviving work.
+            if (workflow_key and not conn.in_transaction
+                    and not conn.execute('SELECT 1 FROM jobs WHERE project=? AND idem_key=?',
+                                         (a.project, workflow_key)).fetchone()
+                    and not disk_capacity.claim_exists(conn, a.project, workflow_key)
+                    and not conn.execute('SELECT 1 FROM workflow_accounting_receipts WHERE project=? AND key=?',
+                                         (a.project, workflow_key)).fetchone()):
+                st.setdefault('workflow_capacity_waits', {})[workflow_key] = disk_policy
+                del st['workflow_pending']
+                workflow_recovery.durable_state(store, st)
+            raise OrchError(str(exc)) from exc
         if res.get("duplicate"):
             if workflow_key:
                 raise OrchError("unexpected duplicate after workflow reservation; operator reconciliation required")

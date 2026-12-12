@@ -312,6 +312,11 @@ cli.main()
         args = self.current, self.next, self.etc, self.state
         (self.state/'orch/beta/state.json').write_text('{"workflow_pending":{}}')
         self.assertEqual(u.plan(*args,release_id(self.next))['status'], 'busy')
+        from unittest.mock import Mock
+        services = Mock()
+        with self.assertRaisesRegex(ValueError, 'busy'):
+            u.activate(*args, release_id(self.current), release_id(self.next), self.root/'backups', services)
+        services.stop.assert_not_called()
         db_file = self.next / 'db.py'
         db_file.write_text(db_file.read_text().replace('title TEXT', 'new_field TEXT, title TEXT'))
         with self.assertRaisesRegex(ValueError,'migration'):
@@ -342,6 +347,391 @@ cli.main()
             self.conn.execute('delete from jobs')
         self.assertEqual(self.conn.execute('select id from jobs').fetchall(), [('prior',)])
         self.assertEqual(json.loads(next((self.root/'backups').glob('*/receipt.json')).read_bytes())['status'],'hold')
+    def test_review_missing_workflow_receipt_never_switches(self):
+        from proctor import project_update as u, workflow_recovery, workflow
+        from unittest.mock import Mock
+        key = workflow.node_key('a'*64, 'node')
+        for marker in ('key', 'meta'):
+            for has_table in (False, True):
+                if has_table:
+                    workflow_recovery.receipts(self.conn)
+                meta = {'workflow_reservation':'b'*64} if marker == 'meta' else {}
+                self.conn.execute("INSERT INTO jobs(id,project,title,goal,acceptance,harness,state,idem_key,created_at,meta) VALUES (?,?,?,?,?,?,?,?,?,?)", ('unresolved','alpha','title','goal','[]','mock','ready_for_review',key if marker == 'key' else 'other',1,json.dumps(meta)))
+                services = Mock()
+                before = release_id(self.current)
+                try:
+                    report = u.plan(self.current, self.next, self.etc, self.state, release_id(self.next), self.root/'backups')
+                    self.assertNotEqual(report['status'], 'compatible')
+                    with self.assertRaises(ValueError):
+                        u.activate(self.current, self.next, self.etc, self.state, release_id(self.current), release_id(self.next), self.root/'backups', services)
+                except ValueError:
+                    pass
+                services.stop.assert_not_called()
+                self.assertEqual(release_id(self.current), before)
+                self.conn.execute("DELETE FROM jobs WHERE id='unresolved'")
+                if has_table:
+                    self.conn.execute('DROP TABLE workflow_accounting_receipts')
+
+    def test_review_capability_mismatch_even_before_optional_tables_exist(self):
+        from proctor import project_update as u
+        (self.current/'ledger_support.py').unlink()
+        with self.assertRaisesRegex(ValueError, 'support|capabilit'):
+            u.plan(self.current, self.next, self.etc, self.state, release_id(self.next), self.root/'backups')
+
+    def test_review_legacy_baseline_only_noop_and_strict_capabilities(self):
+        from proctor import project_update as u
+        (self.current/'ledger_support.py').unlink()
+        (self.next/'ledger_support.py').unlink()
+        (self.next/'feature.py').unlink()
+        self.assertEqual(release_id(self.current), release_id(self.next))
+        self.assertEqual(u.plan(self.current, self.next, self.etc, self.state, release_id(self.next), self.root/'backups')['status'], 'current')
+        (self.next/'feature.py').write_text('FEATURE = True\n')
+        with self.assertRaisesRegex(ValueError, 'support'):
+            u.plan(self.current, self.next, self.etc, self.state, release_id(self.next), self.root/'backups')
+        (self.current/'ledger_support.py').write_text("LEDGER_SUPPORT = ('workflow-accounting-v1',)\n")
+        (self.next/'ledger_support.py').write_text("LEDGER_SUPPORT = ('workflow-accounting-v1', 'workflow-capacity-v1')\n")
+        with self.assertRaisesRegex(ValueError, 'capabilit'):
+            u.plan(self.current, self.next, self.etc, self.state, release_id(self.next), self.root/'backups')
+
+    def test_review_rejects_ambiguous_planner_and_malformed_declaration(self):
+        from proctor import project_update as u
+        state = self.state/'orch/alpha/state.json'
+        original = state.read_text()
+        state.write_text('{"handled":{},"submitted":[],"workflow_pending":{},"workflow_pending":null}')
+        with self.assertRaises(ValueError):
+            u.plan(self.current, self.next, self.etc, self.state, release_id(self.next), self.root/'backups')
+        state.write_text(original)
+        declaration = self.next/'ledger_support.py'
+        for invalid in ("LEDGER_SUPPORT = ('workflow-accounting-v1',)\nLEDGER_SUPPORT += ('workflow-capacity-v1',)\n",
+                        "LEDGER_SUPPORT = ('workflow-accounting-v1',)\nLEDGER_SUPPORT = tuple()\n",
+                        "LEDGER_SUPPORT = ('workflow-accounting-v1',)\nother = 1\n"):
+            declaration.write_text(invalid)
+            with self.assertRaises(ValueError):
+                u.plan(self.current, self.next, self.etc, self.state, release_id(self.next), self.root/'backups')
+
+    def test_release_v2_rejects_stale_v1_declarations_even_empty(self):
+        from proctor import project_update as u
+        for package in (self.current, self.next):
+            declaration = package/'ledger_support.py'
+            original = declaration.read_text()
+            declaration.write_text(original.replace('workflow-release-v2', 'workflow-release-v1'))
+            try:
+                with self.assertRaisesRegex(ValueError, 'support|capabilit'):
+                    u.plan(self.current, self.next, self.etc, self.state, release_id(self.next), self.root/'backups')
+            finally:
+                declaration.write_text(original)
+
+    def test_capacity_validator_implementation_mismatch_rejected(self):
+        from proctor import project_update as u
+        from proctor.ledger_contract import OPTIONAL
+        self.conn.execute('DELETE FROM jobs')
+        with (self.etc/'settings.toml').open('a') as f:
+            f.write('\n[workflow_disk_capacity]\nenabled=true\nisolated_lab=true\nworker_gib=3\nvalidation_gib=2\nintegration_gib=1\n')
+        self.conn.executescript(OPTIONAL['workflow-capacity-v1'])
+        for package in (self.current, self.next):
+            module = package/'capacity_release.py'
+            original = module.read_bytes()
+            try:
+                module.write_bytes(original + b'\n# changed validator\n')
+                with self.assertRaisesRegex(ValueError, 'capacity.*implementation'):
+                    u.plan(self.current, self.next, self.etc, self.state, release_id(self.next), self.root/'backups')
+            finally:
+                module.write_bytes(original)
+
+    def test_empty_capacity_pair_restart_first_reservation(self):
+        from proctor import common, disk_capacity, workflow
+        from proctor.ledger_contract import OPTIONAL
+        from unittest.mock import patch
+        settings = {'workflow_disk_capacity': {'enabled': True, 'isolated_lab': True, 'worker_gib': 3, 'validation_gib': 2, 'integration_gib': 1}}
+        self.conn.execute("DELETE FROM jobs")
+        self.conn.execute('PRAGMA synchronous=FULL')
+        self.conn.executescript(OPTIONAL['workflow-capacity-v1'])
+        self.conn.close()
+        self.conn = sqlite3.connect(self.path, isolation_level=None)
+        self.addCleanup(self.conn.close)
+        with patch.object(common, 'STATE', self.state), patch.object(disk_capacity, 'available_bytes', return_value=40*disk_capacity.GIB):
+            self.assertEqual(disk_capacity.check_policy(self.conn, settings), disk_capacity.policy(settings))
+            key, nonce = workflow.node_key('a'*64, 'first'), 'b'*64
+            self.conn.execute('BEGIN IMMEDIATE')
+            self.conn.execute("INSERT INTO jobs(id,project,title,goal,acceptance,harness,state,idem_key,created_at,meta) VALUES (?,?,?,?,?,?,?,?,?,?)", ('first','alpha','title','goal','[]','mock','queued',key,1,json.dumps({'origin':'orchestrator','workflow_reservation':nonce})))
+            disk_capacity.reserve(self.conn, settings, 'alpha', key, nonce, 'first')
+            self.conn.execute('COMMIT')
+            self.assertEqual(self.conn.execute('SELECT job FROM workflow_disk_claims').fetchall(), [('first',)])
+            self.assertEqual(disk_capacity.check_policy(self.conn, settings), disk_capacity.policy(settings))
+
+    def test_empty_capacity_pair_with_existing_job_cannot_switch(self):
+        from proctor import project_update as u
+        from proctor.ledger_contract import OPTIONAL
+        self.conn.executescript(OPTIONAL['workflow-capacity-v1'])
+        with (self.etc/'settings.toml').open('a') as f:
+            f.write('\n[workflow_disk_capacity]\nenabled=true\nisolated_lab=true\nworker_gib=3\nvalidation_gib=2\nintegration_gib=1\n')
+        with self.assertRaisesRegex(ValueError, 'empty.*capacity|capacity.*empty'):
+            u.plan(self.current, self.next, self.etc, self.state, release_id(self.next), self.root/'backups')
+
+    def test_empty_capacity_pair_refuses_tampering_and_existing_work(self):
+        from proctor import common, disk_capacity, capacity_release
+        from proctor.ledger_contract import OPTIONAL
+        from unittest.mock import patch
+        settings = {'workflow_disk_capacity': {'enabled': True, 'isolated_lab': True, 'worker_gib': 3, 'validation_gib': 2, 'integration_gib': 1}}
+        self.conn.execute('PRAGMA synchronous=FULL')
+        self.conn.executescript(OPTIONAL['workflow-capacity-v1'])
+        with patch.object(common, 'STATE', self.state):
+            with self.assertRaises(disk_capacity.CapacityError):
+                disk_capacity.check_policy(self.conn, settings)  # existing job
+            self.conn.execute('DELETE FROM jobs')
+            self.conn.execute("INSERT INTO workflow_disk_claims VALUES ('alpha','k','n','missing',1)")
+            with self.assertRaises(disk_capacity.CapacityError):
+                disk_capacity.check_policy(self.conn, settings)
+            self.conn.execute('DELETE FROM workflow_disk_claims')
+            self.conn.execute(capacity_release.DDL)
+            with self.assertRaises(disk_capacity.CapacityError):
+                disk_capacity.check_policy(self.conn, settings)
+            self.conn.execute('DROP TABLE workflow_disk_releases')
+            self.conn.execute('CREATE INDEX unexpected_capacity_index ON workflow_disk_claims(nonce)')
+            with self.assertRaises(disk_capacity.CapacityError):
+                disk_capacity.check_policy(self.conn, settings)
+
+    def test_capacity_policy_implementation_mismatch_rejected(self):
+        from proctor import project_update as u
+        from proctor.ledger_contract import OPTIONAL
+        self.conn.execute('DELETE FROM jobs')
+        self.conn.executescript(OPTIONAL['workflow-capacity-v1'])
+        with (self.etc/'settings.toml').open('a') as f:
+            f.write('\n[workflow_disk_capacity]\nenabled=true\nisolated_lab=true\nworker_gib=3\nvalidation_gib=2\nintegration_gib=1\n')
+        for package in (self.current, self.next):
+            module = package/'disk_capacity.py'
+            original = module.read_bytes()
+            try:
+                module.write_bytes(original + b'\n# changed capacity implementation\n')
+                with self.assertRaisesRegex(ValueError, 'capacity.*implementation'):
+                    u.plan(self.current, self.next, self.etc, self.state, release_id(self.next), self.root/'backups')
+            finally:
+                module.write_bytes(original)
+
+    def test_released_empty_capacity_pair_switch_and_reverse(self):
+        from proctor import common, disk_capacity, project_update as u
+        from proctor.ledger_contract import OPTIONAL
+        from unittest.mock import Mock, patch
+        settings = {'workflow_disk_capacity': {'enabled': True, 'isolated_lab': True, 'worker_gib': 3, 'validation_gib': 2, 'integration_gib': 1}}
+        with (self.etc/'settings.toml').open('a') as f:
+            f.write('\n[workflow_disk_capacity]\nenabled=true\nisolated_lab=true\nworker_gib=3\nvalidation_gib=2\nintegration_gib=1\n')
+        self.conn.execute('DELETE FROM jobs')
+        self.conn.execute('PRAGMA synchronous=FULL')
+        self.conn.executescript(OPTIONAL['workflow-capacity-v1'])
+        old, new = release_id(self.current), release_id(self.next)
+        services = Mock(); services.healthy.return_value = True
+        self.assertEqual(u.plan(self.current, self.next, self.etc, self.state, new, self.root/'backups')['status'], 'compatible')
+        result = u.activate(self.current, self.next, self.etc, self.state, old, new, self.root/'backups', services)
+        with patch.object(common, 'STATE', self.state):
+            self.assertEqual(disk_capacity.check_policy(self.conn, settings), disk_capacity.policy(settings))
+        u.activate(self.current, Path(result['previous']), self.etc, self.state, new, old, self.root/'backups', services)
+        self.assertEqual(release_id(self.current), old)
+        self.assertEqual(self.conn.execute('SELECT * FROM workflow_disk_policy').fetchall(), [])
+        self.assertEqual(self.conn.execute('SELECT * FROM workflow_disk_claims').fetchall(), [])
+        self.conn.execute("INSERT INTO workflow_disk_policy VALUES (1,'{}')")
+        with self.assertRaisesRegex(ValueError, 'policy'):
+            u.plan(self.current, self.next, self.etc, self.state, new, self.root/'backups')
+
+    def test_released_capacity_upgrade_and_reverse(self):
+        from proctor import common, disk_capacity, capacity_release, workflow, workflow_recovery, project_update as u
+        from unittest.mock import patch, Mock
+        policy = {'enabled': True, 'isolated_lab': True, 'worker_gib': 3, 'validation_gib': 2, 'integration_gib': 1}
+        settings = {'workflow_disk_capacity': policy}
+        with (self.etc/'settings.toml').open('a') as f:
+            f.write('\n[workflow_disk_capacity]\nenabled=true\nisolated_lab=true\nworker_gib=3\nvalidation_gib=2\nintegration_gib=1\n')
+        self.conn.execute('PRAGMA synchronous=FULL')
+        workflow_recovery.receipts(self.conn)
+        def release(job, key, nonce):
+            meta = {'origin':'orchestrator', 'workflow_reservation':nonce, 'workflow_lane':'main', 'role':'backend'}
+            self.conn.execute('BEGIN IMMEDIATE')
+            self.conn.execute("INSERT INTO jobs(id,project,title,goal,acceptance,harness,state,idem_key,created_at,finished_at,meta) VALUES (?,?,?,?,?,?,?,?,?,?,?)", (job,'alpha','title','goal','[]','mock','cancelled',key,1,2,json.dumps(meta)))
+            disk_capacity.reserve(self.conn, settings, 'alpha', key, nonce, job)
+            self.conn.execute('INSERT INTO workflow_accounting_receipts VALUES (?,?,?,?,?,?,?)', ('alpha',key,job,1,'main',workflow_recovery.payload('title','goal',[],'backend'),nonce))
+            self.conn.execute('COMMIT')
+            path = self.state/'orch/alpha/state.json'
+            state = json.loads(path.read_text())
+            state['submitted'].append({'job':job,'ts':1})
+            state['handled'][job] = {'outcome':'cancelled'}
+            path.write_text(json.dumps(state))
+            report = u.plan(self.current, self.next, self.etc, self.state, release_id(self.next), self.root/'backups')
+            self.assertIn(report['status'], ('busy', 'current'))
+            self.assertGreaterEqual(report['busy']['workflow_disk_claims'], 1)
+            self.assertEqual(capacity_release.sweep(self.conn, settings), {job})
+        def snapshot():
+            tables = [r[0] for r in self.conn.execute("SELECT name FROM sqlite_schema WHERE type='table' AND name NOT LIKE 'sqlite_%'")]
+            return {t: sorted(self.conn.execute('SELECT * FROM "'+t+'"').fetchall(), key=repr) for t in tables}
+        with patch.object(common, 'STATE', self.state), patch.object(disk_capacity, 'available_bytes', return_value=40*disk_capacity.GIB):
+            release('one', workflow.node_key('1'*64,'one'), 'a'*64)
+            old, new = release_id(self.current), release_id(self.next)
+            def plan():
+                return u.plan(self.current,self.next,self.etc,self.state,release_id(self.next),self.root/'backups')
+            evidence = self.conn.execute('SELECT evidence FROM workflow_disk_releases').fetchone()[0]
+            stale = json.loads(evidence)
+            self.assertEqual(stale['version'], 2)
+            stale['version'] = 1
+            self.conn.execute('UPDATE workflow_disk_releases SET evidence=?', (json.dumps(stale, sort_keys=True, separators=(',', ':')),))
+            with self.assertRaises(ValueError):
+                plan()
+            self.conn.execute("UPDATE workflow_disk_releases SET evidence='{}'")
+            with self.assertRaises(ValueError):
+                plan()
+            self.conn.execute('UPDATE workflow_disk_releases SET evidence=?', (evidence,))
+            settings_path = self.etc/'settings.toml'
+            original = settings_path.read_text()
+            settings_path.write_text(original.replace('worker_gib=3', 'worker_gib=4'))
+            with self.assertRaisesRegex(ValueError, 'policy'):
+                plan()
+            settings_path.write_text(original)
+            for package in (self.current, self.next):
+                declaration = package/'ledger_support.py'
+                original_support = declaration.read_text()
+                declaration.write_text("LEDGER_SUPPORT = ('workflow-accounting-v1', 'workflow-capacity-v1')\n")
+                with self.assertRaisesRegex(ValueError, 'support'):
+                    plan()
+                declaration.write_text(original_support)
+            self.assertEqual(plan()['status'], 'compatible')
+            before = snapshot()
+            services = Mock(); services.healthy.return_value = True
+            result = u.activate(self.current,self.next,self.etc,self.state,old,new,self.root/'backups',services)
+            self.assertEqual(snapshot(), before)
+            release('two', workflow.node_key('2'*64,'two'), 'b'*64)
+            after = snapshot()
+            planner = (self.state/'orch/alpha/state.json').read_bytes()
+            u.activate(self.current,Path(result['previous']),self.etc,self.state,new,old,self.root/'backups',services)
+            self.assertEqual(snapshot(), after)
+            self.assertEqual((self.state/'orch/alpha/state.json').read_bytes(), planner)
+
+    def test_real_capacity_reservation_blocks_apply(self):
+        from proctor import common, disk_capacity, project_update as u, workflow, workflow_recovery
+        from unittest.mock import patch, Mock
+        key = workflow.node_key('3'*64, 'claim')
+        policy = {'enabled':True, 'isolated_lab':True, 'worker_gib':3, 'validation_gib':2, 'integration_gib':1}
+        with (self.etc/'settings.toml').open('a') as f:
+            f.write('\n[workflow_disk_capacity]\nenabled=true\nisolated_lab=true\nworker_gib=3\nvalidation_gib=2\nintegration_gib=1\n')
+        nonce = 'a'*64
+        self.conn.execute('PRAGMA synchronous=FULL')
+        with patch.object(common, 'STATE', self.state), patch.object(disk_capacity, 'available_bytes', return_value=40*disk_capacity.GIB):
+            self.conn.execute('BEGIN IMMEDIATE')
+            self.conn.execute("INSERT INTO jobs(id,project,title,goal,acceptance,harness,state,idem_key,created_at,meta) VALUES (?,?,?,?,?,?,?,?,?,?)", ('claim-job','alpha','title','goal','[]','mock','ready_for_review',key,1,json.dumps({'origin':'orchestrator','workflow_reservation':nonce})))
+            disk_capacity.reserve(self.conn, {'workflow_disk_capacity':policy}, 'alpha', key, nonce, 'claim-job')
+            self.conn.execute('COMMIT')
+        workflow_recovery.receipts(self.conn)
+        report = u.plan(self.current, self.next, self.etc, self.state, release_id(self.next), self.root/'backups')
+        self.assertEqual(report['rows']['workflow_accounting_receipts'], 0)
+        self.assertEqual(report['status'], 'busy')
+        self.assertEqual(report['busy']['workflow_disk_claims'], 1)
+        services = Mock()
+        with self.assertRaisesRegex(ValueError, 'busy'):
+            u.activate(self.current, self.next, self.etc, self.state, release_id(self.current), release_id(self.next), self.root/'backups', services)
+        services.stop.assert_not_called()
+        self.assertEqual(self.conn.execute('SELECT job,nonce FROM workflow_disk_claims').fetchall(), [('claim-job', nonce)])
+
+    def test_receipt_orphan_is_rejected(self):
+        from proctor import project_update as u, workflow_recovery
+        workflow_recovery.receipts(self.conn)
+        self.conn.execute("INSERT INTO workflow_accounting_receipts VALUES ('alpha','workflow-key','missing',1,'main',?,?)", ('a'*64,'b'*64))
+        with self.assertRaisesRegex(ValueError, 'receipt'):
+            u.plan(self.current, self.next, self.etc, self.state, release_id(self.next), self.root/'backups')
+
+    def test_optional_schemas_and_package_support_fail_closed(self):
+        from proctor import project_update as u, workflow_recovery
+        from proctor.ledger_contract import OPTIONAL
+        args = self.current, self.next, self.etc, self.state
+        def plan():
+            return u.plan(*args, release_id(self.next), self.root/'backups')
+        workflow_recovery.receipts(self.conn)
+        self.assertEqual(plan()['status'], 'compatible')
+        self.conn.execute('DELETE FROM jobs')
+        with (self.etc/'settings.toml').open('a') as f:
+            f.write('\n[workflow_disk_capacity]\nenabled=true\nisolated_lab=true\nworker_gib=3\nvalidation_gib=2\nintegration_gib=1\n')
+        self.conn.executescript(OPTIONAL['workflow-capacity-v1'])
+        self.assertEqual(plan()['status'], 'compatible')
+        self.conn.execute("INSERT INTO workflow_disk_claims VALUES ('alpha','key','nonce','prior',1)")
+        with self.assertRaisesRegex(ValueError, 'policy'):
+            plan()
+        self.conn.execute('DELETE FROM workflow_disk_claims')
+        support = self.next/'ledger_support.py'
+        support.unlink()
+        with self.assertRaisesRegex(ValueError, 'support'):
+            plan()
+        shutil.copyfile(self.current/'ledger_support.py', support)
+        self.conn.execute('DROP TABLE workflow_disk_claims')
+        with self.assertRaisesRegex(ValueError, 'schema'):
+            plan()
+        self.conn.execute('DROP TABLE workflow_disk_policy')
+        self.conn.execute('DROP TABLE workflow_accounting_receipts')
+        self.conn.execute('CREATE TABLE workflow_accounting_receipts (project TEXT NOT NULL, key TEXT NOT NULL, job TEXT NOT NULL, ts REAL NOT NULL, lane TEXT NOT NULL, payload TEXT NOT NULL, nonce TEXT NOT NULL, PRIMARY KEY(project,key))')
+        with self.assertRaisesRegex(ValueError, 'schema'):
+            plan()
+        self.conn.execute('DROP TABLE workflow_accounting_receipts')
+        workflow_recovery.receipts(self.conn)
+        self.conn.execute('CREATE INDEX unexpected_receipt_index ON workflow_accounting_receipts(nonce)')
+        with self.assertRaisesRegex(ValueError, 'schema'):
+            plan()
+
+    def test_optional_receipts_survive_upgrade_and_reverse_after_writes(self):
+        from proctor import project_update as u, workflow_recovery, workflow
+        import time
+        workflow_recovery.receipts(self.conn)
+        key_one = workflow.node_key('1'*64, 'one')
+        key_two = workflow.node_key('2'*64, 'two')
+        def receipt(job, key, nonce):
+            ts = int(time.time())
+            meta = {'origin':'orchestrator', 'workflow_reservation':nonce, 'workflow_lane':'main', 'role':'backend'}
+            goal = 'Add a verified workflow regression'
+            accept = ['Regression checks pass']
+            self.conn.execute("INSERT INTO jobs(id,project,title,goal,acceptance,harness,state,idem_key,created_at,meta) VALUES (?,?,?,?,?,?,?,?,?,?)", (job,'alpha','title',goal,json.dumps(accept),'mock','ready_for_review',key,ts,json.dumps(meta)))
+            self.conn.execute('INSERT INTO workflow_accounting_receipts VALUES (?,?,?,?,?,?,?)', ('alpha',key,job,ts,'main',workflow_recovery.payload('title',goal,accept,'backend'),nonce))
+            state = self.state/'orch/alpha/state.json'
+            record = json.loads(state.read_text())
+            record['submitted'].append({'job':job,'ts':ts})
+            state.write_text(json.dumps(record))
+        receipt('workflow-one',key_one,'a'*64)
+        old, new = release_id(self.current), release_id(self.next)
+        self.conn.execute("UPDATE workflow_accounting_receipts SET nonce=?", ('c'*64,))
+        with self.assertRaisesRegex(ValueError, 'receipt'):
+            u.plan(self.current, self.next, self.etc, self.state, new, self.root/'backups')
+        self.conn.execute("UPDATE workflow_accounting_receipts SET nonce=?", ('a'*64,))
+        self.conn.execute("UPDATE jobs SET idem_key='workflow-invalid' WHERE id='workflow-one'")
+        self.conn.execute("UPDATE workflow_accounting_receipts SET key='workflow-invalid' WHERE job='workflow-one'")
+        with self.assertRaisesRegex(ValueError, 'receipt'):
+            u.plan(self.current, self.next, self.etc, self.state, new, self.root/'backups')
+        self.conn.execute("UPDATE jobs SET idem_key=? WHERE id='workflow-one'", (key_one,))
+        self.conn.execute("UPDATE workflow_accounting_receipts SET key=? WHERE job='workflow-one'", (key_one,))
+        self.conn.execute("INSERT INTO jobs(id,project,title,goal,acceptance,harness,state,idem_key,created_at) VALUES ('duplicate','alpha','title','goal','[]','mock','ready_for_review',?,1)", (key_one,))
+        with self.assertRaisesRegex(ValueError, 'receipt'):
+            u.plan(self.current, self.next, self.etc, self.state, new, self.root/'backups')
+        self.conn.execute("DELETE FROM jobs WHERE id='duplicate'")
+        # The writer remains open with committed rows still in the WAL.
+        self.assertGreater(Path(str(self.path)+'-wal').stat().st_size, 0)
+        self.assertEqual(u.plan(self.current, self.next, self.etc, self.state, new, self.root/'backups')['rows']['workflow_accounting_receipts'], 1)
+        self.assertEqual(u.plan(self.current, self.next, self.etc, self.state, new, self.root/'backups')['status'], 'compatible')
+        class Services:
+            def idle(s): pass
+            def stop(s): pass
+            def start(s): pass
+            def healthy(s): return True
+        result = u.activate(self.current, self.next, self.etc, self.state, old, new, self.root/'backups', Services())
+        receipt('workflow-two',key_two,'b'*64)
+        u.activate(self.current, Path(result['previous']), self.etc, self.state, new, old, self.root/'backups', Services())
+        self.assertEqual(self.conn.execute('SELECT job FROM workflow_accounting_receipts ORDER BY job').fetchall(), [('workflow-one',), ('workflow-two',)])
+        import subprocess, sys
+        live = self.current.parent
+        (live/'examples').mkdir()
+        script = (ROOT/'examples/first_run.py').read_text().replace("db.connect(root / 'fixture.db')", 'db.connect(Path(' + repr(str(self.path)) + '))')
+        (live/'examples/first_run.py').write_text(script)
+        shutil.copytree(ROOT/'runner/mock', live/'runner/mock')
+        destination = self.root/'checked-receipt.json'
+        child = subprocess.run([sys.executable, '-IB', str(live/'examples/first_run.py'), '--receipt', str(destination)],
+                               env={'PATH':'/usr/bin:/bin', 'HOME':str(self.root), 'TMPDIR':str(self.root),
+                                    'PROCTOR_ETC':str(self.etc), 'PROCTOR_STATE':str(self.state)},
+                               text=True, capture_output=True, timeout=60)
+        self.assertEqual(child.returncode, 0, child.stderr)
+        checked = json.loads(destination.read_text())
+        row = self.conn.execute("SELECT status,exit_code,commit_sha FROM checks WHERE job_id=? AND stage='validate-r0'", (checked['job_id'],)).fetchone()
+        self.assertEqual(row, ('pass', 0, checked['candidate_sha']))
+        self.assertTrue(checked['passed'])
+
     def test_version_never_creates_a_ledger(self):
         import subprocess,sys
         empty = self.root/'empty'

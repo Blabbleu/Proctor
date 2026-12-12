@@ -74,6 +74,24 @@ def node_key(digest, node):
     return f"workflow-{digest}-{node}"
 
 
+def capacity_waits(state):
+    """Validate the bounded advisory index, including its canonical policy pins."""
+    from . import disk_capacity
+    waits = state.get('workflow_capacity_waits', {})
+    if not isinstance(waits, dict) or len(waits) > 128:
+        raise WorkflowError('malformed workflow capacity waits')
+    for key, pin in waits.items():
+        if not isinstance(key, str) or not re.fullmatch(r'workflow-[0-9a-f]{64}-[a-z][a-z0-9_-]{0,31}', key) or not isinstance(pin, str):
+            raise WorkflowError('malformed workflow capacity waits')
+        try:
+            values = json.loads(pin)
+            if not isinstance(values, dict) or disk_capacity.policy({'workflow_disk_capacity': {'enabled': True, 'isolated_lab': True, **values}}) != pin:
+                raise ValueError('invalid pin')
+        except (ValueError, TypeError):
+            raise WorkflowError('malformed workflow capacity waits') from None
+    return waits
+
+
 def read_definition(path):
     try:
         with open(path, 'rb') as f:
@@ -102,6 +120,7 @@ def inspect_workflow(definition, conn):
         raise WorkflowError(str(exc)) from exc
     validate_definition(definition, p['id'], p['roles'])
     state = orch.Store(p['id']).snapshot(init=False)
+    waits = capacity_waits(state)
     digest = definition_hash(definition)
     nodes = []
     for node in definition['nodes']:
@@ -122,7 +141,8 @@ def inspect_workflow(definition, conn):
                 reason = str(exc)
         nodes.append({'id': node['id'], 'role': node['role'], 'depends_on': node['depends_on'],
                       'eligibility': ('submitted' if job else 'blocked' if reason else 'eligible'),
-                      'reason': reason, 'job': job})
+                      'reason': reason, 'job': job,
+                      'capacity_wait': node_key(digest, node['id']) in waits})
     return {'project': p['id'], 'definition_sha256': digest,
             'notice': 'dependency eligibility only; admission, capacity and execution are separate',
             'nodes': nodes}
@@ -138,11 +158,107 @@ def add_parsers(sp):
     reconcile = sp.add_parser('reconcile', help='recover one interrupted workflow admission')
     reconcile.add_argument('definition')
     reconcile.add_argument('node')
+    drain = sp.add_parser('drain', help='retry existing capacity waits for one pinned definition')
+    drain.add_argument('definition')
+    drain.add_argument('--sha256', required=True)
+    drain.add_argument('--cycles', type=int, default=1)
+    drain.add_argument('--interval', type=float, default=0)
+    cancel = sp.add_parser('cancel-wait', help='remove an exact capacity wait')
+    cancel.add_argument('definition')
+    cancel.add_argument('node')
+    cancel.add_argument('--sha256', required=True)
+
+
+def pinned_definition(path, pin):
+    if not re.fullmatch(r'[0-9a-f]{64}', pin or ''):
+        raise WorkflowError('invalid definition sha256 pin')
+    definition = read_definition(path)
+    if definition_hash(definition) != pin:
+        raise WorkflowError('definition sha256 pin mismatch')
+    if not isinstance(definition, dict) or not isinstance(definition.get('project'), str):
+        raise WorkflowError('project must be a registered project ID')
+    project = common.load_project(definition['project'])
+    validate_definition(definition, project['id'], project['roles'])
+    return definition
+
+
+def drain(path, pin, cycles, interval, conn, sweep=None):
+    """Bounded opt-in scan. A caller may supply a release sweep at each boundary."""
+    import math
+    import time
+    from . import orch
+    if not 1 <= cycles <= 100 or not math.isfinite(interval) or not 0 <= interval <= 60:
+        raise WorkflowError('cycles must be 1..100 and interval 0..60 seconds')
+    results = []
+    releases = []
+    for cycle in range(cycles):
+        definition = pinned_definition(path, pin)
+        if sweep is not None:
+            try:
+                released = sweep(conn, orch.load_settings(), project_id=definition['project'])
+            except Exception:
+                raise WorkflowError('capacity release sweep refused') from None
+            releases.append({'cycle': cycle + 1, 'jobs': sorted(released)})
+        waits = capacity_waits(orch.Store(definition['project']).snapshot(init=False))
+        nodes = sorted(definition['nodes'], key=lambda item: item['id'])
+        offset = cycle % len(nodes)
+        for node in nodes[offset:] + nodes[:offset]:
+            key = node_key(pin, node['id'])
+            if key not in waits:
+                continue
+            # Refuse definition replacement between passes or individual attempts.
+            pinned_definition(path, pin)
+            ns = argparse.Namespace(project=definition['project'], title=node['title'], goal=node['goal'],
+                                    accept=node['accept'], role=node['role'], harness=None, model=None,
+                                    mock='good', force=False, json=True,
+                                    workflow_definition=definition, workflow_node=node['id'],
+                                    workflow_key=key, _workflow_wait_only=True)
+            try:
+                # Snapshot identifies a candidate only; reconcile rechecks the
+                # nonce, wait and reservation under the project lock.
+                state = orch.Store(definition['project']).snapshot(init=False)
+                pending = state.get('workflow_pending')
+                if isinstance(pending, dict) and pending.get('key') == key:
+                    from . import workflow_recovery
+                    if pending.get('version') != 2:
+                        raise WorkflowError('pending admission is not a v2 reservation')
+                    recovered = workflow_recovery.reconcile(
+                        definition, node['id'], conn,
+                        expected_nonce=pending.get('nonce'), wait_required=True)
+                    if recovered['result'] == 'recovered':
+                        results.append({'cycle': cycle + 1, 'node': node['id'], 'result': recovered})
+                        continue
+                    pinned_definition(path, pin)
+                result = orch.run_cli(orch.cmd_submit, ns, conn)
+                results.append({'cycle': cycle + 1, 'node': node['id'], 'result': result})
+            except (orch.OrchError, WorkflowError, common.ProjectError) as exc:
+                results.append({'cycle': cycle + 1, 'node': node['id'], 'error': str(exc)})
+        if cycle + 1 < cycles and interval:
+            time.sleep(interval)
+    return {'definition_sha256': pin, 'cycles': cycles, 'releases': releases, 'attempts': results}
 
 
 def dispatch(a, conn):
     from . import orch
     try:
+        if a.workflow_cmd == 'drain':
+            from . import capacity_release
+            result = drain(a.definition, a.sha256, a.cycles, a.interval, conn, sweep=capacity_release.sweep)
+            print(json.dumps(result, indent=2))
+            return
+        if a.workflow_cmd == 'cancel-wait':
+            definition = pinned_definition(a.definition, a.sha256)
+            if a.node not in {node['id'] for node in definition['nodes']}:
+                raise WorkflowError('unknown node')
+            key = node_key(a.sha256, a.node)
+            store = orch.Store(definition['project'])
+            with store.locked(durable=True) as state:
+                if 'workflow_pending' in state:
+                    raise WorkflowError('pending workflow admission; reconcile before cancellation')
+                waits = capacity_waits(state)
+                removed = waits.pop(key, None) is not None
+            print(json.dumps({'removed': removed, 'node': a.node}))
+            return
         definition = read_definition(a.definition)
         if a.workflow_cmd == 'reconcile':
             from . import workflow_recovery

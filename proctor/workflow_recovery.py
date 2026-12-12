@@ -5,6 +5,7 @@ import math
 import os
 import re
 import secrets
+import sqlite3
 
 from . import orch, workflow
 
@@ -14,9 +15,12 @@ def payload(title, goal, accept, role):
     return hashlib.sha256(json.dumps(data, ensure_ascii=True, separators=(',', ':')).encode()).hexdigest()
 
 
-def reservation(key, lane, ts, title, goal, accept, role):
-    return {'version': 1, 'key': key, 'lane': lane, 'ts': ts,
-            'payload': payload(title, goal, accept, role), 'nonce': secrets.token_hex(32)}
+def reservation(key, lane, ts, title, goal, accept, role, disk_policy=None):
+    result = {'version': 1, 'key': key, 'lane': lane, 'ts': ts,
+              'payload': payload(title, goal, accept, role), 'nonce': secrets.token_hex(32)}
+    if disk_policy is not None:
+        result.update(version=2, disk_policy=disk_policy)
+    return result
 
 
 def receipts(conn):
@@ -44,6 +48,9 @@ def commit_accounting(store, st, conn, project, job, pending):
     boundary blocks admission until reconcile proves the reservation and debit.
     Never manufacture a receipt from a bare job or a bare submitted row.
     """
+    waits = workflow.capacity_waits(st)
+    if any(pin != pending.get('disk_policy') for pin in waits.values()):
+        raise workflow.WorkflowError('workflow capacity wait policy mismatch; refusing recovery')
     expected = {'job': job, 'ts': pending['ts'], **({'lane': pending['lane']} if pending['lane'] != 'main' else {})}
     matching = [s for s in st['submitted'] if s.get('job') == job]
     if matching and matching != [expected]:
@@ -63,7 +70,9 @@ def commit_accounting(store, st, conn, project, job, pending):
         raise workflow.WorkflowError('ambiguous receipt; refusing recovery')
     if prior is None:
         conn.execute('INSERT INTO workflow_accounting_receipts VALUES (?,?,?,?,?,?,?)', values)
+    waits.pop(pending['key'], None)
     del st['workflow_pending']
+    durable_state(store, st)
 
 
 def verify_receipt(conn, project, key, job, st, title, goal, accept, role, now):
@@ -92,21 +101,49 @@ def verify_receipt(conn, project, key, job, st, title, goal, accept, role, now):
         return False
 
 
-def reconcile(definition, node_id, conn):
+def reconcile(definition, node_id, conn, *, expected_nonce=None, wait_required=False):
+    # A caller's transaction may pin an older WAL snapshot and hide a
+    # committed job and claim. Never clear or account a hold from that view.
+    if conn.in_transaction:
+        raise workflow.WorkflowError('active database transaction; refusing recovery')
     info = workflow.inspect_workflow(definition, conn)
     node = next((n for n in definition['nodes'] if n['id'] == node_id), None)
     if node is None:
         raise workflow.WorkflowError('unknown node')
     key = workflow.node_key(info['definition_sha256'], node_id)
     store = orch.Store(definition['project'])
-    with store.locked() as st:
+    with store.locked(durable=True) as st:
+        # An unfinished SELECT can pin a stale WAL snapshot even when
+        # in_transaction is false. A write reservation detects that snapshot.
+        try:
+            conn.execute('BEGIN IMMEDIATE')
+        except sqlite3.Error as exc:
+            raise workflow.WorkflowError('cannot obtain fresh database snapshot; refusing recovery') from exc
+        try:
+            conn.execute('ROLLBACK')
+        except sqlite3.Error as exc:
+            raise workflow.WorkflowError('cannot release snapshot check; refusing recovery') from exc
         pending = st.get('workflow_pending')
         if pending is None:
             raise workflow.WorkflowError('no pending workflow admission')
-        if not isinstance(pending, dict) or set(pending) != {'version', 'key', 'lane', 'ts', 'payload', 'nonce'}:
+        base_fields = {'version', 'key', 'lane', 'ts', 'payload', 'nonce'}
+        if not isinstance(pending, dict) or type(pending.get('version')) is not int:
             raise workflow.WorkflowError('malformed or legacy reservation; refusing recovery')
+        version = pending['version']
+        if (version not in (1, 2) or
+                set(pending) != base_fields | ({'disk_policy'} if version == 2 else set())):
+            raise workflow.WorkflowError('malformed or legacy reservation; refusing recovery')
+        if expected_nonce is not None and (not isinstance(expected_nonce, str)
+                or not re.fullmatch(r'[0-9a-f]{64}', expected_nonce)
+                or pending['nonce'] != expected_nonce):
+            raise workflow.WorkflowError('reservation nonce changed; refusing recovery')
+        if wait_required and (version != 2 or expected_nonce is None
+                or workflow.capacity_waits(st).get(key) != pending.get('disk_policy')):
+            raise workflow.WorkflowError('matching capacity wait required for recovery')
+        if any(pin != pending.get('disk_policy') for pin in workflow.capacity_waits(st).values()):
+            raise workflow.WorkflowError('workflow capacity wait policy mismatch; refusing recovery')
         ts, lane = pending['ts'], pending['lane']
-        if (type(pending['version']) is not int or pending['version'] != 1 or pending['key'] != key
+        if (pending['key'] != key
             or lane not in ('main', 'research') or type(ts) not in (int, float) or not math.isfinite(ts) or ts <= 0
             or not isinstance(pending['nonce'], str) or not re.fullmatch(r'[0-9a-f]{64}', pending['nonce'])
             or pending['payload'] != payload(node['title'], node['goal'], node['accept'], node['role'])):
@@ -117,7 +154,29 @@ def reconcile(definition, node_id, conn):
             raise workflow.WorkflowError('invalid accounting; refusing recovery')
         if len(rows) > 1:
             raise workflow.WorkflowError('ambiguous jobs; refusing recovery')
+        from . import disk_capacity
+        try:
+            if version == 1:
+                disk_capacity.require_serial_ledger(conn)
+            else:
+                # The pin is durable before the first insertion, when no lab
+                # tables may yet exist. Validate both policy and ledger anyway.
+                settings = orch.load_settings()
+                current = disk_capacity.policy(settings)
+                if not isinstance(pending['disk_policy'], str) or current is None or current != pending['disk_policy']:
+                    raise disk_capacity.CapacityError('disk capacity policy changed or unavailable; refusing recovery')
+                disk_capacity._verify_ledger(conn)
+                disk_capacity.check_policy(conn, settings)
+                if rows:
+                    disk_capacity.verify_job(conn, settings, definition['project'], key,
+                                             pending['nonce'], rows[0]['id'])
+        except disk_capacity.CapacityError as exc:
+            raise workflow.WorkflowError(str(exc)) from exc
         if not rows:
+            if (conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='workflow_accounting_receipts'").fetchone()
+                    and conn.execute('SELECT 1 FROM workflow_accounting_receipts WHERE project=? AND key=?',
+                                     (definition['project'], key)).fetchone()):
+                raise workflow.WorkflowError('workflow receipt without job; refusing recovery')
             del st['workflow_pending']
             return {'result': 'cleared'}
         job = rows[0]

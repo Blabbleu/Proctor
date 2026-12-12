@@ -101,7 +101,7 @@ def changes(a, b, prefix=''):
         yield prefix
 
 
-def compare(current, candidate, etc, state, expected):
+def compare(current, candidate, etc, state, expected, _settings_snapshot=None):
     check(current.name == candidate.name, 'different instance layouts require a bridge')
     before = payload(current)
     after = payload(candidate)
@@ -113,8 +113,34 @@ def compare(current, candidate, etc, state, expected):
     check(inventory == sorted(projects) == sorted(future), 'registration missing or unexpected')
     check(all(p['id'] == key == future[key]['id'] for key,p in projects.items()), 'project identity changed')
     check(payload(candidate) == expected and payload(current) == before, 'source changed during comparison')
+    if _settings_snapshot is not None:
+        _settings_snapshot.append(settings)
     return dict(current=before, target=after, projects=inventory, policy_sha256=fingerprint([projects, settings]),
                 policy_changes=list(changes(projects, future)) + list(changes(settings, config, 'settings')))
+
+def optional_support(package):
+    """Read declarations as literals, never execute candidate code."""
+    path = package / 'ledger_support.py'
+    if not path.exists():
+        return None
+    nodes = ast.parse(path.read_bytes()).body
+    if nodes and isinstance(nodes[0], ast.Expr) and isinstance(nodes[0].value, ast.Constant) and isinstance(nodes[0].value.value, str):
+        nodes = nodes[1:]
+    check(len(nodes) == 1 and isinstance(nodes[0], ast.Assign) and len(nodes[0].targets) == 1
+          and isinstance(nodes[0].targets[0], ast.Name) and nodes[0].targets[0].id == 'LEDGER_SUPPORT'
+          and isinstance(nodes[0].value, ast.Tuple)
+          and all(isinstance(item, ast.Constant) and isinstance(item.value, str) for item in nodes[0].value.elts),
+          'invalid ledger support declaration')
+    try:
+        value = ast.literal_eval(nodes[0].value)
+    except (ValueError, TypeError, SyntaxError) as exc:
+        raise ValueError('invalid ledger support declaration') from exc
+    check(isinstance(value, tuple) and all(isinstance(v, str) for v in value) and
+          len(set(value)) == len(value), 'invalid ledger support declaration')
+    from .ledger_contract import OPTIONAL
+    check(set(value) <= set(OPTIONAL), 'unknown ledger support declaration')
+    return set(value)
+
 
 def ledger_path(current, state):
     return state / 'db' / ('swe.db' if current.name == 'swe_pilot' else 'proctor.db')
@@ -219,12 +245,13 @@ def storage_preflight(current, candidate, etc, state, backups, staged=False, bac
 
 
 def plan(current, candidate, etc, state, expected, backups=Path('/var/backups'), staged=False):
-    from .ledger_contract import inspect_ledger
-    result = compare(current, candidate, etc, state, expected)
+    from .ledger_contract import inspect_ledger, strict_json
+    snapshot = []
+    result = compare(current, candidate, etc, state, expected, snapshot)
     path = ledger_path(current, state)
     check(path.is_file() and path.resolve() == path.absolute(), 'ledger missing or indirect')
-    ledger = inspect_ledger(path, schema(current))
-    busy = {k:v for k,v in ledger['busy'].items() if v}
+    busy = {}
+    planner_states = {}
     orch = state / 'orch'
     for directory in orch.iterdir():
         check(directory.is_dir() and not directory.is_symlink() and directory.name in result['projects'],
@@ -233,11 +260,34 @@ def plan(current, candidate, etc, state, expected, backups=Path('/var/backups'),
         if saved.exists():
             check(not saved.is_symlink() and saved.is_file() and saved.stat().st_size <= 16_000_000,
                   'invalid planner state')
-            record = json.loads(saved.read_text())
+            record = strict_json(saved.read_text())
             check(isinstance(record, dict) and isinstance(record.get('handled', {}), dict)
                   and isinstance(record.get('submitted', []), list), 'invalid planner record')
+            planner_states[directory.name] = record
             if 'workflow_pending' in record:
                 busy['workflow_pending'] = busy.get('workflow_pending', 0) + 1
+    settings = snapshot[0]
+    ledger = inspect_ledger(path, schema(current), planner_states, settings)
+    if settings.get('workflow_disk_capacity') is not None or 'workflow-capacity-v1' in ledger['optional']:
+        try:
+            for module in ('disk_capacity.py', 'capacity_release.py'):
+                trusted = Path(__file__).with_name(module).read_bytes()
+                check(all((package/module).read_bytes() == trusted for package in (current, candidate)),
+                      'capacity implementation differs from trusted updater: ' + module)
+        except OSError as exc:
+            raise ValueError('capacity policy implementation unavailable') from exc
+    supports = [optional_support(package) for package in (current, candidate)]
+    if supports == [None, None]:
+        # A declaration-free baseline is safe for a no-op only; a switch could
+        # create tables whose reverse compatibility cannot be established.
+        check(result['current'] == result['target'] and not ledger['optional'],
+              'legacy package support requires offline migration')
+    else:
+        check(None not in supports and supports[0] == supports[1],
+              'package support capabilities do not match for reversal')
+        check(set(ledger['optional']) <= supports[0],
+              'package does not declare support for ledger schema')
+    busy.update({k:v for k,v in ledger['busy'].items() if v})
     storage = storage_preflight(current, candidate, etc, state, backups, staged)
     status = ('blocked' if result['policy_changes'] else 'current' if result['current'] == expected
               else 'busy' if busy else 'deferred' if not storage['sufficient'] else 'compatible')
