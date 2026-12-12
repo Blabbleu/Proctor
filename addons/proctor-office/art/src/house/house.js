@@ -79,7 +79,7 @@ export function House({
   return h(
     "div",
     { className: "po", 'data-ambient':ambient && !reduced?'playing':'paused' },
-    h("style", null, CSS),
+
     h(
       "div",
       { className: "po-in" },

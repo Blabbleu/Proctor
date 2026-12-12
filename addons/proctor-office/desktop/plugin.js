@@ -58,7 +58,7 @@ import {
 const ID = "proctor-office",
   ROUTE = "/proctor-office",
   CSS = `.po-floor-caption {color:var(--soft);font-size:12px;line-height:1.4;margin:8px 0}
-.po {
+.po, .po-onboarding {
   --ink: var(--foreground, #e8e8e4);
   --soft: var(--ui-text-secondary, #b0b3ad);
   --dim: var(--ui-text-tertiary, #91958e);
@@ -731,6 +731,23 @@ const ID = "proctor-office",
 .pc-workflows{min-width:0;overflow-wrap:anywhere}.pc-workflows .pc-actions{justify-content:space-between;flex-wrap:wrap}.pc-workflow,.pc-demo{margin:14px 0;padding:18px}.pc-workflow-node{border-top:1px solid var(--line);padding:14px 0}.pc-workflow-node p{margin:6px 0}.pc-workflows dialog{box-sizing:border-box;max-width:min(520px,calc(100vw - 32px));color:var(--ink);background:var(--card,var(--sheet));overflow-wrap:anywhere}.pc-workflows dialog::backdrop{background:#0009}
 
 .pc-loading{min-height:200px;padding:20px;border:1px solid var(--line);border-radius:10px;color:var(--soft);background:var(--card,var(--sheet))}.pc-loading i{display:block;height:20px;margin:14px 0;background:var(--line);border-radius:4px;opacity:.45}.pc-loading i:nth-child(2){width:75%}.pc-loading i:nth-child(3){width:45%}.pc-stale{display:inline-block;color:var(--ink);border:1px solid var(--line);border-radius:99px;padding:3px 8px}.pc-tab-content{display:inline-flex;align-items:center;gap:7px}.pc-tab-count{border-radius:99px;background:var(--tint);padding:1px 6px;font-size:11px;font-variant-numeric:tabular-nums}
+
+/* The local entrance is separate from the connected workspace tabs. */
+.po-onboarding { height:100%; min-height:0; display:flex; flex-direction:column; }
+.po-onboarding > .po { flex:1; min-height:0; height:auto; }
+.po-entrance,.po-local { color:var(--ink, var(--foreground, #e8e8e4)); background:var(--ground, var(--background, #191b1e)); padding:12px 18px; }
+.po-entrance { border-bottom:1px solid var(--line, var(--ui-stroke-secondary, #50534f)); flex:none; }
+.po-entrance summary { cursor:pointer; font-weight:600; }
+.po-entrance-actions { display:flex; flex-wrap:wrap; gap:8px; }
+.po-entrance-actions button { font:inherit; color:inherit; background:var(--sheet, var(--card, #25282b)); border:1px solid var(--line, #50534f); border-radius:4px; padding:7px 10px; cursor:pointer; }
+.po-entrance-actions button[aria-pressed="true"] { outline:2px solid var(--acc, var(--ui-accent, #d9af6e)); outline-offset:1px; }
+.po-local { min-height:0; flex:1; overflow:auto; overflow-wrap:anywhere; }
+.po-local-counts { display:flex; flex-wrap:wrap; gap:24px; text-transform:capitalize; }
+.po-local-counts > div { min-width:0; max-width:100%; }
+.po-local-counts dd { margin:0; font-size:1.4em; font-weight:600; overflow-wrap:anywhere; text-transform:none; }
+.po-file-label { display:inline-block; position:relative; cursor:pointer; border:1px solid var(--line, var(--ui-stroke-secondary, #50534f)); border-radius:4px; padding:8px; }
+.po-file { position:absolute; width:1px; height:1px; opacity:0; overflow:hidden; }
+.po-file-label:focus-within { outline:2px solid var(--acc, var(--ui-accent, #d9af6e)); }
 
 /* The review brief reads like a document, not a log. */
 .pc .pb-sheet{margin:18px 0;max-width:1050px;border:1px solid var(--line);border-radius:10px;background:var(--sheet);overflow:hidden;min-width:0;overflow-wrap:anywhere;--pad:clamp(16px,3.3cqw,38px)}
@@ -1769,7 +1786,7 @@ export function House({
   return h(
     "div",
     { className: "po", 'data-ambient':ambient && !reduced?'playing':'paused' },
-    h("style", null, CSS),
+
     h(
       "div",
       { className: "po-in" },
@@ -2290,10 +2307,14 @@ function UsageView({ projects, choose }) {
   );
 }
 
+// Each mounted console gets a fresh verification; cached observers from a previous
+// local-mode visit must not supply authority or start subordinate reads.
+let consoleMountSequence = 0;
 function ConsolePage({ ctx, connection, profile }) {
+  const [mount] = useState(() => ++consoleMountSequence);
   const rest = safeRest(ctx, connection, profile);
   const q = useQuery({
-    queryKey: [ID, "console", connection, profile],
+    queryKey: [ID, "console", connection, profile, mount],
     enabled: connection != null,
     queryFn: async () => {
       const v = await rest("/console");
@@ -2351,6 +2372,7 @@ function Workspace({ ctx, connection, profile, rest, q }) {
     tabTo("Runs");
   };
   const nav = (t) => {
+    if (!data) return;
     if (t === 'Projects') {setP('');pageTo([]);setState('');}
     tabTo(t);
     setForm(false);
@@ -2414,7 +2436,7 @@ function Workspace({ ctx, connection, profile, rest, q }) {
   return h(
     "div",
     { className: "po pc" },
-    h("style", null, CSS),
+
     h(
       "div",
       { className: "pc-main" },
@@ -2440,7 +2462,7 @@ function Workspace({ ctx, connection, profile, rest, q }) {
         "nav",
         { className: "pc-nav pc-tabs", role: "tablist", "aria-label": "Proctor sections" },
         ...["Runs", "Approvals", "Projects", "Usage", "Workflows", "Signal House"].map((t, index, tabs) =>
-          btn(h('span',{className:'pc-tab-content'},h('svg',{viewBox:'0 0 16 16',width:15,height:15,'aria-hidden':true,fill:'none',stroke:'currentColor',strokeWidth:1.5},h('path',{d:['M2 3h12v3H2z M2 9h12v4H2z','M3 2h10v12H3z M5 6l2 2 4-4','M2 4h5l2 2h5v7H2z','M2 13h12 M4 11V7 M8 11V3 M12 11V5','M2 4h4v4H2z M10 8h4v4h-4z M6 6h3v4h1','M2 8l6-5 6 5v6H2z'][index]})),t, (t==='Runs' || t==='Approvals') && h('span',{'aria-hidden':true,className:'pc-tab-count'},t==='Runs'?projects.reduce((n,p)=>n+activeStates.reduce((s,k)=>s+(p.states?.[k]||0),0),0):(approvalCount.isError||!approvalCount.data?'—':approvalCount.data.counts?.pending??0))), () => nav(t), { key: t, 'aria-label':t, role: "tab", "aria-selected": t === tab, tabIndex: t === tab ? 0 : -1,
+          btn(h('span',{className:'pc-tab-content'},h('svg',{viewBox:'0 0 16 16',width:15,height:15,'aria-hidden':true,fill:'none',stroke:'currentColor',strokeWidth:1.5},h('path',{d:['M2 3h12v3H2z M2 9h12v4H2z','M3 2h10v12H3z M5 6l2 2 4-4','M2 4h5l2 2h5v7H2z','M2 13h12 M4 11V7 M8 11V3 M12 11V5','M2 4h4v4H2z M10 8h4v4h-4z M6 6h3v4h1','M2 8l6-5 6 5v6H2z'][index]})),t, (t==='Runs' || t==='Approvals') && h('span',{'aria-hidden':true,className:'pc-tab-count'},t==='Runs'?projects.reduce((n,p)=>n+activeStates.reduce((s,k)=>s+(p.states?.[k]||0),0),0):(approvalCount.isError||!approvalCount.data?'—':approvalCount.data.counts?.pending??0))), () => nav(t), { key: t, 'aria-label':t, role: "tab", disabled:!data, "aria-selected": t === tab, tabIndex: t === tab ? 0 : -1,
             onKeyDown: (e) => {
               if (!['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(e.key)) return;
               e.preventDefault();
@@ -3176,18 +3198,69 @@ function candidateRows(s){try{const a=JSON.parse(s);return Array.isArray(a)?a.fi
 
 function Page({ ctx }) {
   const connection = useValue(host.state.connectionId),
-    profile = useValue(host.state.profile);
-  return h(ConsolePage, {
-    key: JSON.stringify([connection, profile]),
-    ctx,
-    connection,
-    profile,
-  });
+    profile = useValue(host.state.profile),
+    [mode, setMode] = useState("connected");
+  return h('div', {className:'po-onboarding'},
+    h('style', null, CSS),
+    h('details', {className:'po-entrance'},
+      h('summary', null, 'Explore locally'),
+      h('p', null, 'Choose a local demo or a saved receipt, or return to the connected experience.'),
+      h('div', {className:'po-entrance-actions', 'aria-label':'Experience'},
+        ...[['connected','Connected experience'],['demo','Local demo'],['receipt','Saved receipt']].map(([value,name]) =>
+          button(name, () => setMode(value), {key:value, 'aria-pressed':mode===value})))),
+    mode === 'connected'
+      ? h(ConsolePage, {key:JSON.stringify([connection,profile]), ctx, connection, profile})
+      : h(LocalSnapshot, {key:JSON.stringify([connection,profile,mode]), mode}));
+}
+
+// A receipt is an inert, exact first-run snapshot, not a general API dump.
+function receiptSnapshot(value) {
+  const exact = (v, keys) => v !== null && typeof v === 'object' && !Array.isArray(v) &&
+    Object.keys(v).length === keys.length && keys.every(k => Object.hasOwn(v,k));
+  const identifier = v => typeof v === 'string' && /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}(?![\s\S])/.test(v);
+  if (!exact(value,['schema','project','job_id','candidate_sha','check','passed']) || value.schema !== 1 ||
+      !identifier(value.project) || !identifier(value.check) ||
+      typeof value.job_id !== 'string' || !/^(?:j[0-9]{4}-[0-9a-f]{6}|sample-[0-9a-f]{32})(?![\s\S])/.test(value.job_id) ||
+      typeof value.candidate_sha !== 'string' || !/^[0-9a-f]{40}(?![\s\S])/.test(value.candidate_sha) ||
+      typeof value.passed !== 'boolean')
+    throw Error('Invalid receipt');
+  return {schema:value.schema, project:value.project, job_id:value.job_id, candidate_sha:value.candidate_sha, check:value.check, passed:value.passed};
+}
+function LocalSnapshot({mode}) {
+  const [receipt, setReceipt] = useState(null), [invalid, setInvalid] = useState(false), generation = useRef(0);
+  useLayoutEffect(() => () => { generation.current++; }, []);
+  const select = async e => {
+    const file = e.target.files?.[0], current = ++generation.current;
+    e.target.value = '';
+    setReceipt(null); setInvalid(false);
+    if (!file) return;
+    try {
+      if (file.size > 65536) throw Error('Too large');
+      const value = receiptSnapshot(JSON.parse(await file.text()));
+      if (current === generation.current) setReceipt(value);
+    } catch (_) { if (current === generation.current) setInvalid(true); }
+  };
+  const demo = mode === 'demo' ? samples(0) : null;
+  const shown = demo ? {active:demo.active.length, waiting:demo.waiting.length, recent:demo.recent.length} : receipt &&
+    {project:receipt.project, job_id:receipt.job_id, candidate_sha:receipt.candidate_sha, check:receipt.check, passed:receipt.passed ? 'Yes' : 'No'};
+  return h('section',{className:'po-local','aria-label':mode === 'demo' ? 'Local demo' : 'Saved receipt'},
+    h('h1',null,mode === 'demo' ? 'Synthetic demo · not live' : 'Saved receipt'),
+    h('p',null,'Local only: no upload, persistence, live queries, or actions.'),
+    mode === 'receipt' && h('div',null,
+      h('label',{className:'po-file-label'},'Choose receipt JSON',
+        h('input',{className:'po-file',type:'file',accept:'.json,application/json','aria-label':'Choose receipt JSON',onChange:select})),
+      invalid && h('p',{role:'alert'},'Invalid receipt. Choose a valid receipt JSON.')),
+    shown && h('section',{'data-local-snapshot':true,'aria-label':'Local snapshot'},
+      h('h2',null,mode === 'demo' ? 'Sample assignments' : 'Saved receipt · local snapshot'),
+      !demo && h('p',null,'Unverified, unauthenticated receipt; not proof of a run.'),
+      h('dl',{className:'po-local-counts'},...Object.entries(shown).map(([key,value])=>
+        h('div',{key},h('dt',null,({job_id:'Job ID',candidate_sha:'Candidate SHA'}[key] || label(key))),h('dd',null,value)))),
+      demo && h('ul',null,...demo.active.map(row=>h('li',{key:row.id},row.title)))));
 }
 export default {
   id: ID,
   name: "Proctor",
-  version: "1.4.0",
+  version: "1.5.0",
   register(ctx) {
     ctx.register({
       id: "page",

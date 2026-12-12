@@ -1,5 +1,5 @@
 .po-floor-caption {color:var(--soft);font-size:12px;line-height:1.4;margin:8px 0}
-.po {
+.po, .po-onboarding {
   --ink: var(--foreground, #e8e8e4);
   --soft: var(--ui-text-secondary, #b0b3ad);
   --dim: var(--ui-text-tertiary, #91958e);

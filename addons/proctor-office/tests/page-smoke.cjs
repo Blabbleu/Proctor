@@ -27,7 +27,7 @@ async function main() {
     : { active: [fixtureJob], recent: [], waiting: [], observed_at: 1 };
   const built = await require("esbuild").build({
     stdin: {
-      contents: `import plugin from ${JSON.stringify(entry)}; import React from 'react'; import {createRoot} from 'react-dom/client'; import {QueryClientProvider,QueryClient} from '@tanstack/react-query'; const regs=[]; plugin.register({register:r=>regs.push(r),rest:(p,o)=>window.read(p,o),i18n:{register(){},t:k=>k}}); if(!regs.some(r=>r.area==='nav'))throw Error('sidebar missing');createRoot(document.querySelector('main')).render(React.createElement(QueryClientProvider,{client:new QueryClient()},regs.find(r=>r.area==='route').render()));`,
+      contents: `import plugin from ${JSON.stringify(entry)}; import React from 'react'; import {createRoot} from 'react-dom/client'; import {QueryClientProvider,QueryClient} from '@tanstack/react-query'; const regs=[]; plugin.register({register:r=>regs.push(r),rest:(p,o)=>window.read(p,o),i18n:{register(){},t:k=>k}}); window.testRegistration={id:plugin.id,version:plugin.version,entries:regs.map(({id,area,data})=>({id,area,path:data.path}))};createRoot(document.querySelector('main')).render(React.createElement(QueryClientProvider,{client:new QueryClient()},regs.find(r=>r.area==='route').render()));`,
       resolveDir: __dirname,
     },
     nodePaths: deps,
@@ -41,7 +41,7 @@ async function main() {
           }));
           b.onLoad({ filter: /.*/, namespace: "sdk" }, () => ({
             resolveDir: __dirname,
-            contents: `import React from 'react'; export {useQuery} from '@tanstack/react-query'; export const Button=(p)=>React.createElement('button',p); export const ROUTES_AREA='route',SIDEBAR_NAV_AREA='nav',PALETTE_AREA='palette',useValue=a=>a.get(),host={state:{profile:{get:()=> 'default'},connectionId:{get:()=> 'local'}},navigate(){}};`,
+            contents: `import React from 'react'; export {useQuery} from '@tanstack/react-query'; export const Button=(p)=>React.createElement('button',p); export const ROUTES_AREA='route',SIDEBAR_NAV_AREA='nav',PALETTE_AREA='palette',useValue=a=>React.useSyncExternalStore(cb=>{window.addEventListener('test-host-change',cb);return ()=>window.removeEventListener('test-host-change',cb)},a.get),host={state:{profile:{get:()=> window.testProfile === undefined ? 'default' : window.testProfile},connectionId:{get:()=> window.testConnection === undefined ? 'local' : window.testConnection}},navigate(){}};`,
           }));
         },
       },
@@ -55,6 +55,65 @@ async function main() {
     args: ["--no-sandbox"],
   });
   try {
+    // Exercise the built entry with no gateway: these modes must never call REST.
+    const local = await browser.newPage({viewport:{width:390,height:844}});
+    let localReads=0;
+    await local.exposeFunction('read',()=>{localReads++; throw Error('unexpected local-mode request')});
+    await local.setContent('<main></main>');
+    await local.evaluate(()=>{window.testConnection=null});
+    await local.addScriptTag({content:built.outputFiles[0].text});
+    await local.getByText('Connect to a gateway to view Proctor.').waitFor({timeout:3000});
+    assert.deepEqual(await local.evaluate(()=>window.testRegistration),{id:'proctor-office',version:'1.5.0',entries:[{id:'page',area:'route',path:'/proctor-office'},{id:'nav',area:'nav',path:'/proctor-office'},{id:'open',area:'palette',path:undefined}]});
+    await local.locator('summary').filter({hasText:'Explore locally'}).click({timeout:2000});
+    await local.getByRole('button',{name:'Local demo',exact:true}).click();
+    await local.getByText('Synthetic demo · not live').waitFor();
+    assert.equal(await local.locator('main main').count(),0,'local demo must not nest main landmarks');
+    assert.equal(await local.locator('.po-local .po').count(),0,'local demo must not nest workspace panes');
+    const fallbackStyle=await local.locator('.po-local').evaluate(el=>({color:getComputedStyle(el).color,background:getComputedStyle(el).backgroundColor}));
+    assert.deepEqual(fallbackStyle,{color:'rgb(232, 232, 228)',background:'rgb(25, 27, 30)'},'local theme fallbacks');
+    assert.match(await local.locator('[data-local-snapshot]').innerText(),/active\s+5/i);
+    assert.equal(await local.getByRole('tab').count(),0);
+    await local.getByRole('button',{name:'Saved receipt',exact:true}).click();
+    const input=local.getByLabel('Choose receipt JSON');
+    const select=async value=>input.setInputFiles({name:'sensitive-path-secret.json',mimeType:'application/json',buffer:Buffer.from(value)});
+    const receipt={schema:1,project:'proctor-sample',job_id:'j0101-abcdef',candidate_sha:'a'.repeat(40),check:'sample',passed:true};
+    await select(JSON.stringify(receipt));
+    await local.getByText('Saved receipt · local snapshot').waitFor({timeout:3000});
+    const snapshot=await local.locator('[data-local-snapshot]').innerText();
+    assert.equal(await local.locator('main main, .po-local .po').count(),0,'receipt must not nest panes or landmarks');
+    assert.deepEqual(await local.locator('[data-local-snapshot] dt').allTextContents(),['project','Job ID','Candidate SHA','check','passed']);
+    for (const value of [receipt.project,receipt.job_id,receipt.candidate_sha,receipt.check]) assert.ok(snapshot.includes(value));
+    assert.match(snapshot,/unverified/i);
+    assert.ok(await local.evaluate(()=>document.documentElement.scrollWidth<=innerWidth),'receipt fits mobile');
+    for (const bad of ['not JSON',JSON.stringify({...receipt,secret:'private-secret'}),JSON.stringify({...receipt,project:'../../private-secret'}),JSON.stringify({...receipt,job_id:'<img src=x onerror=alert(1)>'}),JSON.stringify({...receipt,job_id:'x'.repeat(97)}),JSON.stringify({...receipt,candidate_sha:'z'.repeat(40)}),JSON.stringify({...receipt,check:'private-secret\nline'}),JSON.stringify({...receipt,passed:'true'}),JSON.stringify({...receipt,schema:2}),JSON.stringify({schema:1}),JSON.stringify({version:1,counts:{active:1,waiting:0,recent:0}}), ' '.repeat(65537)]) {
+      await select(bad);
+      await local.getByRole('alert').filter({hasText:'Invalid receipt. Choose a valid receipt JSON.'}).waitFor();
+      assert.equal(await local.locator('[data-local-snapshot]').count(),0);
+      assert.ok(!(await local.locator('body').innerText()).includes('private-secret'));
+      assert.ok(!(await local.locator('body').innerText()).includes('sensitive-path-secret'));
+    }
+    await select(JSON.stringify(receipt));
+    await local.getByText('Saved receipt · local snapshot').waitFor();
+    for (const [key,value] of [['testProfile','other'],['testConnection','other']]) {
+      await local.evaluate(([key,value])=>{window[key]=value;window.dispatchEvent(new Event('test-host-change'))},[key,value]);
+      // The host scope may reset the selected experience; in either case the receipt is gone.
+      assert.equal(await local.locator('[data-local-snapshot]').count(),0, key+' change clears receipt');
+      if (!(await local.getByLabel('Choose receipt JSON').count())) await local.getByRole('button',{name:'Saved receipt',exact:true}).click();
+      await select(JSON.stringify(receipt));
+      await local.getByText('Saved receipt · local snapshot').waitFor();
+    }
+    await local.getByRole('button',{name:'Local demo',exact:true}).click();
+    await local.getByText('Synthetic demo · not live').waitFor();
+    await local.getByRole('button',{name:'Saved receipt',exact:true}).click();
+    assert.equal(await local.locator('[data-local-snapshot]').count(),0,'receipt is not persisted across mode changes');
+    await local.evaluate(()=>{window.testConnection=null;window.dispatchEvent(new Event('test-host-change'))});
+    await local.getByRole('button',{name:'Connected experience',exact:true}).click();
+    await local.getByText('Connect to a gateway to view Proctor.').waitFor();
+    assert.equal(localReads,0,'offline and local modes never query');
+    assert.ok(await local.evaluate(()=>document.documentElement.scrollWidth<=innerWidth));
+    await local.close();
+    console.log('PASS offline onboarding, receipt validation and registration');
+
     const page = await browser.newPage({
         viewport: { width: 930, height: 790 },
       }),
@@ -67,17 +126,20 @@ async function main() {
     };
     let online = true;
     const preview=process.env.BRIEF_PREVIEW_JSON?JSON.parse(fs.readFileSync(process.env.BRIEF_PREVIEW_JSON,'utf8')):null;
-    let submitted=0,cancelled=0,consoleDenied=false, decided=false;
+    let submitted=0,cancelled=0,consoleDenied=false, decided=false, reads=0;
+    let consoleGate=null, releaseConsole=null, consoleControls=true, requestPaths=[];
     let workflowMode='404', workflowPosts=[], workflowReads=0, storageMode='low', storageReads=0;
     const workflow = {project:'app',id:'release',title:'Release workflow',definition_sha256:'a'.repeat(64),nodes:[{id:'build',role:'frontend',depends_on:[],eligibility:'eligible',reason:'',job_id:null},{id:'ship',role:'reviewer',depends_on:['build'],eligibility:'blocked',reason:'Waiting for build',job_id:null}]};
-    await page.exposeFunction("read", (p,o) => {
+    await page.exposeFunction("read", async (p,o) => {
+      reads++; requestPaths.push(p);
       if (online && p.startsWith('/storage?')) {
         storageReads++; assert.equal(new URL(p,'https://t.invalid').searchParams.get('instance'),'test-store');
         if (storageMode==='error') throw Error('private storage diagnostic');
         return {instance:storageMode==='wrong'?'wrong':'test-store',observed_at:Date.now()/1000+(storageMode==='stale'?-600:storageMode==='future'?600:0),status:storageMode==='unknown'?'unknown':storageMode==='ok'?'ok':'low',reason:'private server reason',available_bytes:storageMode==='unknown'?null:storageMode==='ok'?3221225472:1073741824,threshold_bytes:2147483648,reserved_bytes:null,preview_eligible_bytes:null,last_recovered_bytes:null};
       }
+      if(p==="/console" && consoleGate) await consoleGate;
       if(consoleDenied && p==="/console") throw Error("HTTP 403 forbidden [private diagnostic detail]");
-      if(online && p==="/console")return {instance:data.instance,ticket:"fixture-control",controls:true,states:{implementing:1},projects:[{id:"app",name:"Fixture project",roles:["frontend"],total:1,states:{implementing:1},registered:true,enabled:true,checks:["unit"],requests:1,cost_usd:0.125}]};
+      if(online && p==="/console")return {instance:data.instance,ticket:consoleControls?"fixture-control":null,controls:consoleControls,states:{implementing:1},projects:[{id:"app",name:"Fixture project",roles:["frontend"],total:1,states:{implementing:1},registered:true,enabled:true,checks:["unit"],requests:1,cost_usd:0.125}]};
       if(online && p.startsWith('/approvals?')){const group=new URL(p,'https://t.invalid').searchParams.get('group');if(group==='other')return {counts:{other:1},rows:[{card_id:'unverified',project:'app',aid:'A8',digest:'b'.repeat(64),title:'Unverified fixture',body:'No receipt',state:'consumed',action:null,updated_at:1}],can_decide:false};return {counts:{pending:+!decided,approved:+decided},rows:(group===(decided?'approved':'pending'))?[{card_id:'c1',project:'app',aid:'A7',digest:'a'.repeat(64),title:'Owner fixture',body:'## A7 — Owner fixture\n- **What:** Accept **only this candidate** after `node --test`.\n- **Why:** The baseline failed; the candidate passed.\n- **Risk:** Keep the existing checks. Do not merge.\n- **Asked:** 2026-12-07T23:42:12Z',cands:JSON.stringify([['j1207-835cba','03d15e5b0a70ee24940a34c62e11192c9b9288ad']]),state:decided?'consumed':'open',action:decided?'approve':null,updated_at:1,...(preview||{})}]:[],can_decide:true,ticket:'owner-only'};}
       if(online && p.startsWith('/workflows?')) {workflowReads++; assert.equal(new URL(p,'https://t.invalid').searchParams.get('instance'),'test-store'); if(workflowMode==='404') throw Error('HTTP 404 not found'); if(workflowMode==='unsupported') return {supported:false,reason:'Gateway too old',can_advance:false,workflows:[]}; return {supported:true,mode:'plan-only',reason:'Plan-only: legacy workflow admission is unsupported.',can_advance:workflowMode==='enabled',workflows:workflowMode==='empty'?[]:[{...workflow,nodes:workflow.nodes.map(n=>({...n,eligibility:'plan-only',reason:'Admission unsupported'}))}]}; }
       if(online && p==='/workflows/advance') {workflowPosts.push(o.body); assert.equal(o.method,'POST'); if(workflowMode==='error') throw Error('HTTP 409 conflict'); return {ok:true};}
@@ -132,6 +194,53 @@ async function main() {
     await page.getByRole("heading",{name:"Proctor"}).waitFor({timeout:2500});
     const storage=page.locator('[data-storage]');
     await storage.getByText('Storage: low',{exact:true}).waitFor({timeout:3000});
+    // Switching away from an established connection detaches all live views.
+    await page.locator('summary').filter({hasText:'Explore locally'}).click();
+    await page.getByRole('button',{name:'Local demo',exact:true}).click();
+    await page.getByText('Synthetic demo · not live').waitFor();
+    const localStartReads=reads;
+    await page.evaluate(()=>{window.dispatchEvent(new Event('focus'));document.dispatchEvent(new Event('visibilitychange'))});
+    await page.waitForTimeout(500);
+    assert.equal(reads,localStartReads,'demo must not query an existing connection');
+    assert.equal(await page.getByRole('button',{name:'New run',exact:true}).count(),0);
+    await page.getByRole('button',{name:'Saved receipt',exact:true}).click();
+    await page.getByLabel('Choose receipt JSON').setInputFiles({name:'receipt.json',mimeType:'application/json',buffer:Buffer.from(JSON.stringify(receipt))});
+    await page.getByText('Saved receipt · local snapshot').waitFor();
+    assert.equal(reads,localStartReads,'receipt must not query an existing connection');
+    consoleControls=false;
+    consoleGate=new Promise(resolve=>{releaseConsole=resolve});
+    const returnStart=requestPaths.length;
+    await page.getByRole('button',{name:'Connected experience',exact:true}).click();
+    for(let i=0;i<40 && !requestPaths.slice(returnStart).includes('/console');i++) await page.waitForTimeout(25);
+    assert.ok(requestPaths.slice(returnStart).includes('/console'),'return must verify console');
+    assert.ok(await page.getByRole('tab',{name:'Signal House'}).isDisabled(),'unverified tabs cannot start reads');
+    await page.getByRole('tab',{name:'Signal House'}).evaluate(el=>el.click());
+    await page.waitForTimeout(300);
+    assert.deepEqual(requestPaths.slice(returnStart),['/console'],'no subordinate reads before fresh console');
+    const pendingText=await page.locator('body').innerText();
+    for(const stale of ['fixture-control','Controls enabled','Fixture project','proctor-supervisor.service','Inspect toolbar layout']) assert.ok(!pendingText.includes(stale),'no cached '+stale);
+    assert.equal(await page.getByRole('button',{name:'New run',exact:true}).count(),0,'no cached controls');
+    releaseConsole(); consoleGate=null;
+    await page.getByText('Inspection mode',{exact:true}).waitFor({timeout:3000});
+    await page.getByRole('button',{name:'New run',exact:true}).click();
+    await page.getByText(/Inspection mode: you can draft here/).waitFor();
+    await page.getByRole('button',{name:'Close draft',exact:true}).click();
+    await page.getByRole('button',{name:'Local demo',exact:true}).click();
+    await page.getByText('Synthetic demo · not live').waitFor();
+    consoleControls=true; consoleDenied=true;
+    const deniedStart=requestPaths.length;
+    await page.getByRole('button',{name:'Connected experience',exact:true}).click();
+    await page.getByRole('button',{name:'Retry console'}).waitFor({timeout:3000});
+    assert.deepEqual(requestPaths.slice(deniedStart),['/console'],'failed verification must not start subordinate reads');
+    assert.equal(await page.getByRole('button',{name:'New run',exact:true}).count(),0,'failed verification must not show cached controls');
+    assert.ok(!(await page.locator('body').innerText()).includes('Fixture project'),'failed verification must not show cached data');
+    consoleDenied=false;
+    await page.getByRole('button',{name:'Retry console'}).click();
+    await page.getByText('Controls enabled',{exact:true}).waitFor({timeout:3000});
+    await page.locator('[data-storage]').getByText('Storage: low',{exact:true}).waitFor({timeout:3000});
+    await page.locator('summary').filter({hasText:'Explore locally'}).click();
+    console.log('PASS connected-to-local isolation and freshly verified return');
+
     assert.match(await storage.innerText(),/Available\s+1\.00 GiB/);
     assert.match(await storage.innerText(),/Minimum\s+2\.00 GiB/);
     for (const label of ['Reserved','Preview eligible','Last recovered']) assert.match(await storage.innerText(),new RegExp(label+'\\s+Unknown'));
