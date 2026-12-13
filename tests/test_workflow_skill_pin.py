@@ -122,6 +122,115 @@ class WorkflowSkillPinTests(unittest.TestCase):
     def test_interrupted_malformed_receipt(self): self.interrupted_evidence("receipt_malformed")
     def test_interrupted_duplicate_job(self): self.interrupted_evidence("job_duplicate")
 
+    def test_cli_skill_identity_is_read_only_and_bounded(self):
+        # A disposable package gives the real CLI its own mutable checkout bundle.
+        release = self.root / 'cli-release'
+        shutil.copytree(ROOT / 'proctor', release / 'proctor', ignore=shutil.ignore_patterns('__pycache__'))
+        shutil.copytree(ROOT / 'skills', release / 'skills')
+        env = dict(self.env, PYTHONPATH=str(release))
+        manifest = release / 'skills/manifest.json'
+        version = json.loads(manifest.read_text())['version']
+        secret = 'PRIVATE_SENTINEL_PATH_POLICY'
+        key = workflow.node_key(workflow.definition_hash(self.definition), 'foundation')
+        meta = json.dumps({'workflow_skill_manifest_sha256': self.pin, 'private': secret})
+        self.conn.execute('INSERT INTO jobs (id,project,title,goal,acceptance,harness,state,idem_key,created_at,meta) VALUES (?,?,?,?,?,?,?,?,?,?)',
+                          ('synthetic-job', 'example', 'synthetic', 'synthetic', '[]', 'mock', 'queued', key, 1, meta))
+        before = self.conn.execute('SELECT * FROM jobs').fetchall()
+
+        def cli(command):
+            result = subprocess.run([sys.executable, '-B', '-m', 'proctor.cli', '--json', 'workflow', command, str(self.path)],
+                                    cwd=self.root, env=env, text=True, capture_output=True)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertNotIn(secret, result.stdout + result.stderr)
+            self.assertNotIn(str(self.root), result.stdout + result.stderr)
+            data = json.loads(result.stdout)
+            identity = data['skill_identity']
+            self.assertLess(len(json.dumps(identity)), 1024)
+            self.assertEqual(set(identity), {'declared_sha256', 'checkout', 'comparison', 'job_metadata'})
+            self.assertEqual(self.conn.execute('SELECT * FROM jobs').fetchall(), before)
+            return identity
+
+        for command in ('status', 'preview'):
+            identity = cli(command)
+            self.assertEqual(identity['declared_sha256'], self.pin)
+            self.assertEqual(identity['checkout'], {'version': version, 'manifest_sha256': self.pin})
+            self.assertEqual(identity['comparison'], 'match')
+            self.assertEqual(identity['job_metadata'], {'foundation': 'match', 'left': 'not_submitted',
+                                                        'right': 'not_submitted', 'join': 'not_submitted'})
+        for ident, value in (('left', self.pin), ('right', 'f' * 64), ('join', None)):
+            node_key = workflow.node_key(workflow.definition_hash(self.definition), ident)
+            other_meta = json.dumps({'workflow_skill_manifest_sha256': value, 'private': secret})
+            self.conn.execute('INSERT INTO jobs (id,project,title,goal,acceptance,harness,state,idem_key,created_at,meta) VALUES (?,?,?,?,?,?,?,?,?,?)',
+                              ('synthetic-' + ident, 'example', 'synthetic', 'synthetic', '[]', 'mock', 'queued', node_key, 1, other_meta))
+        before = self.conn.execute('SELECT * FROM jobs').fetchall()
+        self.assertEqual(cli('status')['job_metadata'], {'foundation': 'match', 'left': 'match',
+                                                        'right': 'mismatch', 'join': 'unverifiable'})
+        self.conn.execute("DELETE FROM jobs WHERE id != 'synthetic-job'")
+        for bad in ('{', '[]', '{}', json.dumps({'workflow_skill_manifest_sha256': None}),
+                    json.dumps({'workflow_skill_manifest_sha256': 'not-a-digest'}),
+                    json.dumps({'workflow_skill_manifest_sha256': self.pin, 'padding': 'x' * 70000})):
+            with self.subTest(bad_metadata=bad[:40]):
+                self.conn.execute('UPDATE jobs SET meta=?', (bad,))
+                before = self.conn.execute('SELECT * FROM jobs').fetchall()
+                self.assertEqual(cli('status')['job_metadata']['foundation'], 'unverifiable')
+        self.conn.execute("UPDATE jobs SET meta=CAST(x'80' AS TEXT)")
+        before = self.conn.execute('SELECT id, hex(meta) FROM jobs').fetchall()
+        result = subprocess.run([sys.executable, '-B', '-m', 'proctor.cli', '--json', 'workflow', 'status', str(self.path)],
+                                cwd=self.root, env=env, text=True, capture_output=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(result.stdout)['skill_identity']['job_metadata']['foundation'], 'unverifiable')
+        self.assertEqual(self.conn.execute('SELECT id, hex(meta) FROM jobs').fetchall(), before)
+        self.conn.execute('UPDATE jobs SET meta=?', (meta,))
+        self.conn.execute('INSERT INTO jobs SELECT id || "-duplicate", project,title,goal,acceptance,harness,model,state,step,reason,idem_key,created_at,started_at,deadline,finished_at,base_branch,base_commit,candidate_commit,round,infra_retries,attempt_seq,current_attempt,session_id,phase_container,phase_started_at,phase_deadline,kill_reason,cancel_requested,notify,retry_of,image,failure_sig,publication,meta FROM jobs WHERE id=?', ('synthetic-job',))
+        before = self.conn.execute('SELECT * FROM jobs').fetchall()
+        self.assertEqual(cli('preview')['job_metadata']['foundation'], 'unverifiable')
+        with self.assertRaisesRegex(workflow.WorkflowError, 'multiple jobs'):
+            workflow.inspect_workflow(self.definition, self.conn)
+        preview = self.dispatch('preview')
+        self.assertEqual(preview['nodes'][0]['eligibility'], 'ambiguous')
+        self.assertIsNone(preview['nodes'][0]['job'])
+        self.conn.execute('DELETE FROM jobs WHERE id=?', ('synthetic-job-duplicate',))
+        self.conn.execute('UPDATE jobs SET meta=?', (json.dumps({'workflow_skill_manifest_sha256': 'f' * 64, 'private': secret}),))
+        before = self.conn.execute('SELECT * FROM jobs').fetchall()
+        self.assertEqual(cli('status')['job_metadata']['foundation'], 'mismatch')
+        self.conn.execute('UPDATE jobs SET meta=?', ('{"workflow_skill_manifest_sha256":"' + self.pin + '","workflow_skill_manifest_sha256":"' + self.pin + '"}',))
+        before = self.conn.execute('SELECT * FROM jobs').fetchall()
+        self.assertEqual(cli('preview')['job_metadata']['foundation'], 'unverifiable')
+        self.conn.execute('UPDATE jobs SET meta=?', (meta,))
+        before = self.conn.execute('SELECT * FROM jobs').fetchall()
+        changed = json.loads(manifest.read_text()); changed['version'] = '9.9.9'
+        manifest.write_text(json.dumps(changed))
+        identity = cli('status')
+        self.assertEqual(identity['comparison'], 'drift')
+        self.assertEqual(identity['checkout'], {'version': '9.9.9', 'manifest_sha256': hashlib.sha256(manifest.read_bytes()).hexdigest()})
+        unpinned = dict(self.definition); unpinned.pop('skill_manifest_sha256')
+        self.path.write_text(json.dumps(unpinned))
+        identity = cli('preview')
+        self.assertEqual(identity['comparison'], 'unpinned')
+        self.assertEqual(identity['checkout']['version'], '9.9.9')
+        self.assertEqual(identity['job_metadata'], dict.fromkeys(('foundation', 'left', 'right', 'join'), 'not_applicable'))
+        self.path.write_text(json.dumps(self.definition))
+        changed['version'] = '1' * 4096 + '.2.3'
+        manifest.write_text(json.dumps(changed))
+        identity = cli('preview')
+        self.assertIsNone(identity['checkout']); self.assertEqual(identity['comparison'], 'unverifiable')
+        changed['version'] = '9.9.9'
+        manifest.write_text(json.dumps(changed))
+        ref = release / 'skills/proctor/references/public-interfaces.md'
+        ref.write_text(secret)
+        identity = cli('preview')
+        self.assertIsNone(identity['checkout']); self.assertEqual(identity['comparison'], 'unverifiable')
+        ref.unlink()
+        self.assertEqual(cli('status')['comparison'], 'unverifiable')
+        manifest.unlink()
+        self.assertEqual(cli('preview')['comparison'], 'unverifiable')
+        unpinned = dict(self.definition); unpinned.pop('skill_manifest_sha256')
+        self.path.write_text(json.dumps(unpinned))
+        identity = cli('status')
+        self.assertIsNone(identity['declared_sha256']); self.assertEqual(identity['comparison'], 'unpinned')
+        self.assertIsNone(identity['checkout'])
+        self.assertTrue(all(value == 'not_applicable' for value in identity['job_metadata'].values()))
+
     def test_strict_digest_only_definition(self):
         workflow.validate_definition(self.definition, "example", {"backend": {}})
         for bad in (None, True, "A" * 64, "0" * 63, {"sha256": self.pin}, self.pin + "/path"):

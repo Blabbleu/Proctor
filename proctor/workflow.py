@@ -115,7 +115,7 @@ def read_definition(path):
         raise WorkflowError(f'cannot read definition: {exc}') from exc
 
 
-def inspect_workflow(definition, conn):
+def inspect_workflow(definition, conn, *, allow_ambiguous=False):
     from . import dependency_proof, orch
     if not isinstance(definition, dict) or not isinstance(definition.get('project'), str):
         raise WorkflowError('project must be a registered project ID')
@@ -132,7 +132,12 @@ def inspect_workflow(definition, conn):
         rows = conn.execute('SELECT id,state,round,base_branch,base_commit,candidate_commit FROM jobs WHERE project=? AND idem_key=? LIMIT 2',
                             (p['id'], node_key(digest, node['id']))).fetchall()
         if len(rows) > 1:
-            raise WorkflowError(f"multiple jobs for node {node['id']}; reconcile manually")
+            if not allow_ambiguous:
+                raise WorkflowError(f"multiple jobs for node {node['id']}; reconcile manually")
+            nodes.append({'id': node['id'], 'role': node['role'], 'depends_on': node['depends_on'],
+                          'eligibility': 'ambiguous', 'reason': 'multiple jobs; reconcile manually',
+                          'job': None, 'capacity_wait': node_key(digest, node['id']) in waits})
+            continue
         job = dict(rows[0]) if rows else None
         if job is not None:
             job['checks'] = [dict(r) for r in conn.execute(
@@ -151,6 +156,63 @@ def inspect_workflow(definition, conn):
     return {'project': p['id'], 'definition_sha256': digest,
             'notice': 'dependency eligibility only; admission, capacity and execution are separate',
             'nodes': nodes}
+
+
+def skill_identity(definition, conn):
+    """Return bounded advisory identity, never raw verifier or job metadata."""
+    from . import skill_pin
+
+    pin = definition.get('skill_manifest_sha256')
+    checkout = None
+    try:
+        from . import portable_skills
+        manifest, raw = portable_skills.verify_bundle(skill_pin.CORE_ROOT)
+        version = manifest['version']
+        if len(version) > 64:
+            raise ValueError('oversized version')
+        checkout = {'version': version, 'manifest_sha256': portable_skills.digest(raw)}
+    except Exception:
+        # Files, manifest and exception details are not part of the public report.
+        pass
+    comparison = ('unpinned' if pin is None else 'unverifiable' if checkout is None else
+                  'match' if checkout['manifest_sha256'] == pin else 'drift')
+
+    def unique(pairs):
+        result = {}
+        for key, value in pairs:
+            if key in result:
+                raise ValueError('duplicate key')
+            result[key] = value
+        return result
+
+    statuses = {}
+    digest = definition_hash(definition)
+    for node in definition['nodes']:
+        ident = node['id']
+        if pin is None:
+            statuses[ident] = 'not_applicable'
+            continue
+        rows = conn.execute(
+            "SELECT CASE WHEN typeof(meta)='text' AND length(CAST(meta AS BLOB)) <= 65536 "
+            "THEN CAST(meta AS BLOB) ELSE NULL END FROM jobs WHERE project=? AND idem_key=? LIMIT 2",
+            (definition['project'], node_key(digest, ident))).fetchall()
+        if not rows:
+            statuses[ident] = 'not_submitted'
+            continue
+        statuses[ident] = 'unverifiable'
+        if len(rows) != 1 or not isinstance(rows[0][0], bytes):
+            continue
+        try:
+            def reject_constant(value):
+                raise ValueError('invalid JSON constant')
+            meta = json.loads(rows[0][0].decode('utf-8'), object_pairs_hook=unique, parse_constant=reject_constant)
+            recorded = meta.get('workflow_skill_manifest_sha256') if isinstance(meta, dict) else None
+            if isinstance(recorded, str) and re.fullmatch(r'[0-9a-f]{64}', recorded):
+                statuses[ident] = 'match' if recorded == pin else 'mismatch'
+        except (ValueError, TypeError, RecursionError):
+            pass
+    return {'declared_sha256': pin, 'checkout': checkout, 'comparison': comparison,
+            'job_metadata': statuses}
 
 
 def add_parsers(sp):
@@ -283,8 +345,11 @@ def dispatch(a, conn):
                                     workflow_definition=definition, workflow_node=node['id'],
                                     workflow_key=node_key(definition_hash(definition), node['id']))
             result = orch.run_cli(orch.cmd_submit, ns, conn)
+        elif a.workflow_cmd in ('status', 'preview'):
+            result = inspect_workflow(definition, conn, allow_ambiguous=True)
+            result['skill_identity'] = skill_identity(definition, conn)
         else:
-            result = inspect_workflow(definition, conn)
+            raise WorkflowError('unknown workflow command')
     except (WorkflowError, common.ProjectError, orch.OrchError) as exc:
         raise SystemExit(str(exc)) from exc
     print(json.dumps(result, indent=2))
