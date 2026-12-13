@@ -1,7 +1,11 @@
+// Each mounted console gets a fresh verification; cached observers from a previous
+// local-mode visit must not supply authority or start subordinate reads.
+let consoleMountSequence = 0;
 function ConsolePage({ ctx, connection, profile }) {
+  const [mount] = useState(() => ++consoleMountSequence);
   const rest = safeRest(ctx, connection, profile);
   const q = useQuery({
-    queryKey: [ID, "console", connection, profile],
+    queryKey: [ID, "console", connection, profile, mount],
     enabled: connection != null,
     queryFn: async () => {
       const v = await rest("/console");
@@ -59,6 +63,7 @@ function Workspace({ ctx, connection, profile, rest, q }) {
     tabTo("Runs");
   };
   const nav = (t) => {
+    if (!data) return;
     if (t === 'Projects') {setP('');pageTo([]);setState('');}
     tabTo(t);
     setForm(false);
@@ -83,11 +88,23 @@ function Workspace({ ctx, connection, profile, rest, q }) {
     networkMode: "always",
   });
   const approvalCount = useQuery({queryKey:[ID,'approvals',...scope,'pending',null],enabled:!!inst && inst.key!=='none',queryFn:()=>rest('/approvals?'+new URLSearchParams({instance:inst.key,group:'pending'})),refetchInterval:8000,retry:false,networkMode:'always'});
+  const storageEnabled = tab === 'Runs' && !q.isError && inst?.status === 'running' && typeof inst.key === 'string' && inst.key !== 'none';
+  const storage = useQuery({queryKey:[ID,'storage',...scope],enabled:storageEnabled,
+    queryFn:async()=>{
+      const v=await rest('/storage?'+new URLSearchParams({instance:inst.key}));
+      const fields=['available_bytes','threshold_bytes','reserved_bytes','preview_eligible_bytes','last_recovered_bytes'];
+      if (!v || v.instance!==inst.key || !['low','ok','unknown'].includes(v.status) ||
+          typeof v.observed_at!=='number' || !Number.isFinite(v.observed_at) || v.observed_at*1000>Date.now() || Date.now()-v.observed_at*1000>60000 ||
+          fields.some(k=>v[k]!==null && (typeof v[k]!=='number' || !Number.isFinite(v[k]) || v[k]<0)) ||
+          (v.status!=='unknown' && (v.available_bytes===null || v.threshold_bytes===null || (v.available_bytes<v.threshold_bytes)!==(v.status==='low')))) throw Error('Invalid storage reading');
+      return v;
+    },refetchInterval:10000,retry:false,networkMode:'always'});
   const writable = !!data?.controls && !q.isError && inst?.status === "running";
   const body = { instance: inst?.key, ticket: data?.ticket };
   const refresh = () => {
     q.refetch();
     if ((tab === "Runs" || tab === 'Projects') && inst?.key && inst.key !== "none") rows.refetch();
+    if (storageEnabled) storage.refetch();
   };
   const tally = (ss) =>
     pset.reduce(
@@ -110,7 +127,7 @@ function Workspace({ ctx, connection, profile, rest, q }) {
   return h(
     "div",
     { className: "po pc" },
-    h("style", null, CSS),
+
     h(
       "div",
       { className: "pc-main" },
@@ -136,7 +153,7 @@ function Workspace({ ctx, connection, profile, rest, q }) {
         "nav",
         { className: "pc-nav pc-tabs", role: "tablist", "aria-label": "Proctor sections" },
         ...["Runs", "Approvals", "Projects", "Usage", "Workflows", "Signal House"].map((t, index, tabs) =>
-          btn(h('span',{className:'pc-tab-content'},h('svg',{viewBox:'0 0 16 16',width:15,height:15,'aria-hidden':true,fill:'none',stroke:'currentColor',strokeWidth:1.5},h('path',{d:['M2 3h12v3H2z M2 9h12v4H2z','M3 2h10v12H3z M5 6l2 2 4-4','M2 4h5l2 2h5v7H2z','M2 13h12 M4 11V7 M8 11V3 M12 11V5','M2 4h4v4H2z M10 8h4v4h-4z M6 6h3v4h1','M2 8l6-5 6 5v6H2z'][index]})),t, (t==='Runs' || t==='Approvals') && h('span',{'aria-hidden':true,className:'pc-tab-count'},t==='Runs'?projects.reduce((n,p)=>n+activeStates.reduce((s,k)=>s+(p.states?.[k]||0),0),0):(approvalCount.isError||!approvalCount.data?'—':approvalCount.data.counts?.pending??0))), () => nav(t), { key: t, 'aria-label':t, role: "tab", "aria-selected": t === tab, tabIndex: t === tab ? 0 : -1,
+          btn(h('span',{className:'pc-tab-content'},h('svg',{viewBox:'0 0 16 16',width:15,height:15,'aria-hidden':true,fill:'none',stroke:'currentColor',strokeWidth:1.5},h('path',{d:['M2 3h12v3H2z M2 9h12v4H2z','M3 2h10v12H3z M5 6l2 2 4-4','M2 4h5l2 2h5v7H2z','M2 13h12 M4 11V7 M8 11V3 M12 11V5','M2 4h4v4H2z M10 8h4v4h-4z M6 6h3v4h1','M2 8l6-5 6 5v6H2z'][index]})),t, (t==='Runs' || t==='Approvals') && h('span',{'aria-hidden':true,className:'pc-tab-count'},t==='Runs'?projects.reduce((n,p)=>n+activeStates.reduce((s,k)=>s+(p.states?.[k]||0),0),0):(approvalCount.isError||!approvalCount.data?'—':approvalCount.data.counts?.pending??0))), () => nav(t), { key: t, 'aria-label':t, role: "tab", disabled:!data, "aria-selected": t === tab, tabIndex: t === tab ? 0 : -1,
             onKeyDown: (e) => {
               if (!['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(e.key)) return;
               e.preventDefault();
@@ -178,6 +195,7 @@ function Workspace({ ctx, connection, profile, rest, q }) {
                   btn(h("span", null, meta(k), h("strong", null, v)), () => {setState(['','__active','__waiting','ready_for_review','failed'][i]);pageTo([]);inspect(null);tabTo('Runs');}, {key:k, className:'pc-kpi', 'data-kind':i, 'aria-label':'Filter '+k.toLowerCase(), 'aria-pressed':state===['','__active','__waiting','ready_for_review','failed'][i]}),
                 ),
               ),
+              tab === 'Runs' && !id && h(StoragePanel,{query:storage,enabled:storageEnabled}),
               notice &&
                 h("p", { className: "pc-note", role: "status" }, notice),
               tab === "Approvals"
@@ -202,6 +220,19 @@ function Workspace({ ctx, connection, profile, rest, q }) {
             ),
     ),
   );
+}
+
+function StoragePanel({query,enabled}) {
+  const [now,setNow]=useState(Date.now());
+  useLayoutEffect(()=>{const timer=setInterval(()=>setNow(Date.now()),1000);return ()=>clearInterval(timer)},[]);
+  const v=query.data, age=v ? now-v.observed_at*1000 : Infinity;
+  const valid=enabled && !query.isError && !query.isFetching && v && age>=0 && age<=60000;
+  const status=valid?v.status:'unknown';
+  const reason={low:'Available capacity is below the supervisor minimum.',ok:'Available capacity meets the supervisor minimum.',unknown:'Storage reading is unavailable or could not be verified.'}[status];
+  const amount=key=>valid && v[key]!==null ? (v[key]/1073741824).toFixed(2)+' GiB' : 'Unknown';
+  return h('section',{'data-storage':true,'data-fetching':String(query.isFetching),className:'pc-note','aria-label':'Storage capacity'},
+    h('strong',null,'Storage: '+status),h('p',null,reason),
+    h('p',null,...[['Available','available_bytes'],['Minimum','threshold_bytes'],['Reserved','reserved_bytes'],['Preview eligible','preview_eligible_bytes'],['Last recovered','last_recovered_bytes']].map(([name,key],i)=>h('span',{key},i?' · ':'',name+' '+amount(key)))));
 }
 
 function WorkflowsView({rest, inst, scope, online}) {

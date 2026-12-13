@@ -5,7 +5,7 @@ import secrets
 import stat
 import tomllib
 from contextlib import contextmanager
-from fastapi import Request
+from fastapi import Request, Response
 from pydantic import BaseModel, Field, ConfigDict
 import hashlib
 import os
@@ -239,6 +239,163 @@ def workflow_root(path):
         return fd
     except BaseException:
         os.close(fd); raise
+
+STORAGE_PROFILES = {
+    'proctor-supervisor.service': (Path('/var/lib/proctor/db/proctor.db'), (Path('/etc/proctor'), '/usr/local/bin/proctor', 'proctor'), b'/opt/proctor/proctor/supervisor.py', b'PROCTOR'),
+    'swe-supervisor.service': (Path('/var/lib/swe-pilot/db/swe.db'), (Path('/etc/swe-pilot'), '/usr/local/bin/swe', 'swe'), b'/opt/swe-pilot/swe_pilot/supervisor.py', b'SWE'),
+}
+
+def storage_runtime(path, inst, layout, config_ctime):
+    """Verify a default service, its process, and the actual selected ledger."""
+    unit=inst.get('unit'); profile=STORAGE_PROFILES.get(unit)
+    if not profile or inst.get('status')!='running' or (path,layout)!=(profile[0],profile[1]): return False
+    try:
+        # A separate dashboard override must not silently select a mixed profile.
+        override=os.environ.get('PROCTOR_OFFICE_DB'); state=os.environ.get('PROCTOR_STATE')
+        if override and override!=str(path) or state and state!=str(path.parent.parent): return False
+        def service():
+            result=subprocess.run(['/usr/bin/systemctl','show','--no-pager','-p','Id,MainPID,ActiveState,SubState',unit],
+                stdin=subprocess.DEVNULL,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,text=True,timeout=2,
+                env={'PATH':'/usr/bin:/bin','LC_ALL':'C'})
+            if result.returncode: raise ValueError('service unavailable')
+            data={}
+            for line in result.stdout.splitlines():
+                if '=' not in line: raise ValueError('ambiguous service')
+                key,value=line.split('=',1)
+                if key in data: raise ValueError('ambiguous service')
+                data[key]=value
+            pid=data.get('MainPID','')
+            if data.get('Id')!=unit or data.get('ActiveState')!='active' or data.get('SubState')!='running' or not pid.isdecimal() or int(pid)<1:
+                raise ValueError('service inactive')
+            return pid
+        pid=service(); proc=Path('/proc')/pid
+        def start_ticks(): return int((proc/'stat').read_text().rsplit(')',1)[1].split()[19])
+        ticks=start_ticks()
+        if proc.stat().st_uid!=pwd.getpwnam(layout[2]).pw_uid: return False
+        if (proc/'cmdline').read_bytes().split(b'\0')!=[b'/usr/bin/python3',profile[2],b'']: return False
+        env=(proc/'environ').read_bytes().split(b'\0')
+        expected={profile[3]+b'_ETC':str(layout[0]).encode(),profile[3]+b'_STATE':str(path.parent.parent).encode()}
+        observed={}
+        for item in env:
+            key,sep,value=item.partition(b'=')
+            if sep and key in (b'PROCTOR_ETC',b'PROCTOR_STATE',b'SWE_ETC',b'SWE_STATE'):
+                if key in observed: return False
+                observed[key]=value
+        # Both implementations use these paths when their variables are absent.
+        for key,value in expected.items(): observed.setdefault(key,value)
+        if observed!=expected: return False
+        started=time.time()-float(Path('/proc/uptime').read_text().split()[0])+ticks/os.sysconf('SC_CLK_TCK')
+        if config_ctime>=started-2: return False
+        def identity(st): return (st.st_dev,st.st_ino,st.st_ctime_ns)
+        if path.resolve(strict=True)!=path: return False
+        selected=path.stat()
+        if not stat.S_ISREG(selected.st_mode): return False
+        found=False
+        with os.scandir(proc/'fd') as fds:
+            for index,fd in enumerate(fds):
+                if index>=2048: return False
+                if identity(os.stat(fd.path))==identity(selected): found=True
+        if not found or identity(path.stat())!=identity(selected) or start_ticks()!=ticks or service()!=pid or start_ticks()!=ticks: return False
+        return (pid,ticks,identity(selected))
+    except (OSError,ValueError,KeyError,IndexError,RuntimeError,subprocess.SubprocessError): return False
+
+@contextmanager
+def storage_config_root(path):
+    """Keep trusted directory handles open and include their change times."""
+    if not path.is_absolute(): raise ValueError('non-absolute path')
+    fds=[]
+    try:
+        fds.append(os.open('/',os.O_RDONLY|os.O_DIRECTORY))
+        root_stat=os.fstat(fds[0])
+        if not trusted_workflow_stat(root_stat): raise ValueError('untrusted root')
+        for part in path.parts[1:]: fds.append(workflow_open(fds[-1],part,True))
+        before=[os.fstat(fd) for fd in fds]
+        yield fds[-1],before
+        after=[os.fstat(fd) for fd in fds]
+        if any((a.st_dev,a.st_ino,a.st_ctime_ns)!=(b.st_dev,b.st_ino,b.st_ctime_ns) for a,b in zip(before,after)):
+            raise ValueError('settings directory changed')
+        # Reopen from /: a previously opened directory can have been detached.
+        reopened=[]
+        try:
+            reopened.append(os.open('/',os.O_RDONLY|os.O_DIRECTORY))
+            if not trusted_workflow_stat(os.fstat(reopened[0])): raise ValueError('untrusted root')
+            for part in path.parts[1:]: reopened.append(workflow_open(reopened[-1],part,True))
+            for old,fd in zip(after,reopened):
+                current=os.fstat(fd)
+                if (old.st_dev,old.st_ino,old.st_ctime_ns)!=(current.st_dev,current.st_ino,current.st_ctime_ns):
+                    raise ValueError('settings directory replaced')
+        finally:
+            for fd in reversed(reopened): os.close(fd)
+    finally:
+        for fd in reversed(fds): os.close(fd)
+
+def storage_threshold(layout, path, inst):
+    import math
+    with storage_config_root(layout[0]) as (root, ancestors), closing_fd(workflow_open(root,'settings.toml')) as fd:
+        before=os.fstat(fd)
+        if before.st_size>256000: raise ValueError('settings too large')
+        chunks=[]; remaining=256001
+        while remaining:
+            chunk=os.read(fd,min(65536,remaining))
+            if not chunk: break
+            chunks.append(chunk); remaining-=len(chunk)
+        raw=b''.join(chunks); after=os.fstat(fd)
+        if len(raw)>256000 or (before.st_size,before.st_mtime_ns,before.st_ctime_ns)!=(after.st_size,after.st_mtime_ns,after.st_ctime_ns):
+            raise ValueError('settings changed')
+        value=tomllib.loads(raw.decode('utf-8'))['runner']['min_free_disk_gb']
+        if isinstance(value,bool) or not isinstance(value,(int,float)) or not math.isfinite(value) or value<0 or value>2**40:
+            raise ValueError('invalid threshold')
+        config_ctime=max(after.st_ctime,ancestors[-1].st_ctime)
+        runtime=storage_runtime(path,inst,layout,config_ctime)
+        if not runtime: raise ValueError('runtime unverified')
+        def signature(st): return (st.st_dev,st.st_ino,st.st_size,st.st_mtime_ns,st.st_ctime_ns)
+        with closing_fd(workflow_open(root,'settings.toml')) as check:
+            if signature(after)!=signature(os.fstat(fd)) or signature(after)!=signature(os.fstat(check)):
+                raise ValueError('settings replaced or changed')
+        return value*2**30, runtime, config_ctime
+
+@router.get('/storage')
+def storage(request: Request, response: Response, instance: str):
+    session=getattr(request.state,'session',None)
+    if not all(isinstance(v,str) and v.strip() for v in
+               (getattr(session,'user_id',None),getattr(session,'provider',None))):
+        raise HTTPException(401,'Authentication required.',headers={'Cache-Control':'no-store'})
+    response.headers['Cache-Control']='no-store'
+    try:
+        path,inst=pinned(instance); layout=installation(path,inst)
+        if not layout or inst.get('status')!='running':
+            raise HTTPException(409,'The selected running supervisor is unavailable.')
+        available=None; threshold=None; runtime=None; config_ctime=None
+        try:
+            threshold,runtime,config_ctime=storage_threshold(layout,path,inst)
+            state=path.parent.parent
+            fs=os.statvfs(state)
+            if (type(fs.f_bavail) is not int or type(fs.f_bfree) is not int or type(fs.f_blocks) is not int or
+                not 0<=fs.f_bavail<=fs.f_bfree<=fs.f_blocks or
+                type(fs.f_frsize) is not int or fs.f_frsize<=0 or
+                fs.f_bavail*fs.f_frsize>2**63-1): raise ValueError('invalid disk statistics')
+            available=fs.f_bavail*fs.f_frsize
+        except (OSError,ValueError,TypeError,KeyError,AttributeError,UnicodeError,OverflowError): pass
+        current_path,current=pinned(instance)
+        if current_path!=path or current.get('status')!='running' or current.get('unit')!=inst.get('unit') or installation(current_path,current)!=layout:
+            raise HTTPException(409,'Supervisor changed. Refresh before continuing.')
+        if runtime:
+            try: confirmed=storage_threshold(layout,current_path,current)
+            except (OSError,ValueError,TypeError,KeyError,UnicodeError,OverflowError):
+                raise HTTPException(409,'Supervisor or settings changed. Refresh before continuing.')
+            if confirmed!=(threshold,runtime,config_ctime):
+                raise HTTPException(409,'Supervisor or settings changed. Refresh before continuing.')
+        status='unknown' if available is None or threshold is None else 'low' if available/2**30 < threshold/2**30 else 'ok'
+        reason={'unknown':'Storage capacity or the running supervisor threshold could not be verified.',
+                'low':'Available capacity is below the supervisor threshold.',
+                'ok':'Available capacity meets the supervisor threshold.'}[status]
+        return dict(instance=inst['key'],observed_at=time.time(),status=status,reason=reason,available_bytes=available,
+                    threshold_bytes=threshold,reserved_bytes=None,preview_eligible_bytes=None,last_recovered_bytes=None)
+    except HTTPException as exc:
+        exc.headers=dict(exc.headers or {}, **{'Cache-Control':'no-store'})
+        raise
+    except OSError as exc:
+        raise HTTPException(503,'Storage inspection unavailable.',headers={'Cache-Control':'no-store'}) from exc
 
 def workflow_entries(fd,limit):
     with os.scandir(fd) as entries: names=[e.name for e in islice(entries,limit+1)]
