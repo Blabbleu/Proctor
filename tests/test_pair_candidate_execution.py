@@ -248,6 +248,84 @@ class PairCandidateExecutionTests(unittest.TestCase):
                     self.assertEqual(trial.execute("SELECT count(*) FROM checks WHERE job_id=? AND stage=?", (job["id"], stage)).fetchone()[0], 0)
         return runner.collect_checks(job, stage, commit)
 
+    def verify_persisted_joined_result(self, runner, gate, trusted, adapter, replay):
+        # The caller retained this identity before result collection; it must
+        # not be reconstructed from the result being verified.
+        starts = len(adapter.starts)
+        before = (self.conn.total_changes, self.side.total_changes)
+        self.assertTrue(runner.verify_joined_result(gate, trusted))
+        self.assertEqual(before, (self.conn.total_changes, self.side.total_changes))
+        self.assertEqual(starts, len(adapter.starts))
+        for field, value in (('launch_id', '0' * 64), ('attempt', 'stale-attempt'),
+                             ('candidate', '0' * 40), ('stage', 'validate-r9')):
+            changed = dict(trusted, **{field: value})
+            with self.subTest(untrusted=field), self.assertRaises(Blocked):
+                runner.verify_joined_result(gate, changed)
+        with self.copied_state('joined-result-consumer-state') as trial, closing(sqlite3.connect(':memory:', isolation_level=None)) as side:
+            # Materialize only table contents into a disposable, unconstrained
+            # ledger; do not alter any evidence triggers, even in a copy.
+            for table, in self.side.execute("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'").fetchall():
+                columns = [row[1] for row in self.side.execute('PRAGMA table_info("' + table + '")')]
+                quoted = ','.join('"' + name.replace('"', '""') + '"' for name in columns)
+                table_name = '"' + table.replace('"', '""') + '"'
+                side.execute('CREATE TABLE ' + table_name + ' (' + quoted + ')')
+                rows = self.side.execute('SELECT * FROM ' + table_name).fetchall()
+                if rows:
+                    side.executemany('INSERT INTO ' + table_name + ' VALUES (' + ','.join('?' for _ in columns) + ')', rows)
+            shadow_gate = copy.copy(gate)
+            shadow_gate.conn, shadow_gate.side_ledger = trial, side
+            shadow = copy.copy(runner)
+            shadow.conn, shadow.side_ledger = trial, side
+            jid, stage, attempt = trusted['job'], trusted['stage'], trusted['attempt']
+            self.assertTrue(shadow.verify_joined_result(shadow_gate, trusted))
+            sealed = json.loads(side.execute('SELECT binding FROM lab_joined_results WHERE job=?', (jid,)).fetchone()[0])
+            typed = copy.deepcopy(sealed)
+            typed['checks'][0][7] = 0.0  # JSON float must not equal the integer exit code.
+            sealed['launch'] = json.loads(replay)['lab_launch']
+            self.assertEqual(sealed['launch']['candidate'], trusted['candidate'])
+            self.assertNotEqual(sealed['launch'], trusted)
+            mutations = (
+                (trial, 'UPDATE checks SET status=? WHERE job_id=? AND stage=?', ('fail', jid, stage)),
+                (trial, 'DELETE FROM checks WHERE job_id=? AND stage=?', (jid, stage)),
+                (trial, 'INSERT INTO checks(job_id,stage,name,command,required,commit_sha,exit_code,duration,status,log_path,ts) SELECT job_id,stage,name,command,required,commit_sha,exit_code,duration,status,log_path,ts FROM checks WHERE job_id=? AND stage=?', (jid, stage)),
+                (trial, 'UPDATE attempts SET status=? WHERE id=?', ('failed', attempt)),
+                (trial, 'UPDATE attempts SET exit_code=1 WHERE id=?', (attempt,)),
+                (trial, 'DELETE FROM attempts WHERE id=?', (attempt,)),
+                (trial, 'UPDATE attempts SET ended_at=NULL WHERE id=?', (attempt,)),
+                (trial, 'UPDATE jobs SET cancel_requested=1 WHERE id=?', (jid,)),
+                (trial, 'UPDATE jobs SET current_attempt=? WHERE id=?', ('stale-attempt', jid)),
+                (trial, 'UPDATE jobs SET state=? WHERE id=?', ('validating', jid)),
+                (trial, 'UPDATE jobs SET image=? WHERE id=?', ('fixture-image-drift', jid)),
+                (trial, 'UPDATE jobs SET candidate_commit=? WHERE id=?', ('0' * 40, jid)),
+                (trial, 'UPDATE checks SET command=command || ? WHERE job_id=? AND stage=?', (' drift', self.ids[0], stage)),
+                (trial, "UPDATE requests SET result=? WHERE job_id=? AND kind='sync'", ('{}', self.ids[0])),
+                (side, 'UPDATE lab_join_results SET checks=? WHERE job=?', ('[]', self.ids[0])),
+                (side, 'DELETE FROM lab_verified_joins WHERE commit_sha=?', (trusted['candidate'],)),
+                (side, 'DELETE FROM lab_joined_checks WHERE job=?', (jid,)),
+                (side, 'DELETE FROM lab_joined_launches WHERE job=?', (jid,)),
+                (side, 'INSERT INTO lab_joined_launches SELECT * FROM lab_joined_launches WHERE job=?', (jid,)),
+                (side, 'DELETE FROM lab_joined_results WHERE job=?', (jid,)),
+                (side, 'INSERT INTO lab_joined_results SELECT * FROM lab_joined_results WHERE job=?', (jid,)),
+                (side, 'UPDATE lab_joined_results SET binding=? WHERE job=?', (runner._join_json(sealed), jid)),
+                (side, 'UPDATE lab_joined_results SET binding=? WHERE job=?', (runner._join_json(typed), jid)),
+                (side, 'UPDATE lab_joined_results SET binding=? WHERE job=?', ('{}', jid)),
+            )
+            for database, sql, params in mutations:
+                with self.subTest(drift=sql), rollback_savepoint(trial), rollback_savepoint(side):
+                    self.assertGreater(database.execute(sql, params).rowcount, 0)
+                    before = (trial.total_changes, side.total_changes)
+                    with self.assertRaises(Blocked):
+                        shadow.verify_joined_result(shadow_gate, trusted)
+                    self.assertEqual(before, (trial.total_changes, side.total_changes))
+                    self.assertEqual(starts, len(adapter.starts))
+            # A real Git lookup against a store lacking the joined object must
+            # fail; no refs, objects, parents or triggers are modified.
+            sibling_store = shadow_gate.job_mirror(db.job(trial, self.ids[0]))
+            with mock.patch.object(shadow, 'job_mirror', return_value=sibling_store):
+                with self.assertRaises(Blocked):
+                    shadow.verify_joined_result(shadow_gate, trusted)
+            self.assertEqual(starts, len(adapter.starts))
+
     def run_supervised_join_checks(self, adapter, repo, joined, project, original, fail):
         # Each joined check gets its own mock-only job, private Git store,
         # attempt, outputs and independently cloned checkout. Never rebind a
@@ -281,6 +359,8 @@ class PairCandidateExecutionTests(unittest.TestCase):
         try:
             runner.launch_checks(db.job(self.conn, jid), project, stage, joined)
             cid = adapter.starts[-1]
+            pin = json.loads(self.side.execute("SELECT binding FROM lab_joined_launches WHERE job=?", (jid,)).fetchone()[0])
+            trusted_launch = {key: pin[key] for key in ("job", "attempt", "stage", "candidate", "launch_id")}
             if not fail:
                 home = Path(self.tmp.name) / ("transport-" + cid)
                 deadline = time.monotonic() + 10
@@ -310,8 +390,8 @@ class PairCandidateExecutionTests(unittest.TestCase):
                 runner = LabSupervisor(self.conn, self.side, self.root, {jid: identity}, common.load_project)
                 runner.settings = self.settings
                 runner.enable_joined_check_evidence(gate, jid, joined)
-                pin = json.loads(self.side.execute("SELECT binding FROM lab_joined_launches WHERE job=?", (jid,)).fetchone()[0])
-                trusted_launch = {key: pin[key] for key in ("job", "attempt", "stage", "candidate", "launch_id")}
+                pin_after_reopen = json.loads(self.side.execute("SELECT binding FROM lab_joined_launches WHERE job=?", (jid,)).fetchone()[0])
+                self.assertEqual(trusted_launch, {key: pin_after_reopen[key] for key in trusted_launch})
                 runner.step_container(db.job(self.conn, jid), project)
                 self.assertEqual(len(adapter.starts), starts)
                 self.assertEqual(self.conn.execute("SELECT count(*) FROM checks WHERE job_id=?", (jid,)).fetchone()[0], 0)
@@ -336,6 +416,10 @@ class PairCandidateExecutionTests(unittest.TestCase):
                     runner.step_container(db.job(self.conn, jid), project)
                 self.assertEqual(self.conn.execute('SELECT count(*) FROM checks WHERE job_id=? AND stage=?', (jid, stage)).fetchone()[0], 0)
                 self.assertEqual(self.side.execute('SELECT count(*) FROM lab_joined_results WHERE job=?', (jid,)).fetchone()[0], 0)
+                before = (self.conn.total_changes, self.side.total_changes, len(adapter.starts))
+                with self.assertRaises(Blocked):
+                    runner.verify_joined_result(self.runner, trusted_launch)
+                self.assertEqual(before, (self.conn.total_changes, self.side.total_changes, len(adapter.starts)))
                 self.assertNotEqual(db.job(self.conn, jid)['step'], 'publish')
             else:
                 replay = self.joined_same_sha_replay(runner, adapter, jid, project, stage, joined)
@@ -354,6 +438,23 @@ class PairCandidateExecutionTests(unittest.TestCase):
                 self.assertEqual(sealed['launch'], trusted_launch)
                 checks = [list(row) for row in self.conn.execute('SELECT * FROM checks WHERE job_id=? AND stage=? ORDER BY id', (jid, stage))]
                 self.assertEqual(sealed['checks'], checks)
+                # Reopen after sealing, then verify via a fresh consumer, not
+                # the collecting instance or its in-memory launch state.
+                validator_identity = dict(runner.identities[jid])
+                self.conn.close()
+                self.side.close()
+                self.conn = sqlite3.connect(self.state / 'db/proctor.db', isolation_level=None)
+                self.conn.row_factory = sqlite3.Row
+                self.side = sqlite3.connect(Path(self.tmp.name) / 'side.sqlite', isolation_level=None)
+                self.addCleanup(self.conn.close)
+                self.addCleanup(self.side.close)
+                gate = self.make_runner(PairProof(self.definition, project, self.base, self.ids))
+                gate.enable_sibling_join_evidence(self.ids)
+                gate.settings = self.settings
+                self.runner = gate
+                runner = LabSupervisor(self.conn, self.side, self.root, {jid: validator_identity}, common.load_project)
+                runner.settings = self.settings
+                self.verify_persisted_joined_result(runner, gate, trusted_launch, adapter, replay)
                 with self.assertRaises(Blocked):
                     runner.collect_checks(db.job(self.conn, jid), stage, joined)
                 self.assertEqual(self.side.execute('SELECT count(*) FROM lab_joined_results WHERE job=?', (jid,)).fetchone()[0], 1)

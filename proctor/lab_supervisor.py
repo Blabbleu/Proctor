@@ -482,8 +482,9 @@ class LabSupervisor(Supervisor):
             if present and self.side_ledger.execute("SELECT 1 FROM " + table + " WHERE job=?", (job["id"],)).fetchone() and not enabled:
                 raise Blocked("blocked_environment", "pinned lab check not enabled")
 
-    def _joined_check_binding(self, job, project, commit):
-        gate = self._joined_gate
+    def _joined_check_binding(self, job, project, commit, gate=None):
+        if gate is None:
+            gate = self._joined_gate
         rows = self.side_ledger.execute("SELECT binding FROM lab_joined_checks WHERE job=?", (job["id"],)).fetchall()
         if len(rows) != 1:
             raise ValueError("missing joined check pin")
@@ -537,6 +538,64 @@ class LabSupervisor(Supervisor):
                 or tuple(attempt[:6]) != (job["id"], pin["seq"], pin["round"], stage, "ok", 0) or attempt[6] is None):
             raise ValueError("joined attempt changed")
         return {key: pin[key] for key in ("job", "attempt", "stage", "candidate", "launch_id")}
+
+    def verify_joined_result(self, gate, trusted_launch):
+        """Read-only offline proof of a sealed result against a trusted launch.
+
+        The caller must retain the launch independently, reopen both ledgers,
+        reconstruct the sibling gate, and exclude concurrent writers. This is
+        not an authorization to publish or a defense against ledger writers.
+        """
+        try:
+            keys = ('job', 'attempt', 'stage', 'candidate', 'launch_id')
+            if not isinstance(trusted_launch, dict) or set(trusted_launch) != set(keys):
+                raise ValueError('trusted launch identity required')
+            jid, stage, commit = (trusted_launch[k] for k in ('job', 'stage', 'candidate'))
+            if not all(isinstance(trusted_launch[k], str) for k in keys):
+                raise ValueError('invalid trusted launch identity')
+            job = db.job(self.conn, jid)
+            project = self.project_loader(job['project'])
+            binding = self._joined_check_binding(job, project, commit, gate)
+            launches = self.side_ledger.execute('SELECT binding FROM lab_joined_launches WHERE job=?', (jid,)).fetchall()
+            results = self.side_ledger.execute('SELECT binding FROM lab_joined_results WHERE job=?', (jid,)).fetchall()
+            if len(launches) != 1 or len(results) != 1:
+                raise ValueError('missing or ambiguous joined evidence')
+            pin = self._join_load(launches[0][0])
+            if ({k: pin[k] for k in keys} != trusted_launch or pin['binding'] != binding
+                    or jid in gate._join_evidence_jobs or job['state'] != 'publishing'
+                    or job['step'] != 'publish' or job['phase_container'] is not None
+                    or job['base_commit'] != pin['base'] or job['image'] != pin['image']
+                    or job['idem_key'] != pin['idem_key']
+                    or type(pin['seq']) is not int or type(pin['round']) is not int
+                    or pin['attempt'] != jid + '-a' + str(pin['seq'])
+                    or not re.fullmatch(r'[0-9a-f]{64}', pin['launch_id'])
+                    or stage != 'validate-r' + str(pin['round'])
+                    or job['round'] != pin['round'] or job['attempt_seq'] != pin['seq']
+                    or job['current_attempt'] != pin['attempt']):
+                raise ValueError('joined launch identity changed')
+            attempts = self.conn.execute(
+                "SELECT id,job_id,seq,round,kind,status,exit_code,ended_at FROM attempts "
+                "WHERE job_id=? AND kind LIKE 'validate-%'", (jid,)).fetchall()
+            if (len(attempts) != 1 or tuple(attempts[0][:7]) !=
+                    (pin['attempt'], jid, pin['seq'], pin['round'], stage, 'ok', 0)
+                    or attempts[0][7] is None):
+                raise ValueError('joined attempt missing or unsuccessful')
+            rows = self.conn.execute(
+                "SELECT * FROM checks WHERE job_id=? AND stage LIKE 'validate-%' ORDER BY id", (jid,)).fetchall()
+            expected = [(c['name'], c['command'], int(c.get('required', True)), commit, 0, 'pass')
+                        for c in project['checks']]
+            actual = self.conn.execute(
+                'SELECT name,command,required,commit_sha,exit_code,status FROM checks '
+                'WHERE job_id=? AND stage=? ORDER BY id', (jid, stage)).fetchall()
+            if (not expected or len(rows) != len(expected)
+                    or [tuple(row) for row in actual] != expected
+                    or results[0][0] != self._join_json(
+                        {'launch': trusted_launch, 'checks': [list(row) for row in rows]})):
+                raise ValueError('joined result differs from checks or launch')
+            return True
+        except (AttributeError, KeyError, IndexError, TypeError, ValueError, OSError,
+                UnicodeError, sqlite3.Error, subprocess.SubprocessError) as exc:
+            raise Blocked('blocked_environment', 'joined result invalid or stale') from exc
 
     def step_container(self, job, project):
         self._guard_pinned_check(job, "validate-r" + str(job["round"]) if job["step"] == "validate" else "")
