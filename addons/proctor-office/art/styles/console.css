@@ -62,3 +62,20 @@
 .pc-workflows{min-width:0;overflow-wrap:anywhere}.pc-workflows .pc-actions{justify-content:space-between;flex-wrap:wrap}.pc-workflow,.pc-demo{margin:14px 0;padding:18px}.pc-workflow-node{border-top:1px solid var(--line);padding:14px 0}.pc-workflow-node p{margin:6px 0}.pc-workflows dialog{box-sizing:border-box;max-width:min(520px,calc(100vw - 32px));color:var(--ink);background:var(--card,var(--sheet));overflow-wrap:anywhere}.pc-workflows dialog::backdrop{background:#0009}
 
 .pc-loading{min-height:200px;padding:20px;border:1px solid var(--line);border-radius:10px;color:var(--soft);background:var(--card,var(--sheet))}.pc-loading i{display:block;height:20px;margin:14px 0;background:var(--line);border-radius:4px;opacity:.45}.pc-loading i:nth-child(2){width:75%}.pc-loading i:nth-child(3){width:45%}.pc-stale{display:inline-block;color:var(--ink);border:1px solid var(--line);border-radius:99px;padding:3px 8px}.pc-tab-content{display:inline-flex;align-items:center;gap:7px}.pc-tab-count{border-radius:99px;background:var(--tint);padding:1px 6px;font-size:11px;font-variant-numeric:tabular-nums}
+
+/* The local entrance is separate from the connected workspace tabs. */
+.po-onboarding { height:100%; min-height:0; display:flex; flex-direction:column; }
+.po-onboarding > .po { flex:1; min-height:0; height:auto; }
+.po-entrance,.po-local { color:var(--ink, var(--foreground, #e8e8e4)); background:var(--ground, var(--background, #191b1e)); padding:12px 18px; }
+.po-entrance { border-bottom:1px solid var(--line, var(--ui-stroke-secondary, #50534f)); flex:none; }
+.po-entrance summary { cursor:pointer; font-weight:600; }
+.po-entrance-actions { display:flex; flex-wrap:wrap; gap:8px; }
+.po-entrance-actions button { font:inherit; color:inherit; background:var(--sheet, var(--card, #25282b)); border:1px solid var(--line, #50534f); border-radius:4px; padding:7px 10px; cursor:pointer; }
+.po-entrance-actions button[aria-pressed="true"] { outline:2px solid var(--acc, var(--ui-accent, #d9af6e)); outline-offset:1px; }
+.po-local { min-height:0; flex:1; overflow:auto; overflow-wrap:anywhere; }
+.po-local-counts { display:flex; flex-wrap:wrap; gap:24px; text-transform:capitalize; }
+.po-local-counts > div { min-width:0; max-width:100%; }
+.po-local-counts dd { margin:0; font-size:1.4em; font-weight:600; overflow-wrap:anywhere; text-transform:none; }
+.po-file-label { display:inline-block; position:relative; cursor:pointer; border:1px solid var(--line, var(--ui-stroke-secondary, #50534f)); border-radius:4px; padding:8px; }
+.po-file { position:absolute; width:1px; height:1px; opacity:0; overflow:hidden; }
+.po-file-label:focus-within { outline:2px solid var(--acc, var(--ui-accent, #d9af6e)); }
