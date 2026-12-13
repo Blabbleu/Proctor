@@ -42,6 +42,7 @@ class CandidateDocker(previous.WorkerDocker):
         self.ids = ids
         self.invocations = []
         self.fail_phases = set()
+        self.hold_phases = set()
         self.rsync = os.environ.get("PROCTOR_PAIR_TEST_RSYNC")
         if self.rsync:
             binary = Path(self.rsync)
@@ -123,6 +124,8 @@ class CandidateDocker(previous.WorkerDocker):
                 runner, procenv, work = self.translated_runner(mounts, env, cid)
                 if phase in self.fail_phases:
                     (Path(procenv['HOME']) / 'fail-check').write_text('fixture')
+                if phase in self.hold_phases:
+                    (Path(procenv['HOME']) / 'hold-check').write_text('fixture')
                 child = subprocess.Popen(["/bin/bash", str(runner), "checks"], env=procenv, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
                 self.children[cid] = child
                 self.starts.append(cid)
@@ -180,6 +183,7 @@ class PairCandidateExecutionTests(unittest.TestCase):
             self.assertEqual(json.loads(inp.read_text()), {'prepare': project['prepare'], 'checks': project['checks']})
             out = runner.jdir(jid) / 'out' / stage
             report = json.loads((out / 'checks.json').read_text())
+            self.assertNotIn('lab_launch', report)  # ordinary lab checks remain unchanged
             if fail:
                 with self.assertRaises(Blocked):
                     runner.step_container(db.job(self.conn, jid), project)
@@ -195,7 +199,7 @@ class PairCandidateExecutionTests(unittest.TestCase):
             adapter.fail_phases.discard(stage)
 
     def test_two_candidates_are_frozen_and_validated(self):
-        self.project_file.write_text(self.project_file.read_text() + "\n[[checks]]\nname = \"clean\"\ncommand = \"git diff --quiet && git diff --cached --quiet && test -f left.txt && test -f right.txt && test ! -e $HOME/fail-check\"\nrequired = true\n")
+        self.project_file.write_text(self.project_file.read_text() + "\n[[checks]]\nname = \"clean\"\ncommand = \"if [ -e $HOME/hold-check ]; then touch $HOME/check-ready; while [ ! -e $HOME/release-check ]; do sleep 0.02; done; fi; git diff --quiet && git diff --cached --quiet && test -f left.txt && test -f right.txt && test ! -e $HOME/fail-check\"\nrequired = true\n")
         project = common.load_project("example")
         self.runner = self.make_runner(PairProof(self.definition, project, self.base, self.ids))
         self.runner.enable_sibling_join_evidence(self.ids)
@@ -213,6 +217,7 @@ class PairCandidateExecutionTests(unittest.TestCase):
             for jid in self.ids:
                 baseline = self.conn.execute("SELECT commit_sha,exit_code,status,required FROM checks WHERE job_id=? AND stage=?", (jid, "baseline")).fetchall()
                 self.assertEqual([tuple(c) for c in baseline], [(self.base, 0, "pass", 1)])
+                self.assertNotIn('lab_launch', json.loads((self.runner.jdir(jid) / 'out/baseline/checks.json').read_text()))
             workers = adapter.starts[2:]
             self.assertEqual(len(workers), 2)
             deadline = time.monotonic() + 10
@@ -229,6 +234,7 @@ class PairCandidateExecutionTests(unittest.TestCase):
                 self.assertEqual((work / (role + ".txt")).read_bytes(), (role + "-changed").encode())
                 status = subprocess.check_output(["git", "-C", str(work), "status", "--porcelain", "--untracked-files=all"], text=True).splitlines()
                 self.assertEqual(status, [" M " + role + ".txt"])
+            adapter.hold_phases.add('validate-r0')
             for cid in workers:
                 adapter.children[cid].stdin.write(b"release\n")
                 adapter.children[cid].stdin.flush()
@@ -238,9 +244,186 @@ class PairCandidateExecutionTests(unittest.TestCase):
             self.assertTrue(all(row["candidate_commit"] for row in rows), [(row["step"], db.meta(row)) for row in rows])
             self.assertEqual([row["step"] for row in rows], ["validate", "validate"])
             self.assertNotEqual(rows[0]["candidate_commit"], rows[1]["candidate_commit"])
-            for cid in adapter.starts[4:]:
-                self.assertEqual(adapter.children[cid].wait(timeout=10), 0)
+            validators = adapter.starts[4:]
+            self.assertEqual(len(validators), 2)
+            homes = [Path(self.tmp.name) / ('transport-' + cid) for cid in validators]
+            # Release barriers even on assertion failure, then let adapter.close
+            # reap the translated processes and their shell children.
+            def release_validators():
+                for home in homes:
+                    (home / 'release-check').touch()
+                for cid in validators:
+                    try:
+                        adapter.children[cid].wait(timeout=10)
+                    except subprocess.TimeoutExpired:
+                        pass
+            self.addCleanup(release_validators)
+            deadline = time.monotonic() + 10
+            while not all((home / 'check-ready').exists() for home in homes) and time.monotonic() < deadline:
+                time.sleep(0.02)
+            self.assertTrue(all((home / 'check-ready').exists() for home in homes))
+            self.assertTrue(all(adapter.children[cid].poll() is None for cid in validators))
+            self.conn.close()
+            self.side.close()
+            self.conn = sqlite3.connect(self.state / 'db/proctor.db', isolation_level=None)
+            self.conn.row_factory = sqlite3.Row
+            self.side = sqlite3.connect(Path(self.tmp.name) / 'side.sqlite', isolation_level=None)
+            self.addCleanup(self.conn.close)
+            self.addCleanup(self.side.close)
+            self.runner = self.make_runner(PairProof(self.definition, project, self.base, self.ids))
+            self.runner.enable_sibling_join_evidence(self.ids)
+            adapter.unknown.add(validators[0])
             self.runner.tick()
+            self.assertIn('observation pending', db.job(self.conn, self.ids[0])['reason'])
+            self.assertEqual(len(adapter.starts), 6)
+            self.assertEqual(self.conn.execute("SELECT count(*) FROM checks WHERE stage='validate-r0'").fetchone()[0], 0)
+            self.assertEqual(db.job(self.conn, 'j-third')['state'], 'queued')
+            adapter.unknown.clear()
+            self.runner.tick()
+            self.assertTrue(all(adapter.children[cid].poll() is None for cid in validators))
+            self.assertEqual(len(adapter.starts), 6)
+            self.assertEqual(self.conn.execute("SELECT count(*) FROM checks WHERE stage='validate-r0'").fetchone()[0], 0)
+            for home in homes:
+                (home / 'release-check').touch()
+            for cid in validators:
+                self.assertEqual(adapter.children[cid].wait(timeout=10), 0)
+            adapter.hold_phases.clear()
+
+            # Probe real raw runner output at the pre-persistence boundary.
+            originals = {jid: (self.runner.jdir(jid) / 'out/validate-r0/checks.json').read_bytes()
+                         for jid in self.ids}
+            # Launch the same job/phase/SHA again in copied fixture ledgers
+            # and a separate output tree. This is a distinct real supervisor
+            # attempt and translated check, not a manufactured report.
+            jid = self.ids[0]
+            alt_root = Path(self.tmp.name) / 'same-sha-replay'
+            alt_root.mkdir(mode=0o700)
+            shutil.copytree(self.runner.jdir(jid), alt_root / jid)
+            replay_adapter = CandidateDocker(alt_root, {jid: db.meta(db.job(self.conn, jid))['role']})
+            self.addCleanup(replay_adapter.close)
+            with closing(sqlite3.connect(':memory:', isolation_level=None)) as replay_db, closing(sqlite3.connect(':memory:', isolation_level=None)) as replay_side:
+                self.conn.backup(replay_db)
+                self.side.backup(replay_side)
+                replay_db.row_factory = sqlite3.Row
+                for name, in replay_side.execute("SELECT name FROM sqlite_master WHERE type='trigger' AND tbl_name='lab_join_launches'").fetchall():
+                    replay_side.execute('DROP TRIGGER ' + name)
+                replay_side.execute('DELETE FROM lab_join_launches WHERE job=?', (jid,))
+                replay_db.execute('UPDATE jobs SET phase_container=NULL WHERE id=?', (jid,))
+                shadow = copy.copy(self.runner)
+                shadow.conn, shadow.side_ledger = replay_db, replay_side
+                shadow.jdir = lambda job_id: alt_root / job_id
+                candidate = db.job(replay_db, jid)['candidate_commit']
+                with mock.patch('proctor.supervisor.docker', side_effect=replay_adapter):
+                    shadow.launch_checks(db.job(replay_db, jid), project, 'validate-r0', candidate)
+                    self.assertEqual(len(replay_adapter.starts), 1)
+                    replay_cid = replay_adapter.starts[0]
+                    self.assertEqual(replay_adapter.children[replay_cid].wait(timeout=10), 0)
+                    replay_path = shadow.jdir(jid) / 'out/validate-r0/checks.json'
+                    same_sha_replay = replay_path.read_bytes()
+                    shadow.step_container(db.job(replay_db, jid), project)
+                    self.assertEqual(replay_db.execute("SELECT count(*) FROM checks WHERE job_id=? AND stage='validate-r0'", (jid,)).fetchone()[0], 1)
+                replay = json.loads(same_sha_replay)
+                original = json.loads(originals[jid])
+                self.assertEqual(replay['commit'], original['commit'])
+                self.assertEqual(replay['lab_launch']['candidate'], original['lab_launch']['candidate'])
+                self.assertNotEqual(replay['lab_launch']['attempt'], original['lab_launch']['attempt'])
+                self.assertNotEqual(replay['lab_launch']['launch_id'], original['lab_launch']['launch_id'])
+            collect = self.runner.collect_checks
+            probed = []
+            def probe(job, stage, commit):
+                if stage != 'validate-r0':
+                    return collect(job, stage, commit)
+                path = self.runner.jdir(job['id']) / 'out' / stage / 'checks.json'
+                raw = originals[job['id']]
+                report = json.loads(raw)
+                pin = json.loads(self.side.execute('SELECT binding FROM lab_join_launches WHERE job=?', (job['id'],)).fetchone()[0])
+                identity = report['lab_launch']
+                self.assertEqual(identity, {k: pin[k] for k in ('job', 'attempt', 'stage', 'candidate', 'launch_id')})
+                other = next(j for j in self.ids if j != job['id'])
+                variants = [originals[other]]  # unmodified sibling report replay
+                if job['id'] == jid:
+                    variants.append(same_sha_replay)  # unmodified same-SHA attempt replay
+                for key in identity:
+                    changed = copy.deepcopy(report)
+                    changed['lab_launch'][key] = 'wrong'
+                    variants.append(json.dumps(changed).encode())
+                extra = copy.deepcopy(report)
+                extra['lab_launch']['unexpected'] = 'value'
+                variants.append(json.dumps(extra).encode())
+                for value in (None, [], {}, 'bad'):
+                    changed = copy.deepcopy(report)
+                    changed['lab_launch'] = value
+                    variants.append(json.dumps(changed).encode())
+                changed = copy.deepcopy(report)
+                del changed['lab_launch']
+                variants.append(json.dumps(changed).encode())
+                duplicate_outer = raw.replace(b'{', b'{"lab_launch":{},', 1)
+                duplicate_inner = raw.replace(b'"lab_launch": {', b'"lab_launch": {"job":"forged",', 1)
+                self.assertNotEqual(duplicate_outer, raw)
+                self.assertNotEqual(duplicate_inner, raw)
+                variants.extend((duplicate_outer, duplicate_inner))
+                try:
+                    for bad in variants:
+                        path.write_bytes(bad)
+                        from proctor import lab_supervisor
+                        with mock.patch.object(lab_supervisor, 'read_regular_bytes', wraps=lab_supervisor.read_regular_bytes) as reads:
+                            with self.assertRaises(Blocked):
+                                collect(job, stage, commit)
+                        self.assertEqual([call.args[0] for call in reads.call_args_list], [path])
+                        self.assertEqual(self.conn.execute('SELECT count(*) FROM checks WHERE job_id=? AND stage=?', (job['id'], stage)).fetchone()[0], 0)
+                        self.assertEqual(self.side.execute('SELECT count(*) FROM lab_join_results WHERE job=?', (job['id'],)).fetchone()[0], 0)
+                        self.assertFalse((self.runner.jdir(job['id']) / 'artifacts/checks' / stage).exists())
+                finally:
+                    path.write_bytes(raw)
+                # Matching report bytes are insufficient when the trusted
+                # launch or authoritative attempt has changed.
+                with closing(sqlite3.connect(':memory:', isolation_level=None)) as trial, closing(sqlite3.connect(':memory:', isolation_level=None)) as trial_side:
+                    trial.deserialize(self.conn.serialize())
+                    trial_side.deserialize(self.side.serialize())
+                    trial.row_factory = sqlite3.Row
+                    shadow = copy.copy(self.runner)
+                    shadow.conn, shadow.side_ledger = trial, trial_side
+                    for name, in trial_side.execute("SELECT name FROM sqlite_master WHERE type='trigger' AND tbl_name='lab_join_launches'").fetchall():
+                        trial_side.execute('DROP TRIGGER ' + name)
+                    changes = (
+                        ('UPDATE jobs SET idem_key=? WHERE id=?', ('forged', job['id'])),
+                        ('UPDATE jobs SET meta=? WHERE id=?', (json.dumps({**db.meta(job), 'role': 'forged'}), job['id'])),
+                        ('UPDATE jobs SET current_attempt=? WHERE id=?', ('forged', job['id'])),
+                        ('UPDATE jobs SET attempt_seq=attempt_seq+1 WHERE id=?', (job['id'],)),
+                        ('UPDATE jobs SET candidate_commit=? WHERE id=?', ('f' * 40, job['id'])),
+                        ('UPDATE jobs SET round=round+1 WHERE id=?', (job['id'],)),
+                        ('UPDATE jobs SET cancel_requested=1 WHERE id=?', (job['id'],)),
+                        ('UPDATE jobs SET phase_container=? WHERE id=?', ('still-running', job['id'])),
+                        ('UPDATE attempts SET kind=? WHERE id=?', ('worker-r0', pin['attempt'])),
+                        ('UPDATE attempts SET status=? WHERE id=?', ('lost', pin['attempt'])),
+                        ('UPDATE attempts SET exit_code=1 WHERE id=?', (pin['attempt'],)),
+                        ('UPDATE attempts SET ended_at=NULL WHERE id=?', (pin['attempt'],)),
+                    )
+                    for sql, args in changes:
+                        with self.subTest(launch_drift=sql), rollback_savepoint(trial):
+                            trial.execute(sql, args)
+                            with mock.patch.object(shadow, 'mkdir', side_effect=AssertionError('unexpected persistence')):
+                                with self.assertRaises(Blocked):
+                                    LabSupervisor.collect_checks(shadow, db.job(trial, job['id']), stage, commit)
+                            self.assertEqual(trial.execute('SELECT count(*) FROM checks WHERE job_id=? AND stage=?', (job['id'], stage)).fetchone()[0], 0)
+                    for field in ('job', 'idem_key', 'role', 'base', 'attempt', 'stage', 'candidate', 'launch_id', 'policy'):
+                        with self.subTest(pin_drift=field), rollback_savepoint(trial_side):
+                            altered = copy.deepcopy(pin)
+                            altered[field] = 'wrong'
+                            trial_side.execute('UPDATE lab_join_launches SET binding=? WHERE job=?', (json.dumps(altered), job['id']))
+                            with mock.patch.object(shadow, 'mkdir', side_effect=AssertionError('unexpected persistence')):
+                                with self.assertRaises(Blocked):
+                                    LabSupervisor.collect_checks(shadow, db.job(trial, job['id']), stage, commit)
+                            self.assertEqual(trial.execute('SELECT count(*) FROM checks WHERE job_id=? AND stage=?', (job['id'], stage)).fetchone()[0], 0)
+                    with rollback_savepoint(trial_side):
+                        trial_side.execute('DELETE FROM lab_join_launches WHERE job=?', (job['id'],))
+                        with self.assertRaises(Blocked):
+                            LabSupervisor.collect_checks(shadow, db.job(trial, job['id']), stage, commit)
+                probed.append(job['id'])
+                return collect(job, stage, commit)
+            with mock.patch.object(self.runner, 'collect_checks', side_effect=probe):
+                self.runner.tick()
+            self.assertCountEqual(probed, self.ids)
             rows = [db.job(self.conn, jid) for jid in self.ids]
             self.assertEqual([(r["state"], r["step"]) for r in rows], [("publishing", "publish"), ("publishing", "publish")])
             self.assertEqual(len(adapter.starts), 6)
@@ -284,6 +467,32 @@ class PairCandidateExecutionTests(unittest.TestCase):
             # Bind each successful validation to its original launch policy and
             # current private ref, before computing the synthetic merge.
             self.runner.verify_sibling_join_evidence(self.ids)
+            # Pre-upgrade or malformed pins must not be grandfathered into
+            # the join gate as if their reports had been launch-bound.
+            with closing(sqlite3.connect(':memory:', isolation_level=None)) as old_side:
+                self.side.backup(old_side)
+                shadow = copy.copy(self.runner)
+                shadow.side_ledger = old_side
+                for name, in old_side.execute("SELECT name FROM sqlite_master WHERE type='trigger' AND tbl_name='lab_join_launches'").fetchall():
+                    old_side.execute('DROP TRIGGER ' + name)
+                for nonce in (None, '', 'bad', 7):
+                    with self.subTest(old_launch_id=nonce), rollback_savepoint(old_side):
+                        jid = self.ids[0]
+                        pin = json.loads(old_side.execute('SELECT binding FROM lab_join_launches WHERE job=?', (jid,)).fetchone()[0])
+                        if nonce is None:
+                            del pin['launch_id']
+                        else:
+                            pin['launch_id'] = nonce
+                        old_side.execute('UPDATE lab_join_launches SET binding=? WHERE job=?', (json.dumps(pin), jid))
+                        with self.assertRaises(Blocked):
+                            shadow.verify_sibling_join_evidence(self.ids)
+                with rollback_savepoint(old_side):
+                    jid = self.ids[0]
+                    raw_pin = old_side.execute('SELECT binding FROM lab_join_launches WHERE job=?', (jid,)).fetchone()[0]
+                    old_side.execute('UPDATE lab_join_launches SET binding=? WHERE job=?',
+                                     (raw_pin.replace('{', '{"job":"forged",', 1), jid))
+                    with self.assertRaises(Blocked):
+                        shadow.verify_sibling_join_evidence(self.ids)
             verified_args = (by_role["left"]["id"], by_role["right"]["id"], str(repo),
                              "refs/heads/left", "refs/heads/right", "refs/proctor/lab/combined")
             # Corrupt only a copy of otherwise immutable admission evidence.

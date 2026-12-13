@@ -11,6 +11,7 @@ import subprocess
 import math
 import os
 import re
+import secrets
 import sqlite3
 from types import MappingProxyType
 
@@ -141,6 +142,19 @@ class LabSupervisor(Supervisor):
     def _join_json(value):
         return json.dumps(value, sort_keys=True, separators=(',', ':'))
 
+    @staticmethod
+    def _join_load(raw):
+        def unique(pairs):
+            result = {}
+            for key, value in pairs:
+                if key in result:
+                    raise ValueError('duplicate launch pin key')
+                result[key] = value
+            return result
+        def nonfinite(_):
+            raise ValueError('nonfinite launch pin value')
+        return json.loads(raw, object_pairs_hook=unique, parse_constant=nonfinite)
+
     def _join_pair_policy(self, project):
         from proctor.pair_proof import PairProof
         proof = getattr(self, 'verify_pair', None)
@@ -212,7 +226,8 @@ class LabSupervisor(Supervisor):
                        'role': db.meta(current).get('role'), 'base': current['base_commit'],
                        'candidate': commit, 'round': current['round'], 'stage': stage,
                        'attempt': f"{job['id']}-a{current['attempt_seq'] + 1}",
-                       'seq': current['attempt_seq'] + 1, 'policy': policy}
+                       'seq': current['attempt_seq'] + 1, 'policy': policy,
+                       'launch_id': secrets.token_hex(32)}
             self.side_ledger.execute('INSERT INTO lab_join_launches(job,binding) VALUES (?,?)',
                                      (job['id'], self._join_json(binding)))
         except (KeyError, IndexError, TypeError, ValueError, sqlite3.Error) as exc:
@@ -224,7 +239,7 @@ class LabSupervisor(Supervisor):
                                                (job['id'],)).fetchall()
             if len(records) != 1:
                 raise ValueError('missing launch pin')
-            pin = json.loads(records[0][0])
+            pin = self._join_load(records[0][0])
             current = db.job(self.conn, job['id'])
             attempt = self.conn.execute('SELECT status,exit_code,ended_at FROM attempts WHERE id=? AND job_id=?',
                                         (pin['attempt'], job['id'])).fetchone()
@@ -257,11 +272,13 @@ class LabSupervisor(Supervisor):
             if len(records) != 2 or {r[0] for r in records} != set(jobs):
                 raise ValueError('incomplete pair launches')
             for jid, raw in records:
-                pin = json.loads(raw)
+                pin = self._join_load(raw)
                 row = db.job(self.conn, jid)
                 project = self.project_loader(row['project'])
                 self._identity(row, project)
                 if (pin['job'] != jid or pin['idem_key'] != row['idem_key']
+                        or not isinstance(pin['launch_id'], str)
+                        or not re.fullmatch(r'[0-9a-f]{64}', pin['launch_id'])
                         or pin['role'] != db.meta(row).get('role')
                         or pin['policy'] != self._join_pair_policy(project)
                         or row['harness'] != 'mock' or row['cancel_requested']
@@ -326,7 +343,7 @@ class LabSupervisor(Supervisor):
             pins = {}
             for jid in (left_job, right_job):
                 row = db.job(self.conn, jid)
-                pin = json.loads(self.side_ledger.execute(
+                pin = self._join_load(self.side_ledger.execute(
                     'SELECT binding FROM lab_join_launches WHERE job=?', (jid,)).fetchone()[0])
                 node = nodes[row['idem_key']]
                 if pin['role'] != node['role'] or db.meta(row).get('role') != node['role']:
@@ -347,6 +364,58 @@ class LabSupervisor(Supervisor):
         if job['id'] in getattr(self, '_join_evidence_jobs', ()) and stage.startswith('validate-'):
             self._pin_sibling_launch(job, project, stage, commit)
         return super().launch_checks(job, project, stage, commit)
+
+    def launch(self, job, project, phase, mode, mounts, env, **kwargs):
+        # The opt-in lab pin is a correlation value, not a secret or proof that
+        # an untrusted runner actually performed the checks.
+        if (job['id'] in getattr(self, '_join_evidence_jobs', ())
+                and mode == 'checks' and phase.startswith('validate-')):
+            try:
+                rows = self.side_ledger.execute(
+                    'SELECT binding FROM lab_join_launches WHERE job=?', (job['id'],)).fetchall()
+                if len(rows) != 1:
+                    raise ValueError('missing launch pin')
+                pin = self._join_load(rows[0][0])
+                if (pin['job'] != job['id'] or pin['stage'] != phase
+                        or pin['candidate'] != env['PROCTOR_COMMIT']
+                        or pin['attempt'] != f"{job['id']}-a{job['attempt_seq'] + 1}"
+                        or not re.fullmatch(r'[0-9a-f]{64}', pin['launch_id'])):
+                    raise ValueError('launch pin changed')
+                identity = {k: pin[k] for k in ('job', 'attempt', 'stage', 'candidate', 'launch_id')}
+                env = {**env, 'PROCTOR_LAB_CHECK_LAUNCH': self._join_json(identity)}
+            except (KeyError, TypeError, ValueError, sqlite3.Error) as exc:
+                raise Blocked('blocked_environment', 'sibling check launch identity invalid') from exc
+        return super().launch(job, project, phase, mode, mounts, env, **kwargs)
+
+    def _sibling_report_binding(self, job, stage, commit, project):
+        # Derive the expected identity only from the supervisor's immutable
+        # launch pin and authoritative ledger, never from the report itself.
+        rows = self.side_ledger.execute(
+            'SELECT binding FROM lab_join_launches WHERE job=?', (job['id'],)).fetchall()
+        if len(rows) != 1:
+            raise ValueError('missing launch pin')
+        pin = self._join_load(rows[0][0])
+        current = db.job(self.conn, job['id'])
+        self._identity(current, project)
+        attempt = self.conn.execute(
+            'SELECT job_id,seq,round,kind,status,exit_code,ended_at FROM attempts WHERE id=?',
+            (pin['attempt'],)).fetchone()
+        if (pin['job'] != job['id'] or pin['stage'] != stage or pin['candidate'] != commit
+                or pin['idem_key'] != current['idem_key'] or pin['role'] != db.meta(current).get('role')
+                or pin['base'] != current['base_commit'] or current['harness'] != 'mock'
+                or type(pin['seq']) is not int or type(pin['round']) is not int
+                or not isinstance(pin['launch_id'], str)
+                or not re.fullmatch(r'[0-9a-f]{64}', pin['launch_id'])
+                or current['candidate_commit'] != commit or current['current_attempt'] != pin['attempt']
+                or current['attempt_seq'] != pin['seq'] or current['round'] != pin['round']
+                or current['cancel_requested'] or current['phase_container'] is not None
+                or pin['attempt'] != f"{job['id']}-a{pin['seq']}"
+                or stage != f"validate-r{pin['round']}"
+                or attempt is None or tuple(attempt[:6]) !=
+                   (job['id'], pin['seq'], pin['round'], stage, 'ok', 0)
+                or attempt[6] is None or self._join_pair_policy(project) != pin['policy']):
+            raise ValueError('launch state changed')
+        return {k: pin[k] for k in ('job', 'attempt', 'stage', 'candidate', 'launch_id')}
 
     def collect_checks(self, job, stage, commit):
         """Validate the entire lab report and trusted log inventory before writes.
@@ -383,6 +452,10 @@ class LabSupervisor(Supervisor):
             report = json.loads(read_regular_bytes(out / 'checks.json', 2_000_000).decode('utf-8'),
                                 object_pairs_hook=unique_pairs,
                                 parse_constant=lambda _: (_ for _ in ()).throw(ValueError('nonfinite JSON')))
+            if job['id'] in getattr(self, '_join_evidence_jobs', ()) and stage.startswith('validate-'):
+                expected = self._sibling_report_binding(job, stage, commit, project)
+                if not isinstance(report, dict) or report.get('lab_launch') != expected:
+                    raise ValueError('report launch identity differs from trusted pin')
             if (not isinstance(report, dict) or report.get('commit') != commit
                     or report.get('prepare_ok') is not True
                     or not isinstance(report.get('prepare'), list)
@@ -414,7 +487,7 @@ class LabSupervisor(Supervisor):
                 read_regular_bytes(out / 'logs' / f'prepare-{index}.log', 1_000_000, tail=True)
             logs = [read_regular_bytes(out / 'logs' / (name + '.log'), 1_000_000, tail=True)
                     .decode('utf-8', 'replace') for name in names]
-        except (OSError, ValueError, TypeError, KeyError, UnicodeError, OverflowError) as exc:
+        except (OSError, ValueError, TypeError, KeyError, IndexError, UnicodeError, OverflowError, sqlite3.Error) as exc:
             raise Blocked('blocked_environment', 'lab check evidence invalid or incomplete') from exc
 
         art = self.mkdir(self.jdir(job['id']) / 'artifacts' / 'checks' / stage)
