@@ -1,0 +1,233 @@
+"""Offline candidate lifecycle; Docker is replaced, runner programs are not.
+
+Requires git, bash and Python; not a container-isolation test.
+"""
+import json
+import os
+import hashlib
+import re
+import subprocess
+import time
+import unittest
+from pathlib import Path
+from unittest import mock
+
+import test_pair_worker_execution as previous
+from proctor import common, db, lab_join
+from proctor.pair_proof import PairProof
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+class CandidateDocker(previous.WorkerDocker):
+    def __init__(self, root, ids):
+        super().__init__()
+        self.root = root
+        self.ids = ids
+        self.invocations = []
+        self.rsync = os.environ.get("PROCTOR_PAIR_TEST_RSYNC")
+        if self.rsync:
+            binary = Path(self.rsync)
+            if not binary.is_absolute() or not binary.is_file() or not os.access(binary, os.X_OK):
+                raise ValueError("explicit rsync must be an absolute executable")
+            if hashlib.sha256(binary.read_bytes()).hexdigest() != "43f5a68c1ecfe295022fd2b413f4388e9b331c0bd708b6b39867d901b22b908d":
+                raise ValueError("unexpected rsync binary")
+
+    @staticmethod
+    def options(spec):
+        mounts = {v[1]: v[0] for v in (spec[i+1].split(":") for i, a in enumerate(spec[:-1]) if a == "-v")}
+        env = dict(spec[i+1].split("=", 1) for i, a in enumerate(spec[:-1]) if a == "-e")
+        labels = dict(spec[i+1].split("=", 1) for i, a in enumerate(spec[:-1]) if a == "--label")
+        return mounts, env, labels
+
+    def translated_runner(self, mounts, env, name):
+        # Translate container mount names into private host paths. Do not alter
+        # the logic of runner/run.sh or runner/checks.py.
+        directory = self.root / ("transport-" + name)
+        directory.mkdir(mode=0o700)
+        work = directory / "check-work"
+        work.mkdir()
+        paths = dict(mounts)
+        paths.setdefault("/work", str(work))
+        paths.setdefault("/job/data", str(directory / "no-data"))
+        paths.setdefault("/job/ro", str(directory / "no-ro"))
+        runner = directory / "run.sh"
+        checks = directory / "checks.py"
+        # Shell translation fails closed on metacharacters, rather than
+        # interpolating arbitrary host paths into the script.
+        for path in [*paths.values(), str(runner), str(checks), str(ROOT)]:
+            if not re.fullmatch(r"/[A-Za-z0-9_./-]+", path):
+                raise ValueError("unsafe translated fixture path")
+        text = (ROOT / "runner/run.sh").read_text()
+        transfer = '  rsync -a --delete --no-specials --no-devices "${excludes[@]}" /w/ "$clean/" || exit 52'
+        if self.rsync:
+            # The binary path is supplied as data, never interpolated into shell.
+            replacement = '  "$PAIR_RSYNC" -a --delete --no-specials --no-devices "${excludes[@]}" /w/ "$clean/" || exit 52'
+        else:
+            # Deliberately narrower than rsync: only the two known fixture files.
+            replacement = '  python3 "$PAIR_TRANSFER" "$PAIR_SOURCE" "$clean" || exit 52'
+            helper = directory / "transfer.py"
+            helper.write_text("import pathlib,shutil,sys\nsrc,dst=map(pathlib.Path,sys.argv[1:])\nfor name in ('left.txt','right.txt'):\n p=src/name\n if not p.is_file() or p.is_symlink(): raise SystemExit(1)\n shutil.copyfile(p,dst/name)\n")
+        if text.count(transfer) != 1:
+            raise AssertionError("runner export command changed")
+        text = text.replace(transfer, replacement)
+        text = text.replace("/opt/proctor/run.sh", str(runner))
+        text = text.replace("/opt/proctor/checks.py", str(checks))
+        text = text.replace("/opt/proctor/gitconfig", str(ROOT / "runner/gitconfig"))
+        pattern = re.compile("|".join(re.escape(x) for x in sorted(paths, key=len, reverse=True)))
+        text = pattern.sub(lambda m: paths[m.group()], text)
+        runner.write_text(text)
+        checks.write_text((ROOT / "runner/checks.py").read_text().replace("cwd=\"/work\"", "cwd=" + repr(paths["/work"])))
+        process_env = {"PATH": "/usr/bin:/bin", "HOME": str(directory), "GIT_CONFIG_NOSYSTEM": "1"}
+        process_env.update({k: v for k, v in env.items() if k != "HOME"})
+        if self.rsync:
+            process_env["PAIR_RSYNC"] = self.rsync
+        else:
+            process_env["PAIR_TRANSFER"] = str(directory / "transfer.py")
+            process_env["PAIR_SOURCE"] = paths.get("/w", "")
+        return runner, process_env, work
+
+    def __call__(self, *args, **kwargs):
+        if args[0] == "run" and args[-1] == "export":
+            mounts, env, labels = self.options(args)
+            assert set(("/w", "/mirror", "/job/in", "/job/out")) <= set(mounts)
+            runner, procenv, work = self.translated_runner(mounts, env, labels["proctor.job"] + "-export")
+            proc = subprocess.run(["/bin/bash", str(runner), "export"], env=procenv, text=True, capture_output=True, timeout=30)
+            self.invocations.append(("export", labels["proctor.job"], env["PROCTOR_BASE"], proc.returncode, mounts))
+            return subprocess.CompletedProcess(args, proc.returncode, proc.stdout, proc.stderr)
+        if args[0] == "start":
+            cid = args[1]
+            spec = self.created[cid]
+            mounts, env, labels = self.options(spec)
+            phase = labels["proctor.phase"]
+            if cid in self.children:
+                raise AssertionError("duplicate start")
+            if phase == "baseline" or phase.startswith("validate-"):
+                runner, procenv, work = self.translated_runner(mounts, env, cid)
+                child = subprocess.Popen(["/bin/bash", str(runner), "checks"], env=procenv, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                self.children[cid] = child
+                self.starts.append(cid)
+                self.invocations.append((phase, labels["proctor.job"], env["PROCTOR_COMMIT"], str(work)))
+                return subprocess.CompletedProcess(args, 0, cid, "")
+            if phase == "worker-r0":
+                out = Path(mounts["/job/out"])
+                role = self.ids[labels["proctor.job"]]
+                # A real, separate, test-only mock child edits exactly one scope.
+                script = 'printf %s "$2-changed" > "$2.txt"; printf %s ready > "$1/ready"; read -r release; printf %s \'{"type":"result","subtype":"mock"}\' > "$1/worker.jsonl"; printf %s \'{"status":"done"}\' > "$1/report.json"'
+                child = subprocess.Popen(["/bin/bash", "-c", script, "worker", str(out), role], cwd=mounts["/work"], env={"PATH": "/usr/bin:/bin"}, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                self.children[cid] = child
+                self.starts.append(cid)
+                return subprocess.CompletedProcess(args, 0, cid, "")
+        return super().__call__(*args, **kwargs)
+
+
+class PairCandidateExecutionTests(unittest.TestCase):
+    setUp = previous.PairWorkerExecutionTests.setUp
+    dispatch = previous.PairWorkerExecutionTests.dispatch
+    make_runner = previous.PairWorkerExecutionTests.make_runner
+
+    def test_two_candidates_are_frozen_and_validated(self):
+        self.project_file.write_text(self.project_file.read_text() + "\n[[checks]]\nname = \"clean\"\ncommand = \"git diff --quiet && git diff --cached --quiet && test -f left.txt && test -f right.txt\"\nrequired = true\n")
+        project = common.load_project("example")
+        self.runner = self.make_runner(PairProof(self.definition, project, self.base, self.ids))
+        self.settings["harness"] = {"claude_binary": "/nonexistent/claude"}
+        self.settings["runner"]["uid"] = 1000
+        adapter = CandidateDocker(Path(self.tmp.name), {jid: db.meta(db.job(self.conn, jid))["role"] for jid in self.ids})
+        self.addCleanup(adapter.close)
+        with mock.patch("grp.getgrnam", side_effect=KeyError("proctor")), mock.patch("proctor.supervisor.proctor_gid", return_value=12345), mock.patch("proctor.supervisor.docker", side_effect=adapter), mock.patch("proctor.supervisor.docker_daemon_id", return_value="offline-daemon"):
+            self.runner.tick()
+            self.dispatch()
+            self.runner.tick()
+            for cid in adapter.starts:
+                self.assertEqual(adapter.children[cid].wait(timeout=10), 0)
+            self.runner.tick()
+            for jid in self.ids:
+                baseline = self.conn.execute("SELECT commit_sha,exit_code,status,required FROM checks WHERE job_id=? AND stage=?", (jid, "baseline")).fetchall()
+                self.assertEqual([tuple(c) for c in baseline], [(self.base, 0, "pass", 1)])
+            workers = adapter.starts[2:]
+            self.assertEqual(len(workers), 2)
+            deadline = time.monotonic() + 10
+            ready = [self.runner.jdir(jid) / "out/worker-r0/ready" for jid in self.ids]
+            while not all(p.exists() for p in ready) and time.monotonic() < deadline:
+                time.sleep(0.02)
+            self.assertTrue(all(p.exists() for p in ready))
+            self.assertEqual(len({adapter.children[c].pid for c in workers}), 2)
+            for jid in self.ids:
+                role = db.meta(db.job(self.conn, jid))["role"]
+                work = self.runner.jdir(jid) / "work"
+                diff = subprocess.check_output(["git", "-C", str(work), "diff", "--name-only"], text=True).splitlines()
+                self.assertEqual(diff, [role + ".txt"])
+                self.assertEqual((work / (role + ".txt")).read_bytes(), (role + "-changed").encode())
+                status = subprocess.check_output(["git", "-C", str(work), "status", "--porcelain", "--untracked-files=all"], text=True).splitlines()
+                self.assertEqual(status, [" M " + role + ".txt"])
+            for cid in workers:
+                adapter.children[cid].stdin.write(b"release\n")
+                adapter.children[cid].stdin.flush()
+                self.assertEqual(adapter.children[cid].wait(timeout=10), 0)
+            self.runner.tick()
+            rows = [db.job(self.conn, jid) for jid in self.ids]
+            self.assertTrue(all(row["candidate_commit"] for row in rows), [(row["step"], db.meta(row)) for row in rows])
+            self.assertEqual([row["step"] for row in rows], ["validate", "validate"])
+            self.assertNotEqual(rows[0]["candidate_commit"], rows[1]["candidate_commit"])
+            for cid in adapter.starts[4:]:
+                self.assertEqual(adapter.children[cid].wait(timeout=10), 0)
+            self.runner.tick()
+            rows = [db.job(self.conn, jid) for jid in self.ids]
+            self.assertEqual([(r["state"], r["step"]) for r in rows], [("publishing", "publish"), ("publishing", "publish")])
+            self.assertEqual(len(adapter.starts), 6)
+            self.assertEqual(len(set(adapter.starts)), 6)
+            validate_runs = [call for call in adapter.invocations if call[0] == "validate-r0"]
+            self.assertEqual(len(validate_runs), 2)
+            self.assertEqual({(v[1], v[2]) for v in validate_runs}, {(r["id"], r["candidate_commit"]) for r in rows})
+            self.assertEqual(db.job(self.conn, "j-third")["state"], "queued")
+            for row in rows:
+                checks = self.conn.execute("SELECT commit_sha,exit_code,status,required FROM checks WHERE job_id=? AND stage=?", (row["id"], "validate-r0")).fetchall()
+                self.assertEqual([tuple(c) for c in checks], [(row["candidate_commit"], 0, "pass", 1)])
+                mirror = self.runner.job_mirror(row)
+                actual = subprocess.check_output(["git", "--git-dir", str(mirror), "rev-parse", "refs/proctor/"+row["id"]+"/r0"], text=True).strip()
+                self.assertEqual(actual, row["candidate_commit"])
+                role = db.meta(row)["role"]
+                other = "right" if role == "left" else "left"
+                for name, expected in ((role, (role + "-changed").encode()), (other, other.encode())):
+                    data = subprocess.check_output(["git", "--git-dir", str(mirror), "show", actual + ":" + name + ".txt"])
+                    self.assertEqual(data, expected)
+                work = next(v[3] for v in validate_runs if v[1] == row["id"])
+                self.assertEqual(subprocess.check_output(["git", "-C", work, "rev-parse", "HEAD"], text=True).strip(), actual)
+                self.assertEqual((Path(work) / (role + ".txt")).read_bytes(), (role + "-changed").encode())
+
+            # Import each exact frozen ref into a separate owner-private bare
+            # repository; do not publish or land on the source branch.
+            repo = Path(self.tmp.name) / "join.git"
+            subprocess.run(["git", "init", "--bare", "-q", str(repo)], check=True)
+            repo.chmod(0o700)
+            def git(*args, input=None, env=None):
+                return subprocess.check_output(["git", "--git-dir", str(repo), *args], input=input, env=env).strip()
+            by_role = {db.meta(r)["role"]: r for r in rows}
+            for role, row in by_role.items():
+                ref = "refs/proctor/" + row["id"] + "/r0"
+                subprocess.run(["git", "--git-dir", str(repo), "fetch", "-q", "--no-tags", str(self.runner.job_mirror(row)), ref + ":refs/heads/" + role], check=True)
+                self.assertEqual(git("rev-parse", "refs/heads/" + role).decode(), row["candidate_commit"])
+            git("update-ref", "refs/heads/main", self.base)
+            left, right = (by_role[r]["candidate_commit"] for r in ("left", "right"))
+            args = (str(repo), self.base, "refs/heads/left", left, ["left.txt"], "refs/heads/right", right, ["right.txt"], "refs/proctor/lab/combined")
+            with self.assertRaises(lab_join.JoinError):
+                lab_join.join(*args[:3], right, *args[4:])
+            result = lab_join.join(*args)
+            self.assertFalse(result["landing_allowed"])
+            self.assertEqual(result["parents"], [left, right])
+            self.assertEqual(result["changed_paths"], {"left": ["left.txt"], "right": ["right.txt"]})
+            joined = result["commit"]
+            self.assertEqual(git("show", "-s", "--format=%P", joined).decode(), left + " " + right)
+            for role in ("left", "right"):
+                self.assertEqual(git("show", joined + ":" + role + ".txt"), (role + "-changed").encode())
+            # Compute the expected combined tree independently from base bytes.
+            index_env = dict(os.environ, GIT_INDEX_FILE=str(Path(self.tmp.name) / "independent-index"))
+            git("read-tree", self.base, env=index_env)
+            for role in ("left", "right"):
+                blob = git("hash-object", "-w", "--stdin", input=(role + "-changed").encode(), env=index_env).decode()
+                git("update-index", "--add", "--cacheinfo", "100644," + blob + "," + role + ".txt", env=index_env)
+            self.assertEqual(git("write-tree", env=index_env).decode(), result["tree"])
+            raw_commit = git("cat-file", "commit", joined) + b"\n"
+            self.assertEqual(git("hash-object", "-t", "commit", "--stdin", input=raw_commit).decode(), joined)
+            self.assertEqual(git("rev-parse", "refs/heads/main").decode(), self.base)
+            self.assertEqual(git("rev-parse", "refs/proctor/lab/combined").decode(), joined)

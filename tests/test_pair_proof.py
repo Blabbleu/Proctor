@@ -96,7 +96,10 @@ class PairProofTests(unittest.TestCase):
             self.addCleanup(p.stop)
         self.conn = sqlite3.connect(self.state / 'db/proctor.db', isolation_level=None)
         self.conn.row_factory = sqlite3.Row
+        # Schema bootstrap is disposable; restore durable mode before admission.
+        self.conn.execute('PRAGMA synchronous=OFF')
         db.init(self.conn)
+        self.conn.execute('PRAGMA synchronous=FULL')
         self.addCleanup(self.conn.close)
         self.project = common.load_project('example')
         self.settings = common.load_settings()
@@ -129,7 +132,9 @@ class PairProofTests(unittest.TestCase):
         self.assertEqual(len(self.ids), 2)
         self.assertEqual([tuple(r) for r in self.conn.execute('SELECT base_branch,base_commit FROM jobs')], [(None, None), (None, None)])
         self.side = sqlite3.connect(root / 'side.sqlite', isolation_level=None)
+        self.side.execute('PRAGMA synchronous=OFF')
         private_git_lab.init_ledger(self.side)
+        self.side.execute('PRAGMA synchronous=FULL')
         self.addCleanup(self.side.close)
         store_root = root / 'private'
         store_root.mkdir(mode=0o700)
