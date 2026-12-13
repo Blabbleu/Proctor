@@ -5,6 +5,7 @@ project loader, and must exclude concurrent writers. This is not a sandbox or
 an authorization to use production sources, broker, services or providers.
 """
 import json
+import contextlib
 import hashlib
 import subprocess
 import math
@@ -158,6 +159,41 @@ class LabSupervisor(Supervisor):
             raise ValueError('launch policy differs from admission')
         return policy
 
+    def _join_admission_evidence(self, project):
+        from proctor import disk_capacity
+        from proctor.pair_proof import PairProof
+        from proctor.running_pair import RunningPairSupervisor
+        from proctor.supervisor import load_settings
+        proof = getattr(self, 'verify_pair', None)
+        try:
+            if (type(proof) is not PairProof or tuple(self.pair) != self._join_evidence_jobs
+                    or not PairProof.verify_environment(proof)
+                    or not PairProof.matches_identities(proof, self.identities, self._join_evidence_jobs)):
+                raise ValueError('pair source, base or identity changed')
+            policy = self._join_json(project)
+            records = self.conn.execute('SELECT binding,requests FROM running_pair_binding').fetchall()
+            if (len(records) != 1
+                    or records[0][0] != RunningPairSupervisor._binding(self, proof)
+                    or disk_capacity.policy(self.settings) is None
+                    or self._join_json(load_settings()) != self._join_json(self.settings)
+                    or self._join_json(self.project_loader(project['id'])) != policy
+                    or policy != proof._project_pin
+                    or not isinstance(project['checks'], list) or not project['checks']):
+                raise ValueError('launch policy differs from admission')
+            requests = json.loads(records[0][1])
+            if (not isinstance(requests, list) or len(requests) != 2
+                    or any(type(r) is not int for r in requests) or len(set(requests)) != 2):
+                raise ValueError('invalid admission requests')
+            # A scheduler tick already holds this read-only proof lock. Independent
+            # join callers must acquire it to recheck durable accounting too.
+            lock = contextlib.nullcontext() if proof.state is not None and proof.store._held else PairProof.locked(proof)
+            with lock:
+                if not RunningPairSupervisor._verified_rows(self, proof, requests):
+                    raise ValueError('admission accounting changed')
+            return policy
+        except Exception as exc:
+            raise ValueError('pair admission evidence invalid or stale') from exc
+
     def _pin_sibling_launch(self, job, project, stage, commit):
         try:
             self._identity(job, project)
@@ -216,6 +252,7 @@ class LabSupervisor(Supervisor):
         try:
             if tuple(jobs) != self._join_evidence_jobs:
                 raise ValueError('pair changed')
+            self._join_admission_evidence(self.project_loader(self.verify_pair.project['id']))
             records = self.side_ledger.execute('SELECT job,binding FROM lab_join_launches').fetchall()
             if len(records) != 2 or {r[0] for r in records} != set(jobs):
                 raise ValueError('incomplete pair launches')

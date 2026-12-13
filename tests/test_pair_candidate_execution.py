@@ -6,7 +6,9 @@ import json
 import os
 import hashlib
 import re
+import shutil
 import copy
+from contextlib import closing, contextmanager
 import sqlite3
 import subprocess
 import time
@@ -21,6 +23,16 @@ from proctor.pair_proof import PairProof
 from proctor.supervisor import Blocked
 
 ROOT = Path(__file__).resolve().parents[1]
+
+
+@contextmanager
+def rollback_savepoint(conn):
+    conn.execute("SAVEPOINT gate_drift")
+    try:
+        yield
+    finally:
+        conn.execute("ROLLBACK TO gate_drift")
+        conn.execute("RELEASE gate_drift")
 
 
 class CandidateDocker(previous.WorkerDocker):
@@ -272,8 +284,71 @@ class PairCandidateExecutionTests(unittest.TestCase):
             # Bind each successful validation to its original launch policy and
             # current private ref, before computing the synthetic merge.
             self.runner.verify_sibling_join_evidence(self.ids)
+            verified_args = (by_role["left"]["id"], by_role["right"]["id"], str(repo),
+                             "refs/heads/left", "refs/heads/right", "refs/proctor/lab/combined")
+            # Corrupt only a copy of otherwise immutable admission evidence.
+            with closing(sqlite3.connect(":memory:", isolation_level=None)) as trial:
+                trial.row_factory = sqlite3.Row
+                self.conn.backup(trial)
+                shadow = copy.copy(self.runner)
+                shadow.conn = trial
+                for name, in trial.execute("SELECT name FROM sqlite_master WHERE type='trigger' AND tbl_name IN ('running_pair_binding','workflow_accounting_receipts')").fetchall():
+                    trial.execute("DROP TRIGGER " + name)
+                original = json.loads(trial.execute("SELECT binding FROM running_pair_binding").fetchone()[0])
+                for scenario in ("source", "identities", "settings_hash", "definition_binding", "disk_policy", "extra", "settings", "fresh_settings", "definition", "accounting", "disk_claim", "requests", "missing_check", "source_inode"):
+                    with self.subTest(gate_drift=scenario), rollback_savepoint(trial):
+                        shadow.settings = copy.deepcopy(self.runner.settings)
+                        shadow.verify_pair = copy.copy(self.runner.verify_pair)
+                        binding = copy.deepcopy(original)
+                        if scenario == "source":
+                            binding["source"][2] += 1
+                        elif scenario == "identities":
+                            binding["identities"][self.ids[0]]["job"] = "wrong"
+                        elif scenario == "settings_hash":
+                            binding["settings_sha256"] = "0" * 64
+                        elif scenario == "definition_binding":
+                            binding["definition"]["nodes"][0]["title"] += " drift"
+                        elif scenario == "disk_policy":
+                            binding["disk_policy"] = None
+                        elif scenario == "extra":
+                            binding["unexpected"] = True
+                        elif scenario == "settings":
+                            shadow.settings["runner"]["uid"] += 1
+                        elif scenario == "definition":
+                            shadow.verify_pair.definition = copy.deepcopy(shadow.verify_pair.definition)
+                            shadow.verify_pair.definition["nodes"][0]["title"] += " drift"
+                        elif scenario == "accounting":
+                            trial.execute("DELETE FROM workflow_accounting_receipts WHERE job=?", (self.ids[0],))
+                        elif scenario == "disk_claim":
+                            trial.execute("DELETE FROM workflow_disk_claims WHERE job=?", (self.ids[0],))
+                        elif scenario == "requests":
+                            trial.execute("UPDATE running_pair_binding SET requests=?", (json.dumps([1, 1]),))
+                        elif scenario == "missing_check":
+                            trial.execute("DELETE FROM checks WHERE job_id=? AND stage=?", (self.ids[0], "validate-r0"))
+                        trial.execute("UPDATE running_pair_binding SET binding=?", (json.dumps(binding, sort_keys=True, separators=(",", ":")),))
+                        tables = ("jobs", "attempts", "checks", "requests", "running_pair_binding", "workflow_accounting_receipts", "workflow_disk_claims")
+                        before = {table: [tuple(r) for r in trial.execute("SELECT * FROM " + table)] for table in tables}
+                        refs = git("show-ref")
+                        side_before = {table: self.side.execute("SELECT * FROM " + table).fetchall() for table in ("lab_join_launches", "lab_join_results")}
+                        starts = len(adapter.starts)
+                        fresh_settings = copy.deepcopy(self.runner.settings)
+                        if scenario == "fresh_settings":
+                            fresh_settings["runner"]["uid"] += 1
+                        from proctor import pair_proof
+                        identity = pair_proof._source_identity
+                        source = list(self.runner.verify_pair._source_pin)
+                        source[2] += 1
+                        source_patch = (mock.patch.object(pair_proof, "_source_identity", return_value=tuple(source)) if scenario == "source_inode" else mock.patch.object(pair_proof, "_source_identity", wraps=identity))
+                        with source_patch, mock.patch("proctor.supervisor.load_settings", return_value=fresh_settings), mock.patch("proctor.lab_join.join") as joined_call:
+                            with self.assertRaises(Blocked):
+                                shadow.join_verified_siblings(*verified_args)
+                            joined_call.assert_not_called()
+                        self.assertEqual(git("show-ref"), refs)
+                        self.assertEqual(len(adapter.starts), starts)
+                        self.assertEqual(side_before, {table: self.side.execute("SELECT * FROM " + table).fetchall() for table in side_before})
+                        self.assertEqual(before, {table: [tuple(r) for r in trial.execute("SELECT * FROM " + table)] for table in tables})
             # Drift tests operate on a copied ledger, never the siblings'.
-            with sqlite3.connect(':memory:', isolation_level=None) as trial:
+            with closing(sqlite3.connect(':memory:', isolation_level=None)) as trial:
                 trial.row_factory = sqlite3.Row
                 self.conn.backup(trial)
                 shadow = copy.copy(self.runner)
@@ -297,6 +372,67 @@ class PairCandidateExecutionTests(unittest.TestCase):
                             shadow.verify_sibling_join_evidence(self.ids)
                         trial.execute('ROLLBACK TO drift_test')
                         trial.execute('RELEASE drift_test')
+            # The independent gate re-reads durable accounting, not just the
+            # immutable SQL receipt and the proof object cached by the caller.
+            state_path = self.runner.verify_pair.store.path("state.json")
+            state_text = state_path.read_text()
+            altered = json.loads(state_text)
+            altered["submitted"] = [entry for entry in altered["submitted"] if entry.get("job") != self.ids[0]]
+            try:
+                state_path.write_text(json.dumps(altered))
+                before_state = state_path.read_bytes()
+                refs = git("show-ref")
+                starts = len(adapter.starts)
+                with mock.patch("proctor.lab_join.join") as joined_call:
+                    with self.assertRaises(Blocked):
+                        self.runner.join_verified_siblings(*verified_args)
+                    joined_call.assert_not_called()
+                self.assertEqual(state_path.read_bytes(), before_state)
+                self.assertEqual(git("show-ref"), refs)
+                self.assertEqual(len(adapter.starts), starts)
+            finally:
+                state_path.write_text(state_text)
+            # Reconstruct after the source path is replaced by a same-content
+            # repository with a different inode; the old admission must not bind.
+            held_source = self.source.with_name(self.source.name + "-held")
+            replacement = self.source.with_name(self.source.name + "-replacement")
+            self.source.rename(held_source)
+            try:
+                shutil.copytree(held_source, self.source, symlinks=True)
+                fresh_proof = PairProof(self.definition, project, self.base, self.ids)
+                self.assertNotEqual(fresh_proof._source_pin, self.runner.verify_pair._source_pin)
+                reconstructed = self.make_runner(fresh_proof)
+                reconstructed.enable_sibling_join_evidence(self.ids)
+                reconstructed.settings = self.settings
+                refs = git("show-ref")
+                with mock.patch("proctor.lab_join.join") as joined_call:
+                    with self.assertRaises(Blocked):
+                        reconstructed.join_verified_siblings(*verified_args)
+                    joined_call.assert_not_called()
+                self.assertEqual(git("show-ref"), refs)
+            finally:
+                if self.source.exists():
+                    self.source.rename(replacement)
+                held_source.rename(self.source)
+
+            # Recovery holds ambiguous evidence rather than joining or relaunching.
+            with closing(sqlite3.connect(":memory:", isolation_level=None)) as side_copy:
+                self.side.backup(side_copy)
+                for name, in side_copy.execute("SELECT name FROM sqlite_master WHERE type='trigger' AND tbl_name='lab_join_results'").fetchall():
+                    side_copy.execute("DROP TRIGGER " + name)
+                side_copy.execute("DELETE FROM lab_join_results WHERE job=?", (self.ids[0],))
+                recovered = self.make_runner(PairProof(self.definition, project, self.base, self.ids))
+                recovered.side_ledger = side_copy
+                recovered.enable_sibling_join_evidence(self.ids)
+                recovered.settings = self.settings
+                before_starts = len(adapter.starts)
+                refs = git("show-ref")
+                with mock.patch("proctor.lab_join.join") as joined_call:
+                    with self.assertRaises(Blocked):
+                        recovered.join_verified_siblings(*verified_args)
+                    joined_call.assert_not_called()
+                self.assertEqual(len(adapter.starts), before_starts)
+                self.assertEqual(git("show-ref"), refs)
             # A stale private ref is simulated in a separate bare clone.
             stale = Path(self.tmp.name) / 'stale.git'
             sibling_mirror = self.runner.job_mirror(rows[0])
@@ -324,6 +460,7 @@ class PairCandidateExecutionTests(unittest.TestCase):
             # relaunching either validation or recollecting its rows.
             restarted = self.make_runner(PairProof(self.definition, project, self.base, self.ids))
             restarted.enable_sibling_join_evidence(self.ids)
+            restarted.settings = self.settings
             before_starts = len(adapter.starts)
             self.assertTrue(restarted.verify_sibling_join_evidence(self.ids))
             with self.assertRaises(Blocked):
