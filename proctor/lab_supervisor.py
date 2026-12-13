@@ -5,6 +5,8 @@ project loader, and must exclude concurrent writers. This is not a sandbox or
 an authorization to use production sources, broker, services or providers.
 """
 import json
+import hashlib
+import subprocess
 import math
 import os
 import re
@@ -93,9 +95,220 @@ class LabSupervisor(Supervisor):
         self.job_mirror(job)
         return super().ensure_project_image(job, project)
 
+    def enable_sibling_join_evidence(self, jobs):
+        """Opt in to fixture-only launch pins; caller must exclude all writers.
+
+        This does not initiate a join, validate joined content, or authorize
+        publication. Interrupted launches are held rather than retried.
+        """
+        jobs = tuple(jobs)
+        if (len(jobs) != 2 or len(set(jobs)) != 2
+                or jobs != tuple(getattr(self, 'pair', ()))
+                or any(j not in self.identities for j in jobs)):
+            raise ValueError('exact mock pair required')
+        self.side_ledger.executescript("""
+            CREATE TABLE IF NOT EXISTS lab_join_launches (
+              job TEXT PRIMARY KEY, binding TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS lab_join_results (
+              job TEXT PRIMARY KEY, attempt TEXT NOT NULL, checks TEXT NOT NULL
+            );
+            CREATE TRIGGER IF NOT EXISTS lab_join_results_no_update
+              BEFORE UPDATE ON lab_join_results BEGIN
+                SELECT RAISE(ABORT, 'immutable join result'); END;
+            CREATE TRIGGER IF NOT EXISTS lab_join_results_no_delete
+              BEFORE DELETE ON lab_join_results BEGIN
+                SELECT RAISE(ABORT, 'immutable join result'); END;
+            CREATE TRIGGER IF NOT EXISTS lab_join_results_no_replace
+              BEFORE INSERT ON lab_join_results
+              WHEN EXISTS (SELECT 1 FROM lab_join_results WHERE job=NEW.job)
+              BEGIN SELECT RAISE(ABORT, 'immutable join result'); END;
+            CREATE TRIGGER IF NOT EXISTS lab_join_launches_no_update
+              BEFORE UPDATE ON lab_join_launches BEGIN
+                SELECT RAISE(ABORT, 'immutable join launch'); END;
+            CREATE TRIGGER IF NOT EXISTS lab_join_launches_no_delete
+              BEFORE DELETE ON lab_join_launches BEGIN
+                SELECT RAISE(ABORT, 'immutable join launch'); END;
+            CREATE TRIGGER IF NOT EXISTS lab_join_launches_no_replace
+              BEFORE INSERT ON lab_join_launches
+              WHEN EXISTS (SELECT 1 FROM lab_join_launches WHERE job=NEW.job)
+              BEGIN SELECT RAISE(ABORT, 'immutable join launch'); END;
+        """)
+        self._join_evidence_jobs = jobs
+
+    @staticmethod
+    def _join_json(value):
+        return json.dumps(value, sort_keys=True, separators=(',', ':'))
+
+    def _join_pair_policy(self, project):
+        from proctor.pair_proof import PairProof
+        proof = getattr(self, 'verify_pair', None)
+        if (type(proof) is not PairProof or not PairProof.verify_environment(proof)
+                or not PairProof.matches_identities(proof, self.identities, self._join_evidence_jobs)):
+            raise ValueError('pair source, base or identity changed')
+        policy = self._join_json(project)
+        record = self.conn.execute('SELECT binding FROM running_pair_binding').fetchall()
+        if len(record) != 1:
+            raise ValueError('missing launch admission binding')
+        pair = json.loads(record[0][0])
+        if (pair['jobs'] != list(self._join_evidence_jobs) or pair['base'] != proof.base
+                or pair['project_sha256'] != hashlib.sha256(policy.encode()).hexdigest()
+                or self._join_json(self.project_loader(project['id'])) != policy
+                or not isinstance(project['checks'], list) or not project['checks']):
+            raise ValueError('launch policy differs from admission')
+        return policy
+
+    def _pin_sibling_launch(self, job, project, stage, commit):
+        try:
+            self._identity(job, project)
+            current = db.job(self.conn, job['id'])
+            if (current['harness'] != 'mock' or current['cancel_requested']
+                    or current['candidate_commit'] != commit
+                    or current['round'] != job['round']
+                    or stage != f"validate-r{current['round']}"
+                    or not isinstance(commit, str)
+                    or not re.fullmatch(r'(?:[0-9a-f]{40}|[0-9a-f]{64})', commit)):
+                raise ValueError('invalid sibling launch')
+            if self.conn.execute('SELECT 1 FROM checks WHERE job_id=? AND stage=? LIMIT 1', (job['id'], stage)).fetchone():
+                raise ValueError('validation phase already has evidence')
+            policy = self._join_pair_policy(project)
+            binding = {'job': job['id'], 'idem_key': current['idem_key'],
+                       'role': db.meta(current).get('role'), 'base': current['base_commit'],
+                       'candidate': commit, 'round': current['round'], 'stage': stage,
+                       'attempt': f"{job['id']}-a{current['attempt_seq'] + 1}",
+                       'seq': current['attempt_seq'] + 1, 'policy': policy}
+            self.side_ledger.execute('INSERT INTO lab_join_launches(job,binding) VALUES (?,?)',
+                                     (job['id'], self._join_json(binding)))
+        except (KeyError, IndexError, TypeError, ValueError, sqlite3.Error) as exc:
+            raise Blocked('blocked_environment', 'sibling check launch cannot be pinned') from exc
+
+    def _seal_sibling_result(self, job, stage, commit):
+        try:
+            records = self.side_ledger.execute('SELECT binding FROM lab_join_launches WHERE job=?',
+                                               (job['id'],)).fetchall()
+            if len(records) != 1:
+                raise ValueError('missing launch pin')
+            pin = json.loads(records[0][0])
+            current = db.job(self.conn, job['id'])
+            attempt = self.conn.execute('SELECT status,exit_code,ended_at FROM attempts WHERE id=? AND job_id=?',
+                                        (pin['attempt'], job['id'])).fetchone()
+            if (pin['stage'] != stage or pin['candidate'] != commit
+                    or current['current_attempt'] != pin['attempt']
+                    or current['attempt_seq'] != pin['seq'] or current['cancel_requested']
+                    or attempt is None or tuple(attempt[:2]) != ('ok', 0) or attempt[2] is None
+                    or self._join_pair_policy(self.project_loader(current['project'])) != pin['policy']):
+                raise ValueError('attempt changed before collection')
+            checks = [list(r) for r in self.conn.execute(
+                'SELECT * FROM checks WHERE job_id=? AND stage=? ORDER BY id', (job['id'], stage))]
+            if not checks:
+                raise ValueError('empty check collection')
+            self.side_ledger.execute('INSERT INTO lab_join_results(job,attempt,checks) VALUES (?,?,?)',
+                                     (job['id'], pin['attempt'], self._join_json(checks)))
+        except (KeyError, IndexError, TypeError, ValueError, sqlite3.Error) as exc:
+            raise Blocked('blocked_environment', 'sibling check collection cannot be sealed') from exc
+
+    def verify_sibling_join_evidence(self, jobs):
+        """Recheck exact launch, attempts, results and private refs before join.
+
+        This is a read-only offline fixture gate, not a security boundary
+        against a writer of either ledger or its Git stores.
+        """
+        try:
+            if tuple(jobs) != self._join_evidence_jobs:
+                raise ValueError('pair changed')
+            records = self.side_ledger.execute('SELECT job,binding FROM lab_join_launches').fetchall()
+            if len(records) != 2 or {r[0] for r in records} != set(jobs):
+                raise ValueError('incomplete pair launches')
+            for jid, raw in records:
+                pin = json.loads(raw)
+                row = db.job(self.conn, jid)
+                project = self.project_loader(row['project'])
+                self._identity(row, project)
+                if (pin['job'] != jid or pin['idem_key'] != row['idem_key']
+                        or pin['role'] != db.meta(row).get('role')
+                        or pin['policy'] != self._join_pair_policy(project)
+                        or row['harness'] != 'mock' or row['cancel_requested']
+                        or row['base_commit'] != pin['base']
+                        or row['candidate_commit'] != pin['candidate']
+                        or row['round'] != pin['round']
+                        or row['current_attempt'] != pin['attempt']
+                        or row['attempt_seq'] != pin['seq']
+                        or row['phase_container'] is not None
+                        or row['step'] != 'publish' or row['state'] != 'publishing'):
+                    raise ValueError('sibling identity drift')
+                attempt = self.conn.execute(
+                    'SELECT job_id,seq,round,kind,status,exit_code,ended_at FROM attempts WHERE id=?',
+                    (pin['attempt'],)).fetchone()
+                if (attempt is None or tuple(attempt[:6]) !=
+                        (jid, pin['seq'], pin['round'], pin['stage'], 'ok', 0)
+                        or attempt[6] is None):
+                    raise ValueError('validation attempt not successful')
+                checks = self.conn.execute(
+                    'SELECT name,command,required,commit_sha,exit_code,status FROM checks '
+                    'WHERE job_id=? AND stage=? ORDER BY id', (jid, pin['stage'])).fetchall()
+                expected = [(c['name'], c['command'], int(c.get('required', True)),
+                             pin['candidate'], 0, 'pass') for c in project['checks']]
+                if not expected or [tuple(c) for c in checks] != expected:
+                    raise ValueError('validation results do not match launch policy')
+                sealed = self.side_ledger.execute('SELECT attempt,checks FROM lab_join_results WHERE job=?', (jid,)).fetchall()
+                all_checks = [list(r) for r in self.conn.execute(
+                    'SELECT * FROM checks WHERE job_id=? AND stage=? ORDER BY id', (jid, pin['stage']))]
+                if (len(sealed) != 1 or sealed[0][0] != pin['attempt']
+                        or sealed[0][1] != self._join_json(all_checks)):
+                    raise ValueError('check collection was replayed or changed')
+                mirror = self.job_mirror(row)
+                ref = f"refs/proctor/{jid}/r{pin['round']}"
+                result = subprocess.run(['git', '--no-replace-objects', '--git-dir', str(mirror),
+                                         'rev-parse', '--verify', ref + '^{commit}'],
+                                        env={'PATH': '/usr/bin:/bin', 'HOME': '/dev/null',
+                                             'GIT_CONFIG_NOSYSTEM': '1', 'GIT_CONFIG_GLOBAL': '/dev/null',
+                                             'GIT_TERMINAL_PROMPT': '0'},
+                                        stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=20, check=True)
+                if result.stdout.decode('ascii').strip() != pin['candidate']:
+                    raise ValueError('candidate ref drift')
+        except (AttributeError, KeyError, IndexError, TypeError, ValueError, OSError,
+                UnicodeError, sqlite3.Error, subprocess.SubprocessError) as exc:
+            raise Blocked('blocked_environment', 'sibling join evidence invalid or stale') from exc
+        return True
+
+    def join_verified_siblings(self, left_job, right_job, repo, left_ref, right_ref, lab_ref):
+        """Join only the pinned mock siblings; the caller excludes writers.
+
+        The private join repository is caller-supplied, but its source refs,
+        both commits and scoped paths are rechecked by lab_join itself. This
+        experimental entry point is not used by the scheduler or CLI.
+        """
+        from proctor import lab_join, workflow
+        try:
+            if (left_job == right_job or {left_job, right_job} != set(self._join_evidence_jobs)):
+                raise ValueError('wrong sibling jobs')
+            self.verify_sibling_join_evidence(self._join_evidence_jobs)
+            proof = self.verify_pair
+            digest = workflow.definition_hash(proof.definition)
+            nodes = {workflow.node_key(digest, node['id']): node for node in proof.roots}
+            pins = {}
+            for jid in (left_job, right_job):
+                row = db.job(self.conn, jid)
+                pin = json.loads(self.side_ledger.execute(
+                    'SELECT binding FROM lab_join_launches WHERE job=?', (jid,)).fetchone()[0])
+                node = nodes[row['idem_key']]
+                if pin['role'] != node['role'] or db.meta(row).get('role') != node['role']:
+                    raise ValueError('workflow role drift')
+                pins[jid] = (pin, proof.project['roles'][node['role']]['paths'])
+            left, left_paths = pins[left_job]
+            right, right_paths = pins[right_job]
+            if left['base'] != right['base'] or left['base'] != proof.base:
+                raise ValueError('base drift')
+        except (AttributeError, KeyError, IndexError, TypeError, ValueError, sqlite3.Error) as exc:
+            raise Blocked('blocked_environment', 'verified sibling join refused') from exc
+        return lab_join.join(repo, left['base'], left_ref, left['candidate'], left_paths,
+                             right_ref, right['candidate'], right_paths, lab_ref)
+
     def launch_checks(self, job, project, stage, commit):
         self._identity(job, project)
         self.job_mirror(job)
+        if job['id'] in getattr(self, '_join_evidence_jobs', ()) and stage.startswith('validate-'):
+            self._pin_sibling_launch(job, project, stage, commit)
         return super().launch_checks(job, project, stage, commit)
 
     def collect_checks(self, job, stage, commit):
@@ -185,6 +398,8 @@ class LabSupervisor(Supervisor):
             self.conn.execute('RELEASE SAVEPOINT lab_checks')
             raise
         report['rows'] = list(report['checks'])
+        if job['id'] in getattr(self, '_join_evidence_jobs', ()) and stage.startswith('validate-'):
+            self._seal_sibling_result(job, stage, commit)
         return report
 
     def after_baseline(self, job, project, exit_code):

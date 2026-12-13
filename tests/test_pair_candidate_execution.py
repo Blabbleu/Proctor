@@ -6,6 +6,8 @@ import json
 import os
 import hashlib
 import re
+import copy
+import sqlite3
 import subprocess
 import time
 import unittest
@@ -13,7 +15,8 @@ from pathlib import Path
 from unittest import mock
 
 import test_pair_worker_execution as previous
-from proctor import common, db, lab_join
+from proctor import common, db, lab_join, private_git_lab
+from proctor.lab_supervisor import LabSupervisor
 from proctor.pair_proof import PairProof
 from proctor.supervisor import Blocked
 
@@ -131,41 +134,59 @@ class PairCandidateExecutionTests(unittest.TestCase):
     make_runner = previous.PairWorkerExecutionTests.make_runner
 
     def run_supervised_join_checks(self, adapter, repo, joined, project, original, fail):
-        # Test-only rebinding: import the exact joined object into a private
-        # fixture store. This is not a publication or integration authority.
-        jid = original['id']
-        mirror = self.runner.job_mirror(db.job(self.conn, jid))
+        # Each joined check gets its own mock-only job, private Git store,
+        # attempt, outputs and independently cloned checkout. Never rebind a
+        # sibling's job, candidate, attempt or evidence.
+        jid = 'j-join-bad' if fail else 'j-join-good'
+        identity = dict(self.runner.identities[original['id']])
+        identity['job'] = jid
+        bundle = Path(self.tmp.name) / (jid + '.bundle')
+        subprocess.run(['git', '-C', str(self.source), 'bundle', 'create', str(bundle),
+                        'refs/heads/' + identity['branch']], check=True)
+        mirror = private_git_lab.import_bundle(self.side, self.root, str(bundle), identity)
         subprocess.run(['git', '--git-dir', str(mirror), 'fetch', '-q', '--no-tags',
                         str(repo), 'refs/proctor/lab/combined:refs/proctor/lab/combined'], check=True)
-        round_no = 2 if fail else 1
-        stage = f'validate-r{round_no}'
-        self.conn.execute('UPDATE jobs SET candidate_commit=?,round=? WHERE id=?', (joined, round_no, jid))
+        self.conn.execute("""INSERT INTO jobs
+            (id,project,title,goal,acceptance,harness,model,state,step,created_at,
+             deadline,base_branch,base_commit,candidate_commit,image)
+            VALUES (?,?,?,?,?,'mock','mock','validating','validate',?,?,?,?,?,?)""",
+            (jid, project['id'], 'fixture joined check', 'offline only', '[]',
+             original['created_at'], original['deadline'], identity['branch'], identity['base'], joined,
+             original['image']))
+        runner = LabSupervisor(self.conn, self.side, self.root, {jid: identity}, common.load_project)
+        runner.settings = self.settings
+        runner.mkdir(runner.jdir(jid) / 'in')
+        stage = 'validate-r0'
         if fail:
             adapter.fail_phases.add(stage)
-        self.runner.launch_checks(db.job(self.conn, jid), project, stage, joined)
-        cid = adapter.starts[-1]
-        self.assertEqual(adapter.children[cid].wait(timeout=10), 0)
-        work = Path(next(v[3] for v in adapter.invocations if v[0] == stage and v[1] == jid))
-        inp = self.runner.jdir(jid) / 'in' / f'checks-{stage}.json'
-        self.assertEqual(json.loads(inp.read_text()), {'prepare': project['prepare'], 'checks': project['checks']})
-        out = self.runner.jdir(jid) / 'out' / stage
-        report = json.loads((out / 'checks.json').read_text())
-        if fail:
-            with self.assertRaises(Blocked):
-                self.runner.step_container(db.job(self.conn, jid), project)
-            self.assertEqual(self.conn.execute('SELECT count(*) FROM checks WHERE job_id=? AND stage=?', (jid, stage)).fetchone()[0], 0)
-            self.assertNotEqual(db.job(self.conn, jid)['step'], 'publish')
-        else:
-            self.runner.step_container(db.job(self.conn, jid), project)
-            evidence = self.conn.execute('SELECT commit_sha,status,exit_code FROM checks WHERE job_id=? AND stage=?', (jid, stage)).fetchall()
-            self.assertEqual([tuple(row) for row in evidence], [(joined, 'pass', 0)])
-            self.assertEqual(db.job(self.conn, jid)['step'], 'publish')
-        return work, report
+        try:
+            runner.launch_checks(db.job(self.conn, jid), project, stage, joined)
+            cid = adapter.starts[-1]
+            self.assertEqual(adapter.children[cid].wait(timeout=10), 0)
+            work = Path(next(v[3] for v in adapter.invocations if v[0] == stage and v[1] == jid))
+            inp = runner.jdir(jid) / 'in' / f'checks-{stage}.json'
+            self.assertEqual(json.loads(inp.read_text()), {'prepare': project['prepare'], 'checks': project['checks']})
+            out = runner.jdir(jid) / 'out' / stage
+            report = json.loads((out / 'checks.json').read_text())
+            if fail:
+                with self.assertRaises(Blocked):
+                    runner.step_container(db.job(self.conn, jid), project)
+                self.assertEqual(self.conn.execute('SELECT count(*) FROM checks WHERE job_id=? AND stage=?', (jid, stage)).fetchone()[0], 0)
+                self.assertNotEqual(db.job(self.conn, jid)['step'], 'publish')
+            else:
+                runner.step_container(db.job(self.conn, jid), project)
+                evidence = self.conn.execute('SELECT commit_sha,status,exit_code FROM checks WHERE job_id=? AND stage=?', (jid, stage)).fetchall()
+                self.assertEqual([tuple(row) for row in evidence], [(joined, 'pass', 0)])
+                self.assertEqual(db.job(self.conn, jid)['step'], 'publish')
+            return work, report
+        finally:
+            adapter.fail_phases.discard(stage)
 
     def test_two_candidates_are_frozen_and_validated(self):
         self.project_file.write_text(self.project_file.read_text() + "\n[[checks]]\nname = \"clean\"\ncommand = \"git diff --quiet && git diff --cached --quiet && test -f left.txt && test -f right.txt && test ! -e $HOME/fail-check\"\nrequired = true\n")
         project = common.load_project("example")
         self.runner = self.make_runner(PairProof(self.definition, project, self.base, self.ids))
+        self.runner.enable_sibling_join_evidence(self.ids)
         self.settings["harness"] = {"claude_binary": "/nonexistent/claude"}
         self.settings["runner"]["uid"] = 1000
         adapter = CandidateDocker(Path(self.tmp.name), {jid: db.meta(db.job(self.conn, jid))["role"] for jid in self.ids})
@@ -248,7 +269,81 @@ class PairCandidateExecutionTests(unittest.TestCase):
             args = (str(repo), self.base, "refs/heads/left", left, ["left.txt"], "refs/heads/right", right, ["right.txt"], "refs/proctor/lab/combined")
             with self.assertRaises(lab_join.JoinError):
                 lab_join.join(*args[:3], right, *args[4:])
-            result = lab_join.join(*args)
+            # Bind each successful validation to its original launch policy and
+            # current private ref, before computing the synthetic merge.
+            self.runner.verify_sibling_join_evidence(self.ids)
+            # Drift tests operate on a copied ledger, never the siblings'.
+            with sqlite3.connect(':memory:', isolation_level=None) as trial:
+                trial.row_factory = sqlite3.Row
+                self.conn.backup(trial)
+                shadow = copy.copy(self.runner)
+                shadow.conn = trial
+                for sql, params in (
+                    ("UPDATE jobs SET cancel_requested=1 WHERE id=?", (self.ids[0],)),
+                    ("UPDATE jobs SET base_commit=? WHERE id=?", (right, self.ids[0])),
+                    ("UPDATE jobs SET candidate_commit=? WHERE id=?", (right, self.ids[0])),
+                    ("UPDATE jobs SET current_attempt=? WHERE id=?", ('replayed', self.ids[0])),
+                    ("UPDATE attempts SET exit_code=1 WHERE id=?", (rows[0]['current_attempt'],)),
+                    ("UPDATE attempts SET kind='worker-r0' WHERE id=?", (rows[0]['current_attempt'],)),
+                    ("UPDATE checks SET command=command || ? WHERE job_id=? AND stage=?", (' drift', self.ids[0], 'validate-r0')),
+                    ("DELETE FROM checks WHERE job_id=? AND stage=?", (self.ids[0], 'validate-r0')),
+                    # Semantically identical check replay with a fresh row ID.
+                    ("UPDATE checks SET id=id+10000 WHERE job_id=? AND stage=?", (self.ids[0], 'validate-r0')),
+                ):
+                    with self.subTest(drift=sql):
+                        trial.execute('SAVEPOINT drift_test')
+                        trial.execute(sql, params)
+                        with self.assertRaises(Blocked):
+                            shadow.verify_sibling_join_evidence(self.ids)
+                        trial.execute('ROLLBACK TO drift_test')
+                        trial.execute('RELEASE drift_test')
+            # A stale private ref is simulated in a separate bare clone.
+            stale = Path(self.tmp.name) / 'stale.git'
+            sibling_mirror = self.runner.job_mirror(rows[0])
+            subprocess.run(['git', 'clone', '-q', '--bare', '--no-hardlinks', str(sibling_mirror), str(stale)], check=True)
+            ref = 'refs/proctor/' + self.ids[0] + '/r0'
+            subprocess.run(['git', '--git-dir', str(stale), 'update-ref', ref, self.base], check=True)
+            shadow = copy.copy(self.runner)
+            shadow.job_mirror = lambda row: stale if row['id'] == self.ids[0] else self.runner.job_mirror(row)
+            with self.assertRaises(Blocked):
+                shadow.verify_sibling_join_evidence(self.ids)
+            empty = copy.deepcopy(project)
+            empty['checks'] = []
+            shadow = copy.copy(self.runner)
+            shadow.project_loader = lambda _: empty
+            with self.assertRaises(Blocked):
+                shadow.verify_sibling_join_evidence(self.ids)
+            for table in ('lab_join_launches', 'lab_join_results'):
+                for operation in ('UPDATE', 'REPLACE'):
+                    with self.subTest(table=table, operation=operation), self.assertRaises(sqlite3.IntegrityError):
+                        if operation == 'UPDATE':
+                            self.side.execute(f'UPDATE {table} SET job=job WHERE job=?', (self.ids[0],))
+                        else:
+                            self.side.execute(f'INSERT OR REPLACE INTO {table} SELECT * FROM {table} WHERE job=?', (self.ids[0],))
+            # A reconstructed controller can read the durable pins without
+            # relaunching either validation or recollecting its rows.
+            restarted = self.make_runner(PairProof(self.definition, project, self.base, self.ids))
+            restarted.enable_sibling_join_evidence(self.ids)
+            before_starts = len(adapter.starts)
+            self.assertTrue(restarted.verify_sibling_join_evidence(self.ids))
+            with self.assertRaises(Blocked):
+                restarted.collect_checks(db.job(self.conn, self.ids[0]), 'validate-r0', rows[0]['candidate_commit'])
+            self.assertEqual(len(adapter.starts), before_starts)
+            # Source policy drift fails closed.
+            original_project_text = self.project_file.read_text()
+            try:
+                self.project_file.write_text(original_project_text.replace('name = "clean"', 'name = "changed"'))
+                with self.assertRaises(Blocked):
+                    restarted.verify_sibling_join_evidence(self.ids)
+            finally:
+                self.project_file.write_text(original_project_text)
+            self.assertTrue(self.runner.verify_sibling_join_evidence(self.ids))
+            verified_args = (by_role['left']['id'], by_role['right']['id'], str(repo),
+                             'refs/heads/left', 'refs/heads/right', 'refs/proctor/lab/combined')
+            with self.assertRaises(lab_join.JoinError):
+                self.runner.join_verified_siblings(verified_args[0], verified_args[1], verified_args[2],
+                                                   verified_args[4], verified_args[3], verified_args[5])
+            result = self.runner.join_verified_siblings(*verified_args)
             self.assertFalse(result["landing_allowed"])
             self.assertEqual(result["parents"], [left, right])
             self.assertEqual(result["changed_paths"], {"left": ["left.txt"], "right": ["right.txt"]})
@@ -274,8 +369,12 @@ class PairCandidateExecutionTests(unittest.TestCase):
             self.assertEqual(expected_spec, {'prepare': project['prepare'], 'checks': project['checks']})
             other_spec = json.loads((self.runner.jdir(rows[1]['id']) / 'in' / 'checks-validate-r0.json').read_text())
             self.assertEqual(other_spec, expected_spec)
+            before_siblings = {table: [tuple(r) for r in self.conn.execute(f'SELECT * FROM {table} WHERE '+('id' if table == 'jobs' else 'job_id')+' IN (?,?) ORDER BY 1', self.ids)] for table in ('jobs', 'attempts', 'checks')}
             good_work, good = self.run_supervised_join_checks(adapter, repo, joined, project, rows[0], False)
             bad_work, bad = self.run_supervised_join_checks(adapter, repo, joined, project, rows[0], True)
+            after_siblings = {table: [tuple(r) for r in self.conn.execute(f'SELECT * FROM {table} WHERE '+('id' if table == 'jobs' else 'job_id')+' IN (?,?) ORDER BY 1', self.ids)] for table in ('jobs', 'attempts', 'checks')}
+            self.assertEqual(after_siblings, before_siblings)
+            self.assertEqual(self.conn.execute("SELECT count(*) FROM requests WHERE job_id IN ('j-join-good','j-join-bad')").fetchone()[0], 0)
             self.assertNotEqual(good_work.stat().st_ino, bad_work.stat().st_ino)
             for work, report in ((good_work, good), (bad_work, bad)):
                 self.assertEqual(subprocess.check_output(['git', '-C', str(work), 'rev-parse', 'HEAD'], text=True).strip(), joined)
