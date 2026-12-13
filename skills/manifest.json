@@ -1,0 +1,28 @@
+{
+  "schema": 1,
+  "version": "1.0.0",
+  "compatibility": {
+    "manifest_schema": 1,
+    "skill_format": "hermes-skill-md-v1",
+    "minimum_python": "3.11",
+    "platforms": [
+      "linux"
+    ]
+  },
+  "skills": [
+    "proctor",
+    "proctor-swarm",
+    "proctor-orchestrator",
+    "proctor-devops",
+    "proctor-strategy"
+  ],
+  "files": {
+    "proctor-devops/SKILL.md": "70cf79ccef340fafaa99cccf44779c89fb976e317aef6567e4379f2e23fcf454",
+    "proctor-orchestrator/SKILL.md": "e39d6dd56cad714102840b91c22e8398583b747fd0ea7c27b58fb0ab313f2485",
+    "proctor-strategy/SKILL.md": "962a38592ce97db36f043d0bc4c02d920d5d88e9d02812e69b81e467431d9a98",
+    "proctor-swarm/SKILL.md": "932e1df3c9604450f7b6b893ffb36223431cf3686d564de61e53908451104202",
+    "proctor-swarm/references/workflows.md": "f3dcf14a50505e99bbe7bc7583a547cc87f8d0b8a2d8794f00965a2e418dd374",
+    "proctor/SKILL.md": "01e359b54901b5336affd1ae11981e495db76aeec94bea59fe8946daa703d568",
+    "proctor/references/public-interfaces.md": "2b6ca78b38e66757ea9970478841478532d1ed3c8059ea75f187dc0535bba793"
+  }
+}
