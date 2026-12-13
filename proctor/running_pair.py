@@ -10,7 +10,7 @@ import logging
 import sqlite3
 import time
 
-from proctor import db, disk_capacity, supervisor, workflow, workflow_recovery
+from proctor import db, disk_capacity, lab_sync, supervisor, workflow, workflow_recovery
 from proctor.pair_proof import PairProof
 from proctor.paired_lab import PairedLabSupervisor
 
@@ -65,7 +65,10 @@ class RunningPairSupervisor(PairedLabSupervisor):
             if any(r is None or r['state'] != 'queued' or r['cancel_requested'] or r['harness'] != 'mock' for r in rows):
                 raise ValueError('pair not queued')
             for row in rows:
-                self._identity(row, supervisor.load_project(row['project']), allow_unset=True)
+                project = supervisor.load_project(row['project'])
+                if project['data']['copy'] or project['data']['mount_ro']:
+                    raise ValueError('snapshots unsupported')
+                self._identity(row, project, allow_unset=True)
             if PairProof.__call__(proof, self.conn, self.settings, rows) is not True:
                 raise ValueError('pair proof failed')
             for row in rows:
@@ -140,13 +143,27 @@ class RunningPairSupervisor(PairedLabSupervisor):
             result = json.loads(rows[0]['result'])
             if not isinstance(result, dict) or result.get('head') != self.verify_pair.base or not isinstance(result.get('bundle'), str):
                 raise ValueError('invalid sync result')
+            if not lab_sync.verify_transfer(self.conn, job['id'], rid, result):
+                raise ValueError('sync evidence mismatch')
             self.conn.execute('INSERT INTO running_pair_consumed VALUES (?,?)', (job['id'], rid))
             self.conn.execute('COMMIT')
             return True
-        except (ValueError, TypeError, KeyError, sqlite3.Error):
+        except (ValueError, TypeError, KeyError, OSError, sqlite3.Error):
             if self.conn.in_transaction:
                 self.conn.execute('ROLLBACK')
             return False
+
+    def import_mirror(self, job, project, res):
+        # Verify the actual result argument consumed by the private importer,
+        # not just the earlier request read or the claimed Git head.
+        from proctor.supervisor import Blocked
+        try:
+            rid = db.meta(job)['sync_req']
+            if not lab_sync.verify_transfer(self.conn, job['id'], rid, res):
+                raise ValueError('transfer mismatch')
+        except (KeyError, TypeError, ValueError, OSError, sqlite3.Error) as exc:
+            raise Blocked('blocked_environment', 'sync evidence unavailable') from exc
+        return super().import_mirror(job, project, res)
 
     def tick(self):
         self.settings = supervisor.load_settings()

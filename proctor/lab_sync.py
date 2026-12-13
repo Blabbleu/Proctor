@@ -7,6 +7,7 @@ Failures after claiming leave the request running and the transfer untouched;
 recovery requires retiring that request and creating a new one. No CLI integration.
 """
 import json
+import hashlib
 import os
 import stat
 import subprocess
@@ -79,6 +80,46 @@ def _validate_source(identity, source):
     _git(str(path), 'check-ref-format', branch)
     if _git(str(path), 'rev-parse', '--verify', branch + '^{commit}') != identity['base']:
         raise SyncError('base moved')
+
+
+def transfer_evidence(path, *, expected_size=None):
+    """Fingerprint the named regular transfer under the exclusive-writer contract."""
+    path = private_git_lab._path(path)
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1 or not 0 < st.st_size <= 64 * 1024 * 1024:
+            raise SyncError('invalid transfer')
+        if expected_size is not None and (type(expected_size) is not int or expected_size != st.st_size):
+            raise SyncError('transfer size mismatch')
+        h = hashlib.sha256()
+        total = 0
+        while total <= st.st_size:
+            chunk = os.read(fd, min(65536, st.st_size + 1 - total))
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > st.st_size:
+                raise SyncError('transfer grew while hashing')
+            h.update(chunk)
+        if total != st.st_size:
+            raise SyncError('transfer truncated while hashing')
+        end = os.fstat(fd)
+        named = os.lstat(path)
+        if (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns) != (end.st_dev, end.st_ino, end.st_size, end.st_mtime_ns, end.st_ctime_ns) or (named.st_dev, named.st_ino) != (st.st_dev, st.st_ino):
+            raise SyncError('transfer changed')
+        return str(path), st.st_size, h.hexdigest()
+    finally:
+        os.close(fd)
+
+
+def verify_transfer(conn, job, rid, result):
+    if not isinstance(result, dict):
+        return False
+    row = conn.execute('SELECT path,size,sha256 FROM lab_sync_evidence WHERE job=? AND request=?', (job, rid)).fetchone()
+    if row is None or result.get('bundle') != row[0]:
+        return False
+    return tuple(row) == transfer_evidence(row[0], expected_size=row[1])
 
 
 def dispatch_sync(conn, job_id, *, identities, source_identity, project_loader):
@@ -161,17 +202,27 @@ def dispatch_sync(conn, job_id, *, identities, source_identity, project_loader):
                         or (named.st_dev, named.st_ino, named.st_size) != (fs.st_dev, fs.st_ino, fs.st_size)):
                         raise SyncError('transfer file changed')
                     return fs.st_size
+                os.fsync(fh.fileno())
+                os.fsync(dirfd)
                 size = check_transfer()
                 check_project()
                 _validate_source(ident, source_identity)
                 heads = _git(ident['source'], 'bundle', 'list-heads', str(out)).splitlines()
                 if heads != [ident['base'] + ' refs/heads/' + ident['branch']]:
                     raise SyncError('bundle head mismatch')
+                evidence = transfer_evidence(str(out))
                 result = {'bundle':str(out), 'head':ident['base'], 'remote':None}
                 conn.execute('BEGIN IMMEDIATE')
                 try:
                     if check_request('running') != (rid, payload, job_identity) or check_transfer() != size:
                         raise SyncError('request or transfer changed')
+                    conn.execute('CREATE TABLE IF NOT EXISTS lab_sync_evidence (job TEXT PRIMARY KEY, request INTEGER UNIQUE NOT NULL, path TEXT NOT NULL, size INTEGER NOT NULL, sha256 TEXT NOT NULL)')
+                    for op in ('UPDATE', 'DELETE'):
+                        conn.execute(f"CREATE TRIGGER IF NOT EXISTS lab_sync_evidence_no_{op.lower()} BEFORE {op} ON lab_sync_evidence BEGIN SELECT RAISE(ABORT, 'immutable sync evidence'); END")
+                    conn.execute("CREATE TRIGGER IF NOT EXISTS lab_sync_evidence_no_replace BEFORE INSERT ON lab_sync_evidence WHEN EXISTS (SELECT 1 FROM lab_sync_evidence WHERE job=NEW.job OR request=NEW.request) BEGIN SELECT RAISE(ABORT, 'immutable sync evidence'); END")
+                    if transfer_evidence(str(out)) != evidence:
+                        raise SyncError('transfer changed')
+                    conn.execute('INSERT INTO lab_sync_evidence VALUES (?,?,?,?,?)', (job_id, rid, *evidence))
                     cur = conn.execute('UPDATE requests SET status=?, done_at=?, result=? WHERE id=? AND job_id=? AND kind=? AND status=? AND payload=?',
                                        ('done', time.time(), json.dumps(result), rid, job_id, 'sync', 'running', payload))
                     if cur.rowcount != 1:
