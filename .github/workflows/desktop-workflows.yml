@@ -22,6 +22,8 @@ jobs:
           "$RUNNER_TEMP/workflows-venv/bin/python" -m pip install -r addons/proctor-office/requirements-test.txt 'uvicorn==0.34.3'
       - name: Offline backend tests
         run: '"$RUNNER_TEMP/workflows-venv/bin/python" -m unittest discover -s addons/proctor-office/tests -p "test_workflows.py" -v'
+      - name: Startup readiness regression
+        run: '"$RUNNER_TEMP/workflows-venv/bin/python" -m unittest discover -s addons/proctor-office/tests -p "test_hosted_workflow_readiness.py" -v'
       - name: Installed supervisor and HTTP inspection
         run: |
           sudo --preserve-env=GITHUB_ACTIONS,RUNNER_ENVIRONMENT "$RUNNER_TEMP/workflows-venv/bin/python" addons/proctor-office/tests/hosted_workflows.py "$GITHUB_WORKSPACE"

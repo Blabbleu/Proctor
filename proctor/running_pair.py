@@ -1,0 +1,215 @@
+"""Exclusive, offline mock-pair lifecycle; not a deployment entry point.
+
+The caller must exclude other writers to the ledger, source and private stores.
+An interrupted sync consumption is held permanently for operator reconciliation;
+this slice never infers that an external action is safe to repeat.
+"""
+import hashlib
+import json
+import logging
+import sqlite3
+import time
+
+from proctor import db, disk_capacity, supervisor, workflow, workflow_recovery
+from proctor.pair_proof import PairProof
+from proctor.paired_lab import PairedLabSupervisor
+
+log = logging.getLogger(__name__)
+
+
+class RunningPairSupervisor(PairedLabSupervisor):
+    def recover(self):
+        # The ordinary recovery loop writes to every active job, including
+        # foreign and unbound jobs. Inventory alone is appropriate here.
+        return self.startup_reconcile()
+
+    def _binding(self, proof):
+        return json.dumps({'version': 1, 'jobs': list(self.pair),
+                           'definition': proof.definition,
+                           'project_sha256': hashlib.sha256(proof._project_pin.encode()).hexdigest(),
+                           'source': proof._source_pin, 'base': proof.base,
+                           'identities': {k: dict(self.identities[k]) for k in self.pair},
+                           'settings_sha256': hashlib.sha256(json.dumps(self.settings, sort_keys=True, separators=(',', ':')).encode()).hexdigest(),
+                           'disk_policy': disk_capacity.policy(self.settings)},
+                          sort_keys=True, separators=(',', ':'))
+
+    def _record(self):
+        if not self.conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='running_pair_binding'").fetchone():
+            return None
+        rows = self.conn.execute('SELECT binding, requests FROM running_pair_binding').fetchall()
+        if len(rows) != 1:
+            raise ValueError('ambiguous pair binding')
+        return rows[0]
+
+    def _admit_locked(self, pending, proof):
+        # Match the parent's first-admission gates but persist the run binding in
+        # the *same* transaction as both real start_job calls and sync requests.
+        try:
+            self.conn.execute('BEGIN IMMEDIATE')
+            if self._record() is not None:
+                raise ValueError('run already bound')
+            marks = ','.join('?' * len(supervisor.TERMINAL))
+            if self.conn.execute(f"SELECT 1 FROM jobs WHERE state != 'queued' AND state NOT IN ({marks}) LIMIT 1", supervisor.TERMINAL).fetchone():
+                raise ValueError('unexpected active job')
+            if self.conn.execute(f'SELECT 1 FROM jobs WHERE {pending} LIMIT 1', supervisor.TERMINAL).fetchone():
+                raise ValueError('cancellation pending')
+            if self.conn.execute("SELECT 1 FROM requests WHERE status NOT IN ('done','error') OR status IS NULL LIMIT 1").fetchone():
+                raise ValueError('pending request')
+            if self.conn.execute('SELECT 1 FROM detached_launches LIMIT 1').fetchone():
+                raise ValueError('detached claim')
+            if self.conn.execute("SELECT 1 FROM attempts WHERE status IN ('running','lost') LIMIT 1").fetchone():
+                raise ValueError('live attempt')
+            if self.conn.execute('SELECT 1 FROM jobs WHERE phase_container IS NOT NULL OR current_attempt IS NOT NULL LIMIT 1').fetchone():
+                raise ValueError('live claim')
+            rows = tuple(db.job(self.conn, jid) for jid in self.pair)
+            if any(r is None or r['state'] != 'queued' or r['cancel_requested'] or r['harness'] != 'mock' for r in rows):
+                raise ValueError('pair not queued')
+            for row in rows:
+                self._identity(row, supervisor.load_project(row['project']), allow_unset=True)
+            if PairProof.__call__(proof, self.conn, self.settings, rows) is not True:
+                raise ValueError('pair proof failed')
+            for row in rows:
+                if not PairProof.verify_environment(proof) or supervisor.Supervisor.start_job(self, row) is not True or not PairProof.verify_environment(proof):
+                    raise ValueError('pair start failed')
+            requests = [db.meta(db.job(self.conn, jid))['sync_req'] for jid in self.pair]
+            self.conn.execute('CREATE TABLE running_pair_binding (id INTEGER PRIMARY KEY CHECK(id=1), binding TEXT NOT NULL, requests TEXT NOT NULL)')
+            self.conn.execute('CREATE TABLE running_pair_consumed (job TEXT PRIMARY KEY, request INTEGER NOT NULL UNIQUE)')
+            for table in ('running_pair_binding', 'running_pair_consumed'):
+                for operation in ('UPDATE', 'DELETE'):
+                    name = table + '_no_' + operation.lower()
+                    self.conn.execute(f"CREATE TRIGGER {name} BEFORE {operation} ON {table} BEGIN SELECT RAISE(ABORT, 'immutable pair evidence'); END")
+            self.conn.execute("CREATE TRIGGER running_pair_binding_no_replace BEFORE INSERT ON running_pair_binding WHEN EXISTS (SELECT 1 FROM running_pair_binding) BEGIN SELECT RAISE(ABORT, 'immutable pair binding'); END")
+            self.conn.execute("CREATE TRIGGER running_pair_consumed_no_replace BEFORE INSERT ON running_pair_consumed WHEN EXISTS (SELECT 1 FROM running_pair_consumed WHERE job=NEW.job OR request=NEW.request) BEGIN SELECT RAISE(ABORT, 'immutable pair consumption'); END")
+            self.conn.execute('INSERT INTO running_pair_binding VALUES (1,?,?)', (self._binding(proof), json.dumps(requests)))
+            self.conn.execute('COMMIT')
+            return True
+        except Exception:
+            if self.conn.in_transaction:
+                self.conn.execute('ROLLBACK')
+            return False
+
+    def _same_run(self, record, proof):
+        try:
+            return record[0] == self._binding(proof) and disk_capacity.policy(self.settings) is not None and PairProof.matches_identities(proof, self.identities, self.pair) and PairProof.verify_environment(proof)
+        except Exception:
+            return False
+
+    def _verified_rows(self, proof, requests):
+        st = proof.state
+        if 'workflow_pending' in st or workflow.capacity_waits(st):
+            return False
+        submitted = st.get('submitted')
+        if not isinstance(submitted, list) or any(not isinstance(x, dict) for x in submitted):
+            return False
+        digest = workflow.definition_hash(proof.definition)
+        expected = {workflow.node_key(digest, n['id']): n for n in proof.roots}
+        rows = [db.job(self.conn, jid) for jid in self.pair]
+        if any(r is None for r in rows) or {r['idem_key'] for r in rows} != set(expected):
+            return False
+        now = time.time()
+        for row, rid in zip(rows, requests):
+            node = expected[row['idem_key']]
+            if row['project'] != proof.project['id'] or row['harness'] != 'mock' or row['base_branch'] != proof.project['base_branch'] or row['base_commit'] not in (None, proof.base):
+                return False
+            if db.meta(row).get('sync_req') != rid or type(rid) is not int:
+                return False
+            matches = self.conn.execute('SELECT id FROM jobs WHERE project=? AND idem_key=?', (row['project'], row['idem_key'])).fetchall()
+            if len(matches) != 1 or matches[0][0] != row['id']:
+                return False
+            if not workflow_recovery.verify_receipt(self.conn, row['project'], row['idem_key'], row, st, node['title'].strip()[:120], node['goal'].strip(), [x.strip() for x in node['accept'] if x.strip()], node['role'], now):
+                return False
+            receipt = self.conn.execute('SELECT ts,lane,nonce FROM workflow_accounting_receipts WHERE project=? AND key=?', (row['project'], row['idem_key'])).fetchone()
+            if receipt is None:
+                return False
+            ts, lane, nonce = receipt
+            debit = {'job': row['id'], 'ts': ts, **({'lane': lane} if lane != 'main' else {})}
+            if [x for x in submitted if x.get('job') == row['id']] != [debit]:
+                return False
+            disk_capacity.verify_job(self.conn, self.settings, row['project'], row['idem_key'], nonce, row['id'])
+        return True
+
+    def _consume_sync(self, job, rid):
+        try:
+            self.conn.execute('BEGIN IMMEDIATE')
+            current = db.job(self.conn, job['id'])
+            if current is None or current['cancel_requested'] or current['state'] != 'preparing' or current['step'] != 'sync' or db.meta(current).get('sync_req') != rid:
+                raise ValueError('sync job changed')
+            rows = self.conn.execute("SELECT id,status,payload,result FROM requests WHERE job_id=? AND kind='sync'", (job['id'],)).fetchall()
+            if len(rows) != 1 or rows[0]['id'] != rid or rows[0]['status'] != 'done' or json.loads(rows[0]['payload']) != {'project': job['project']}:
+                raise ValueError('sync not complete')
+            result = json.loads(rows[0]['result'])
+            if not isinstance(result, dict) or result.get('head') != self.verify_pair.base or not isinstance(result.get('bundle'), str):
+                raise ValueError('invalid sync result')
+            self.conn.execute('INSERT INTO running_pair_consumed VALUES (?,?)', (job['id'], rid))
+            self.conn.execute('COMMIT')
+            return True
+        except (ValueError, TypeError, KeyError, sqlite3.Error):
+            if self.conn.in_transaction:
+                self.conn.execute('ROLLBACK')
+            return False
+
+    def tick(self):
+        self.settings = supervisor.load_settings()
+        try:
+            record = self._record()
+        except (sqlite3.Error, ValueError):
+            return
+        # A durable declaration is sufficient for cancellation, even if source
+        # or policy has drifted; inherited finish retains its retirement checks.
+        if record is not None:
+            try:
+                if json.loads(record[0])['jobs'] != list(self.pair):
+                    return
+                for jid in self.pair:
+                    row = db.job(self.conn, jid)
+                    if row is not None and row['cancel_requested'] and row['state'] not in supervisor.TERMINAL:
+                        try:
+                            self.handle_cancel(row)
+                        except Exception:
+                            log.exception('pair cancellation failed')
+            except (ValueError, KeyError, TypeError):
+                return
+        if self.startup_ready is not True:
+            return
+        if record is None:
+            return super().tick()
+        proof = self.verify_pair
+        if type(proof) is not PairProof or not self._same_run(record, proof):
+            return
+        try:
+            requests = json.loads(record[1])
+            if not isinstance(requests, list) or len(requests) != 2 or len(set(requests)) != 2:
+                return
+            with PairProof.locked(proof):
+                self.conn.execute('BEGIN IMMEDIATE')
+                try:
+                    marks = ','.join('?' * len(supervisor.TERMINAL))
+                    foreign = self.conn.execute(f"SELECT 1 FROM jobs WHERE id NOT IN (?,?) AND ((state != 'queued' AND state NOT IN ({marks})) OR phase_container IS NOT NULL OR current_attempt IS NOT NULL OR (cancel_requested != 0 AND state NOT IN ({marks}))) LIMIT 1", (*self.pair, *supervisor.TERMINAL, *supervisor.TERMINAL)).fetchone()
+                    foreign_attempt = self.conn.execute("SELECT 1 FROM attempts WHERE job_id NOT IN (?,?) AND status IN ('running','lost') LIMIT 1", self.pair).fetchone()
+                    foreign_detached = self.conn.execute("SELECT 1 FROM detached_launches d LEFT JOIN attempts a ON a.id=d.attempt_id WHERE a.id IS NULL OR a.job_id NOT IN (?,?) LIMIT 1", self.pair).fetchone()
+                    foreign_request = self.conn.execute("SELECT 1 FROM requests WHERE (job_id IS NULL OR job_id NOT IN (?,?)) AND (status NOT IN ('done','error') OR status IS NULL) LIMIT 1", self.pair).fetchone()
+                    valid = not foreign and not foreign_attempt and not foreign_detached and not foreign_request and self._same_run(record, proof) and self._verified_rows(proof, requests)
+                finally:
+                    self.conn.execute('ROLLBACK')
+                if not valid:
+                    return
+                for jid, rid in zip(self.pair, requests):
+                    row = db.job(self.conn, jid)
+                    if row['state'] not in supervisor.ACTIVE or row['cancel_requested']:
+                        continue
+                    if not self._same_run(record, proof):
+                        return
+                    if row['step'] == 'sync':
+                        if not self._consume_sync(row, rid):
+                            continue
+                    elif not self.conn.execute('SELECT 1 FROM running_pair_consumed WHERE job=? AND request=?', (jid, rid)).fetchone():
+                        continue
+                    intent = db.meta(row).get('finish_pending')
+                    if intent:
+                        self.finish(jid, **intent)
+                    else:
+                        self.guard(row, self.advance)
+        except Exception:
+            if self.conn.in_transaction:
+                self.conn.execute('ROLLBACK')
+            log.exception('paired lifecycle held')

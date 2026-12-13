@@ -346,6 +346,12 @@ class CancelLifecycle(unittest.TestCase):
                 row = db.job(self.conn, JOB)
                 self.assertEqual((row['phase_container'], row['current_attempt']), (NAME, ATTEMPT))
                 self.assertFalse(self.conn.in_transaction)
+                rows = self.conn.execute("SELECT data FROM events WHERE job_id=? AND kind='runtime'", (JOB,)).fetchall()
+                self.assertEqual(len(rows), 1)
+                record = json.loads(rows[0][0])
+                self.assertEqual(record['attempt'], ATTEMPT)
+                self.assertRegex(record['release_sha256'], '^[0-9a-f]{64}$')
+                self.assertRegex(record['policy_sha256'], '^[0-9a-f]{64}$')
                 raise subprocess.TimeoutExpired(args, kwargs['timeout'])
             if args[0] == 'ps':
                 return subprocess.CompletedProcess(args, 0, NAME + '\n', '')

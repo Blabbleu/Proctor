@@ -29,6 +29,8 @@ class WorkflowSyncGuardTests(unittest.TestCase):
             sup = Mock(spec=Supervisor)
             sup.request_result.return_value = ({'bundle': str(bundle), 'head': base}, {'status': 'done'})
             sup.mirror.return_value = root / 'mirror.git'
+            sup.job_mirror.side_effect = lambda job: Supervisor.job_mirror(sup, job)
+            sup.import_mirror.side_effect = lambda job, project, res: Supervisor.import_mirror(sup, job, project, res)
             project = {'id': 'sample', 'base_branch': 'main', 'data': {'copy': [], 'mount_ro': []}}
             key = 'workflow-' + 'f' * 64 + '-child'
             for proof in [None, {'base_branch':'other','project':'sample','key':key,'candidates':[base]},

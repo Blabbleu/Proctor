@@ -20,7 +20,7 @@ class OpenCodeHarnessTests(unittest.TestCase):
         self.assertEqual(harness.default_harness_for("gpt-test", project), "codex")
 
     def test_submit_records_selection_and_refuses_missing_binary(self):
-        from proctor import cli, db
+        from proctor import commands as cli, db
         conn = sqlite3.connect(":memory:", isolation_level=None)
         self.addCleanup(conn.close)
         conn.row_factory = sqlite3.Row
@@ -72,7 +72,7 @@ class OpenCodeHarnessTests(unittest.TestCase):
             self.assertEqual(adapter.parse(Path(d))["subtype"], "success")
 
     def test_missing_settings_harness_rejected_without_keyerror(self):
-        from proctor import cli, db
+        from proctor import commands as cli, db
         conn = sqlite3.connect(":memory:", isolation_level=None)
         self.addCleanup(conn.close)
         conn.row_factory = sqlite3.Row
@@ -122,7 +122,7 @@ class OpenCodeHarnessTests(unittest.TestCase):
                 self.assertIsNone(harness._read_opencode_events(Path(d)))
 
     def test_opencode_rejects_non_openai_explicit_or_role_model(self):
-        from proctor import cli, db
+        from proctor import commands as cli, db
         conn = sqlite3.connect(":memory:", isolation_level=None)
         self.addCleanup(conn.close)
         conn.row_factory = sqlite3.Row

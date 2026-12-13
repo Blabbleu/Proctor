@@ -29,6 +29,14 @@ from proctor.common import (ACTIVE, APP, STATE, TERMINAL, ProjectError, db_meta_
                               role_violations, tail_text, read_regular_bytes)
 from proctor.broker import quota_block_reason, remaining_allowance  # noqa: E402
 
+from proctor.release import record_attempt, release_id
+
+def runtime_id():
+    # The CLI is a maintenance stub while the service boots. Fingerprint the
+    # complete release only once we can actually admit a launch.
+    return release_id(Path(__file__).resolve().parent)
+
+
 log = logging.getLogger("proctor-supervisor")
 RUNNER = APP.parent / "runner"
 STOP = False
@@ -197,6 +205,17 @@ class Supervisor:
 
     def mirror(self, pid) -> Path:
         return STATE / "repos" / f"{pid}.git"
+
+    def job_mirror(self, job) -> Path:
+        return self.mirror(job['project'])
+
+    def import_mirror(self, job, project, res):
+        mirror = self.job_mirror(job)
+        if not mirror.exists():
+            subprocess.run(["git", "init", "-q", "--bare", str(mirror)], check=True)
+        git(mirror, "fetch", "-q", "--no-tags", res["bundle"], f"+refs/heads/{project['base_branch']}:refs/remotes/source/{project['base_branch']}")
+        head = git(mirror, "rev-parse", f"refs/remotes/source/{project['base_branch']}").stdout.strip()
+        return mirror, head
 
     def notify(self, job_id, text):
         if self.conn.execute("SELECT notify FROM jobs WHERE id=?", (job_id,)).fetchone()[0]:
@@ -420,7 +439,7 @@ class Supervisor:
         h = hashlib.sha256(base.encode())
         files = {}
         for rel in project["runner"].get("context_files", []):
-            r = git(self.mirror(project["id"]), "show", f"{job['base_commit']}:{rel}", check=False)
+            r = git(self.job_mirror(job), "show", f"{job['base_commit']}:{rel}", check=False)
             if r.returncode:
                 raise Blocked("blocked_environment", f"context file {rel} missing at base commit")
             files[rel] = r.stdout
@@ -469,7 +488,7 @@ class Supervisor:
             if f.is_file():
                 f.unlink()
         rc, msg = self.run_blocking(job, project, f"export-{tag}", "export",
-                                    [(str(jd / "work"), "/w", "ro"), (str(self.mirror(job["project"])), "/mirror", "ro"),
+                                    [(str(jd / "work"), "/w", "ro"), (str(self.job_mirror(job)), "/mirror", "ro"),
                                      (str(jd / "in"), "/job/in", "ro"), (str(out), "/job/out", "rw")],
                                     {"PROCTOR_BASE": job["base_commit"], "HOME": "/tmp"}, timeout=300)
         if rc != 0:
@@ -519,6 +538,7 @@ class Supervisor:
             self.conn.execute("UPDATE attempts SET container=? WHERE id=?", (name, aid))
             self.upd(jid, phase_container=name, phase_started_at=now(), phase_deadline=deadline, kill_reason=None)
             self.conn.execute("INSERT INTO detached_launches(attempt_id, daemon_id) VALUES (?,?)", (aid, daemon_id))
+            record_attempt(self.conn, jid, aid, runtime_id(), project, self.settings)
             self.conn.execute("COMMIT")
         except BaseException:
             if self.conn.in_transaction:
@@ -595,7 +615,7 @@ class Supervisor:
         os.chmod(stage_in / "checks.json", 0o664)
         minutes = max(5, sum(c["timeout"] for c in project["checks"]) / 60 + 10)
         self.upd(job["id"], step=stage.split("-")[0])
-        mounts = [(str(self.mirror(job["project"])), "/mirror", "ro"), (str(stage_in), "/job/in", "ro"),
+        mounts = [(str(self.job_mirror(job)), "/mirror", "ro"), (str(stage_in), "/job/in", "ro"),
                   (str(out), "/job/out", "rw")]
         env = {"PROCTOR_COMMIT": commit, "PROCTOR_BASE_COMMIT": job["base_commit"], "PROCTOR_BRANCH": f"proctor/{job['id']}", "HOME": "/tmp"}
         if any(c.get("data") for c in project["checks"]):
@@ -694,11 +714,7 @@ class Supervisor:
             if not self.step_snapshot(job, project):
                 return
             job = db.job(self.conn, job["id"])
-        mirror = self.mirror(project["id"])
-        if not mirror.exists():
-            subprocess.run(["git", "init", "-q", "--bare", str(mirror)], check=True)
-        git(mirror, "fetch", "-q", "--no-tags", res["bundle"], f"+refs/heads/{project['base_branch']}:refs/remotes/source/{project['base_branch']}")
-        head = git(mirror, "rev-parse", f"refs/remotes/source/{project['base_branch']}").stdout.strip()
+        mirror, head = self.import_mirror(job, project, res)
         if head != res["head"]:
             raise Blocked("blocked_environment", "bundle head does not match reported source head")
         if (job["idem_key"] or "").startswith("workflow-") or "workflow_base_guard" in m:
@@ -726,7 +742,7 @@ class Supervisor:
             self.root_rm(work)
         self.mkdir(work)
         rc, msg = self.run_blocking(job, project, "clone", "clone",
-                                    [(str(self.mirror(project["id"])), "/mirror", "ro"), (str(work), "/work", "rw"),
+                                    [(str(self.job_mirror(job)), "/mirror", "ro"), (str(work), "/work", "rw"),
                                      (str(self.mkdir(jd / "out" / "clone")), "/job/out", "rw")],
                                     {"PROCTOR_COMMIT": head, "PROCTOR_BRANCH": f"proctor/{job['id']}", "HOME": "/tmp"}, timeout=300)
         if rc:
@@ -1039,7 +1055,7 @@ class Supervisor:
 
     def prepare_candidate(self, job, patch: Path):
         """Apply once; enumerate the exact immutable tree before recording any candidate ref."""
-        mirror = self.mirror(job["project"])
+        mirror = self.job_mirror(job)
         with tempfile.TemporaryDirectory(prefix='.candidate-', dir=self.jdir(job['id'])) as tmp:
             env = {'GIT_INDEX_FILE': str(Path(tmp) / 'index')}
             git(mirror, 'read-tree', job['base_commit'], env=env)
@@ -1064,7 +1080,7 @@ class Supervisor:
 
     def freeze_candidate(self, job, tree):
         """Record only the tree whose paths already passed both scope policies."""
-        mirror = self.mirror(job['project'])
+        mirror = self.job_mirror(job)
         msg = f"proctor {job['id']}: {job['title']}\n\nTask: {job['goal'][:1500]}\n\nGenerated by proctor ({job['harness']}/{job['model']}), round {job['round']}.\n"
         cenv = {"GIT_AUTHOR_NAME": "proctor", "GIT_AUTHOR_EMAIL": "proctor@localhost",
                 "GIT_COMMITTER_NAME": "proctor", "GIT_COMMITTER_EMAIL": "proctor@localhost"}
@@ -1119,7 +1135,7 @@ class Supervisor:
             pub = json.loads(job["publication"])
             if pub.get("done"):
                 return self.finish(job["id"], "ready_for_review", "required checks pass on the frozen candidate")
-        mirror = self.mirror(project["id"])
+        mirror = self.job_mirror(job)
         branch = f"proctor/{job['id']}"
         art = self.mkdir(self.jdir(job["id"]) / "artifacts")
         final = art / "candidate.patch"
@@ -1408,6 +1424,10 @@ class Supervisor:
                     log.exception("job %s pending termination not completed", j["id"])
             else:
                 self.guard(j, self.advance)
+        self.admit_jobs(active, pending)
+
+    def admit_jobs(self, active, pending):
+        """Default serial admission; subclasses may impose stricter lab policy."""
         if not active and not self.conn.execute(f"SELECT 1 FROM jobs WHERE {pending} LIMIT 1", TERMINAL).fetchone():
             # A job paused on one provider's quota resumes first; while it waits, queued jobs on a
             # provider that is not blocked may run (still one active worker at a time).
@@ -1454,6 +1474,9 @@ class Supervisor:
 
     def run(self):
         self.recover()
+        # This is after ledger initialization and startup recovery writes, not
+        # merely after the jobs table becomes visible to other processes.
+        log.info("startup recovery complete")
         while not STOP:
             try:
                 self.tick()

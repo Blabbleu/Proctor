@@ -166,10 +166,25 @@ class Store:
         return st
 
     @contextlib.contextmanager
-    def locked(self):
-        """Exclusive lock + state load; the state dict is written back atomically on normal exit."""
+    def locked(self, *, durable=False, readonly=False):
+        """Lock and load state; readonly never initializes, prunes, or writes it."""
         if self._held:
             raise RuntimeError("state lock is not re-entrant")
+        if readonly:
+            from . import capacity_release
+            with capacity_release._locked_state(self.pid) as result:
+                if result is None:
+                    raise OrchError('orchestrator state missing')
+                st, verify = result
+                if st.get('enabled_at') is None:
+                    raise OrchError('orchestrator state not initialized')
+                self._held = True
+                try:
+                    yield st
+                    verify()
+                finally:
+                    self._held = False
+            return
         self.ensure()
         with open(self.path(".lock"), "a") as lk:
             fcntl.flock(lk, fcntl.LOCK_EX)
@@ -182,7 +197,11 @@ class Store:
                 yield st
                 if 'workflow_pending' not in st:
                     prune_submitted(st, clock())
-                self.write("state.json", json.dumps(st, indent=1, sort_keys=True, default=str) + "\n")
+                if durable:
+                    from . import workflow_recovery
+                    workflow_recovery.durable_state(self, st)
+                else:
+                    self.write("state.json", json.dumps(st, indent=1, sort_keys=True, default=str) + "\n")
             finally:
                 self._held = False
                 fcntl.flock(lk, fcntl.LOCK_UN)
@@ -530,7 +549,7 @@ def pick_lane(conn, settings, pid, p, st, model, t, role) -> str:
     return "main"
 
 
-def capacity(conn, settings, pid, p, st, view, model="", t=None, lane="main") -> dict:
+def capacity(conn, settings, pid, p, st, view, model="", t=None, lane="main", expected_queued_id=None) -> dict:
     t = t or clock()
     o = p["orchestrator"]
     reasons = []
@@ -540,7 +559,7 @@ def capacity(conn, settings, pid, p, st, view, model="", t=None, lane="main") ->
     act = active_job(conn, pid)
     if not p["enabled"]:
         reasons.append("project is disabled in the registry")
-    if act:
+    if act and not (act['id'] == expected_queued_id and act['state'] == 'queued'):
         reasons.append(f"job {act['id']} is {act['state']} (one active job per project)")
     today = [s for s in main_subs if same_day(s["ts"], t, settings)]
     day_reset = next_midnight(t, settings) if len(today) >= o["max_tasks_per_day"] and lane == "main" else None
@@ -647,11 +666,13 @@ def _cli():
     return cli
 
 
-def submit_as_orchestrator(fn, ns, conn) -> dict:
+def submit_as_orchestrator(fn, ns, conn, *, before_insert=None) -> dict:
     """Run the cli submit/retry path inside one write transaction and tag the new job with
     meta.origin = orchestrator before the supervisor can see it (cmd_submit has no meta parameter)."""
     conn.execute("BEGIN IMMEDIATE")
     try:
+        if before_insert is not None:
+            before_insert()
         res = run_cli(fn, ns, conn)
         if res.get("duplicate"):
             conn.execute("ROLLBACK")
@@ -666,6 +687,15 @@ def submit_as_orchestrator(fn, ns, conn) -> dict:
                          (reservation['nonce'], reservation['lane'], res['id']))
             conn.execute("UPDATE jobs SET meta=json_set(meta, '$.workflow_base_guard', json(?)) WHERE id=?",
                          (json.dumps(ns._workflow_base_guard), res['id']))
+            from . import disk_capacity
+            try:
+                disk_capacity.reserve(conn, ns._workflow_disk_settings, ns.project,
+                                      reservation['key'], reservation['nonce'], res['id'])
+            except disk_capacity.CapacityDenied:
+                # Propagate only after the outer handler successfully rolls back.
+                raise
+            except disk_capacity.CapacityError as exc:
+                raise OrchError(str(exc)) from exc
         conn.execute("COMMIT")
         return res
     except BaseException:
@@ -711,12 +741,18 @@ def analyze(conn, settings, pid, p, st) -> dict:
     rcap = capacity(conn, settings, pid, p, st, view, rmodel, lane="research") \
         if p["orchestrator"]["research_tasks_per_night"] > 0 and rrole in p["roles"] else None
     review = needs_review(conn, pid, st)
+    # Opt in for an imported swe-pilot instance; public Proctor's default remains unchanged.
+    hold_h = p["orchestrator"].get("hold_recheck_hours", 24)
+    holds = bool(os.environ.get("PROCTOR_LEGACY_HOLD_RECHECK") == "1" and hold_h and not review
+                 and not cap["active"] and cap["open_reviews"] >= cap["max_open"]
+                 and clock() - (st["last_wake"] or st["enabled_at"] or 0) > hold_h * 3600)
     return {"pid": pid, "p": p, "st": st, "view": view, "store": store, "cap": cap, "rcap": rcap, "review": review,
             "decisions_sha": dsha, "decisions_changed": dsha is not None and dsha != st["decisions_sha"],
             "needs": [n for n, ok in (("review", bool(review)),
                                       ("decisions", dsha is not None and dsha != st["decisions_sha"]),
                                       ("plan", cap["ok"]),
-                                      ("research", bool(rcap and rcap["ok"]))) if ok]}
+                                      ("research", bool(rcap and rcap["ok"])),
+                                      ("holds", holds)) if ok]}
 
 
 
@@ -796,6 +832,12 @@ def build_context(conn, settings, an, header: list[str] | None = None) -> str:
     if not o["enabled"]:
         L.append("NOTE: [orchestrator].enabled = false for this project; the gate will not wake the agent for it.")
     L += ["", f"needs now: {', '.join(an['needs']) or 'nothing'}", ""]
+    if "holds" in an["needs"]:
+        L += ["HOLDS: every review slot has been held with no wake for "
+              f"{o.get('hold_recheck_hours', 24)} h. Re-check each held job (still fast-forwardable? approval pending or "
+              "unanswered? QA verdict current?). Follow the existing approval and merge rules. Ask the owner only "
+              "for decisions that still need them. If nothing changed and the owner was already reminded in the last 24 h, "
+              "reply [SILENT].", ""]
     view = an["view"].load()
     L.append(f"## Base branch `{p['base_branch']}` of {p['source']['path']}")
     if view.ok:
@@ -886,7 +928,7 @@ def cmd_gate(a, conn):
         else:
             lines.append(f"{pid}: idle — nothing to review, no new decisions; plan blocked: " + "; ".join(an["cap"]["reasons"]))
     if cands:
-        prio = {"review": 0, "decisions": 1, "plan": 2, "research": 2}
+        prio = {"review": 0, "decisions": 1, "plan": 2, "research": 2, "holds": 3}
         cands.sort(key=lambda an: (prio[an["needs"][0]], an["st"]["last_wake"] or 0, an["pid"]))
         an, store = cands[0], cands[0]["store"]
         with store.locked() as st:
@@ -972,7 +1014,9 @@ def cmd_review(a, conn):
     emit(a, {**obj, "text": "\n".join(L)} if a.json else obj, "\n".join(L))
 
 
-def cmd_submit(a, conn):
+def cmd_submit(a, conn, *, lab_pin=None):
+    if lab_pin is not None and (a.force or a.harness != 'mock' or a.model is not None):
+        raise OrchError('lab admission requires the mock harness without model override or force')
     p = need_orch(a.project)
     settings = load_settings()
     acc = [x.strip() for x in (a.accept or []) if x.strip()]
@@ -990,10 +1034,48 @@ def cmd_submit(a, conn):
                             if role else None)
     model = resolve_model(p, req_model, hname)
     store = Store(a.project)
-    with store.locked() as st:
+    with store.locked(durable=bool(getattr(a, 'workflow_key', None))) as st:
         workflow_key = getattr(a, "workflow_key", None)
+        expected_sibling = None
+        lab_recheck = None
+        if lab_pin is not None:
+            import copy
+            from . import lab_admission, workflow
+            pin = copy.deepcopy(lab_pin)
+            definition = copy.deepcopy(getattr(a, 'workflow_definition', None))
+            node_id = getattr(a, 'workflow_node', None)
+            try:
+                if 'workflow_pending' in st or a.force or not workflow_key:
+                    raise lab_admission.LabAdmissionError('pending workflow, force, or missing key')
+                first_id = lab_admission.verify(conn, p, settings, st, definition, node_id, pin, clock())
+                node = next(n for n in definition['nodes'] if n['id'] == node_id)
+                if (title != node['title'].strip()[:120] or goal != node['goal'].strip()
+                        or acc != [x.strip() for x in node['accept'] if x.strip()] or role != node['role']
+                        or workflow_key != workflow.node_key(pin['digest'], node_id)):
+                    raise lab_admission.LabAdmissionError('second root payload mismatch')
+            except (lab_admission.LabAdmissionError, StopIteration, KeyError, TypeError) as exc:
+                raise OrchError(f'lab admission refused: {exc}') from exc
+            expected_sibling = first_id
+            def lab_recheck():
+                try:
+                    current_settings = load_settings()
+                    if disk_capacity.policy(current_settings) != disk_capacity.policy(settings):
+                        raise lab_admission.LabAdmissionError('disk policy changed')
+                    if lab_admission.verify(conn, need_orch(a.project), current_settings, st, definition, node_id, pin, clock()) != first_id:
+                        raise lab_admission.LabAdmissionError('first job changed')
+                except lab_admission.LabAdmissionError as exc:
+                    raise OrchError(f'lab admission refused: {exc}') from exc
         if workflow_key:
-            from . import workflow_recovery
+            from . import workflow_recovery, disk_capacity, workflow
+            try:
+                disk_policy = disk_capacity.check_policy(conn, settings)
+                waits = workflow.capacity_waits(st)
+                if getattr(a, '_workflow_wait_only', False) and workflow_key not in waits:
+                    raise OrchError('workflow capacity wait no longer exists')
+                if any(pin != disk_policy for pin in waits.values()):
+                    raise OrchError('workflow capacity wait policy changed or unavailable')
+            except disk_capacity.CapacityError as exc:
+                raise OrchError(str(exc)) from exc
             if "workflow_pending" in st:
                 raise OrchError("workflow submission requires operator reconciliation")
             from . import dependency_proof, workflow
@@ -1004,15 +1086,22 @@ def cmd_submit(a, conn):
             if rows:
                 if len(rows) != 1 or not workflow_recovery.verify_receipt(conn, a.project, workflow_key, rows[0], st, title, goal, acc, role, clock()):
                     raise OrchError("workflow job accounting mismatch; operator reconciliation required")
+                try:
+                    disk_capacity.verify_job(conn, settings, a.project, workflow_key,
+                                             json.loads(rows[0]['meta'])['workflow_reservation'], rows[0]['id'])
+                except (disk_capacity.CapacityError, ValueError, KeyError, TypeError) as exc:
+                    raise OrchError(f"disk capacity replay refused: {exc}") from exc
                 emit(a, {"id": rows[0]["id"], "state": rows[0]["state"], "duplicate": True}, "duplicate workflow job")
                 return
             workflow_recovery.receipts(conn)
             if conn.execute('SELECT 1 FROM workflow_accounting_receipts WHERE project=? AND key=?', (a.project, workflow_key)).fetchone():
                 raise OrchError("workflow receipt without job; operator reconciliation required")
+            if workflow_key not in waits and len(waits) >= 128:
+                raise OrchError('workflow capacity wait limit reached')
             candidates = dependency_proof.collect(conn, p, st, definition, node_id)
         t = clock()
         lane = pick_lane(conn, settings, a.project, p, st, model, t, role)
-        cap = capacity(conn, settings, a.project, p, st, BranchView(p), model, t, lane=lane)
+        cap = capacity(conn, settings, a.project, p, st, BranchView(p), model, t, lane=lane, expected_queued_id=expected_sibling)
         if not cap["ok"]:
             raise OrchError("submit refused: " + "; ".join(cap["reasons"]))
         if not a.force:
@@ -1028,7 +1117,7 @@ def cmd_submit(a, conn):
             # Persist a write-ahead hold under the same project lock. If the process
             # dies after SQLite admission but before state accounting, later
             # orchestrator submissions fail closed instead of evading caps.
-            st["workflow_pending"] = workflow_recovery.reservation(key, lane, t, title, goal, acc, role)
+            st["workflow_pending"] = workflow_recovery.reservation(key, lane, t, title, goal, acc, role, disk_policy)
             workflow_recovery.durable_state(store, st)
         ns = argparse.Namespace(project=a.project, goal=goal, accept=acc, title=title, harness=a.harness,
                      model=req_model or (p["orchestrator"]["task_model"] or None) if hname != "mock" else None,
@@ -1037,7 +1126,26 @@ def cmd_submit(a, conn):
             ns._workflow_base_guard = {"key": key, "project": a.project, "base_branch": p["base_branch"], "candidates": candidates}
             ns._workflow_auth = _cli()._WORKFLOW_AUTH
             ns._workflow_reservation = st['workflow_pending']
-        res = submit_as_orchestrator(_cli().cmd_submit, ns, conn)
+            ns._workflow_disk_settings = settings
+        from . import disk_capacity
+        try:
+            if lab_recheck is None:
+                res = submit_as_orchestrator(_cli().cmd_submit, ns, conn)
+            else:
+                res = submit_as_orchestrator(_cli().cmd_submit, ns, conn, before_insert=lab_recheck)
+        except disk_capacity.CapacityDenied as exc:
+            # This specific denial occurs before COMMIT, after the transaction
+            # rollback. Do not clear holds for ambiguous failures or surviving work.
+            if (workflow_key and not conn.in_transaction
+                    and not conn.execute('SELECT 1 FROM jobs WHERE project=? AND idem_key=?',
+                                         (a.project, workflow_key)).fetchone()
+                    and not disk_capacity.claim_exists(conn, a.project, workflow_key)
+                    and not conn.execute('SELECT 1 FROM workflow_accounting_receipts WHERE project=? AND key=?',
+                                         (a.project, workflow_key)).fetchone()):
+                st.setdefault('workflow_capacity_waits', {})[workflow_key] = disk_policy
+                del st['workflow_pending']
+                workflow_recovery.durable_state(store, st)
+            raise OrchError(str(exc)) from exc
         if res.get("duplicate"):
             if workflow_key:
                 raise OrchError("unexpected duplicate after workflow reservation; operator reconciliation required")
