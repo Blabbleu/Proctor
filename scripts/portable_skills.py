@@ -14,6 +14,8 @@ import uuid
 NAMES = {"proctor", "proctor-swarm", "proctor-orchestrator", "proctor-devops", "proctor-strategy"}
 ID = re.compile(r"[0-9a-f]{32}\Z")
 SHA = re.compile(r"[0-9a-f]{64}\Z")
+JSON_LIMIT = 1024 * 1024
+FILE_LIMIT = 8 * 1024 * 1024
 VERSION = re.compile(r"[0-9]+\.[0-9]+\.[0-9]+\Z")
 
 
@@ -34,9 +36,21 @@ def object_no_duplicates(pairs):
     return result
 
 
+def read_bounded(path, limit):
+    # Never follow the final component or block on a substituted FIFO.
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, "rb") as stream:
+        info = os.fstat(stream.fileno())
+        if not stat.S_ISREG(info.st_mode) or info.st_size > limit:
+            fail("invalid or oversized file")
+        raw = stream.read(limit + 1)
+        if len(raw) > limit:
+            fail("oversized file")
+        return raw
+
+
 def read_json(path):
-    require_file(path)
-    raw = path.read_bytes()
+    raw = read_bounded(path, JSON_LIMIT)
     try:
         result = json.loads(raw, object_pairs_hook=object_no_duplicates)
     except (ValueError, UnicodeDecodeError) as exc:
@@ -95,6 +109,7 @@ def verify_bundle(root, expected_manifest=None, installed=False):
     compat = manifest["compatibility"]
     if (type(manifest["schema"]) is not int or manifest["schema"] != 1 or
         not isinstance(manifest["version"], str) or not VERSION.fullmatch(manifest["version"]) or
+        not isinstance(compat, dict) or type(compat.get("manifest_schema")) is not int or
         compat != {"manifest_schema": 1, "skill_format": "hermes-skill-md-v1", "minimum_python": "3.11", "platforms": ["linux"]} or
         sys.version_info < (3, 11) or not sys.platform.startswith("linux")):
         fail("incompatible manifest or runtime")
@@ -124,7 +139,7 @@ def verify_bundle(root, expected_manifest=None, installed=False):
     for name, value in files.items():
         p = root.joinpath(*PurePosixPath(name).parts)
         require_file(p)
-        if digest(p.read_bytes()) != value:
+        if digest(read_bounded(p, FILE_LIMIT)) != value:
             fail("hash mismatch: " + name)
     return manifest, raw
 
@@ -139,7 +154,7 @@ def read_state(control):
     require_dir(control / "generations")
     require_file(control / "lock")
     state, _ = read_json(control / "state.json")
-    if not isinstance(state, dict) or set(state) != {"schema", "current", "previous", "manifests"} or state["schema"] != 1:
+    if not isinstance(state, dict) or set(state) != {"schema", "current", "previous", "manifests"} or type(state["schema"]) is not int or state["schema"] != 1:
         fail("invalid state")
     current, previous, manifests = state["current"], state["previous"], state["manifests"]
     if (not isinstance(current, str) or not ID.fullmatch(current) or
@@ -215,7 +230,7 @@ def update(source, target):
             out.parent.mkdir(parents=True, exist_ok=True)
             # Exclusive create and re-verification protect against stale copies.
             with out.open("xb") as stream:
-                stream.write(src.read_bytes())
+                stream.write(read_bounded(src, FILE_LIMIT))
         (dest / "manifest.json").write_bytes(raw)
         verify_bundle(dest, digest(raw), installed=True)
         state["manifests"][gen] = digest(raw)
@@ -238,6 +253,40 @@ def rollback(target):
     print("rolled back; active: %s" % (control / "generations" / state["current"]))
 
 
+def status(source, target):
+    # Expose only reviewed version and manifest digest; never emit paths, names,
+    # error text or file contents. This does not lock or modify the store.
+    result = {"status": "unverifiable", "source": None, "installed": None}
+    code = 4
+    try:
+        manifest, raw = verify_bundle(source)
+        result["source"] = {"version": manifest["version"], "manifest_sha256": digest(raw)}
+        try:
+            target.lstat()
+        except FileNotFoundError:
+            result["status"], code = "missing", 3
+        else:
+            require_dir(target)
+            control = target / ".proctor-skills"
+            try:
+                control.lstat()
+            except FileNotFoundError:
+                result["status"], code = "missing", 3
+            else:
+                state = read_state(control)
+                installed, _ = verify_generation(control, state, state["current"])
+                pin = state["manifests"][state["current"]]
+                result["installed"] = {"version": installed["version"], "manifest_sha256": pin}
+                if pin == digest(raw):
+                    result["status"], code = "current", 0
+                else:
+                    result["status"], code = "drift", 2
+    except (Conflict, OSError, ValueError, RecursionError):
+        pass
+    print(json.dumps(result, sort_keys=True, separators=(",", ":")))
+    return code
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="command", required=True)
@@ -248,10 +297,15 @@ def main():
     install = sub.add_parser("update", help="install or update core, retaining previous generation")
     install.add_argument("--source", type=Path, required=True)
     install.add_argument("--target", type=Path, required=True)
+    report = sub.add_parser("status", help="report verified versions and drift without writes")
+    report.add_argument("--source", type=Path, required=True)
+    report.add_argument("--target", type=Path, required=True)
     back = sub.add_parser("rollback", help="swap current and previous generations")
     back.add_argument("--target", type=Path, required=True)
     args = parser.parse_args()
     try:
+        if args.command == "status":
+            return status(args.source, args.target)
         if args.command == "verify":
             if args.source:
                 manifest, _ = verify_bundle(args.source)

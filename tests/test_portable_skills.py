@@ -15,8 +15,9 @@ SOURCE = ROOT / "skills"
 
 class PortableSkillsTest(unittest.TestCase):
     def setUp(self):
-        # Keep private test fixtures for inspection; do not delete user data.
-        self.root = Path(tempfile.mkdtemp(prefix="portable-skills-test-"))
+        fixture = tempfile.TemporaryDirectory(prefix="portable-skills-test-")
+        self.addCleanup(fixture.cleanup)
+        self.root = Path(fixture.name)
         self.source = self.root / "source"
         shutil.copytree(SOURCE, self.source)
         self.target = self.root / "target"
@@ -200,6 +201,179 @@ class PortableSkillsTest(unittest.TestCase):
         path.symlink_to(self.root / "outside")
         self.update(ok=False)
         self.assertTrue(path.is_symlink())
+
+
+    def status(self, expected):
+        result = subprocess.run([sys.executable, "-B", str(CLI), "status",
+                                 "--source", str(self.source), "--target", str(self.target)],
+                                text=True, capture_output=True)
+        self.assertEqual(result.returncode, expected, result.stdout + result.stderr)
+        self.assertEqual(result.stderr, "")
+        self.assertNotIn(str(self.root), result.stdout)
+        self.assertNotIn("secret private knowledge", result.stdout)
+        return json.loads(result.stdout)
+
+    def snapshot(self):
+        result = {}
+        for p in self.root.rglob("*"):
+            key = str(p.relative_to(self.root))
+            info = p.lstat()
+            metadata = (info.st_mode, info.st_uid, info.st_gid, info.st_mtime_ns, info.st_ctime_ns)
+            value = ("symlink", str(p.readlink())) if p.is_symlink() else (
+                ("file", p.read_bytes()) if p.is_file() else ("dir",))
+            result[key] = (metadata, value)
+        return result
+
+    def test_status_missing_current_drift_read_only_and_private(self):
+        local = self.target / "local" / "notes.md"
+        local.parent.mkdir()
+        local.write_text("secret private knowledge")
+        before = self.snapshot()
+        result = self.status(3)
+        self.assertEqual(result["status"], "missing")
+        self.assertEqual(result["installed"], None)
+        self.assertEqual(result["source"]["version"], "1.0.0")
+        self.assertEqual(before, self.snapshot())
+        self.update()
+        before = self.snapshot()
+        result = self.status(0)
+        self.assertEqual(result["status"], "current")
+        self.assertEqual(result["source"], result["installed"])
+        self.assertEqual(result["installed"]["manifest_sha256"], self.state()["manifests"][self.state()["current"]])
+        self.assertEqual(before, self.snapshot())
+        self.modify_source()
+        before = self.snapshot()
+        result = self.status(2)
+        self.assertEqual(result["status"], "drift")
+        self.assertEqual(result["source"]["version"], "1.0.1")
+        self.assertEqual(result["installed"]["version"], "1.0.0")
+        self.assertEqual(before, self.snapshot())
+
+    def test_status_unverifiable_for_tampering_and_partial_install(self):
+        self.update()
+        (self.current() / "proctor" / "secret private knowledge").write_text("secret private knowledge")
+        before = self.snapshot()
+        result = self.status(4)
+        self.assertEqual(result["status"], "unverifiable")
+        self.assertEqual(before, self.snapshot())
+        shutil.rmtree(self.target / ".proctor-skills")
+        (self.target / ".proctor-skills").mkdir()
+        self.assertEqual(self.status(4)["status"], "unverifiable")
+        ref = self.source / "proctor/references/public-interfaces.md"
+        ref.write_text("secret private knowledge")
+        self.assertEqual(self.status(4)["status"], "unverifiable")
+
+    def test_status_missing_target_and_broken_control_symlink(self):
+        self.target.rmdir()
+        self.assertEqual(self.status(3)["status"], "missing")
+        self.target.mkdir()
+        (self.target / ".proctor-skills").symlink_to(self.root / "nonexistent")
+        self.assertEqual(self.status(4)["status"], "unverifiable")
+
+    def test_boolean_and_float_schemas_rejected(self):
+        path = self.source / "manifest.json"
+        original = json.loads(path.read_text())
+        for field in ("schema", "manifest_schema"):
+            for value in (True, 1.0):
+                manifest = json.loads(json.dumps(original))
+                if field == "schema":
+                    manifest[field] = value
+                else:
+                    manifest["compatibility"][field] = value
+                path.write_text(json.dumps(manifest))
+                self.source_verify(ok=False)
+                self.assertEqual(self.status(4)["status"], "unverifiable")
+        path.write_text(json.dumps(original))
+        self.update()
+        state_path = self.target / ".proctor-skills" / "state.json"
+        state = json.loads(state_path.read_text())
+        for value in (True, 1.0):
+            state["schema"] = value
+            state_path.write_text(json.dumps(state))
+            self.verify_target(ok=False)
+            self.assertEqual(self.status(4)["status"], "unverifiable")
+
+    def test_oversized_inputs_are_rejected(self):
+        path = self.source / "manifest.json"
+        original = path.read_bytes()
+        path.write_bytes(original + b" " * (1024 * 1024 + 1))
+        self.source_verify(ok=False)
+        self.assertEqual(self.status(4)["status"], "unverifiable")
+        path.write_bytes(original)
+        self.update()
+        state = self.target / ".proctor-skills" / "state.json"
+        state.write_bytes(state.read_bytes() + b" " * (1024 * 1024 + 1))
+        self.verify_target(ok=False)
+        self.assertEqual(self.status(4)["status"], "unverifiable")
+
+
+
+    def test_status_rollback_pin_tampering_and_no_writable_lock(self):
+        self.update()
+        self.modify_source()
+        self.update()
+        lock = self.target / ".proctor-skills" / "lock"
+        lock.chmod(0o400)
+        try:
+            first = self.status(0)
+            self.assertEqual(first, self.status(0))
+        finally:
+            lock.chmod(0o600)
+        self.cli("rollback", "--target", self.target)
+        self.assertEqual(self.status(2)["status"], "drift")
+        manifest = self.current() / "manifest.json"
+        manifest.write_bytes(manifest.read_bytes() + b" ")
+        before = self.snapshot()
+        self.assertEqual(self.status(4)["status"], "unverifiable")
+        self.assertEqual(before, self.snapshot())
+
+    def test_status_source_tamper_and_oversized_skill(self):
+        self.update()
+        ref = self.source / "proctor/references/public-interfaces.md"
+        original = ref.read_bytes()
+        ref.write_bytes(b"secret private knowledge")
+        self.assertEqual(self.status(4)["status"], "unverifiable")
+        with ref.open("wb") as stream:
+            stream.truncate(8 * 1024 * 1024 + 1)
+        self.source_verify(ok=False)
+        self.assertEqual(self.status(4)["status"], "unverifiable")
+        ref.write_bytes(original)
+        self.assertEqual(self.status(0)["status"], "current")
+
+    def test_status_rejects_state_and_skill_symlinks(self):
+        self.update()
+        ref = self.current() / "proctor/references/public-interfaces.md"
+        ref.unlink()
+        ref.symlink_to(self.root / "private")
+        self.assertEqual(self.status(4)["status"], "unverifiable")
+        state = self.target / ".proctor-skills" / "state.json"
+        state.unlink()
+        state.symlink_to(self.root / "private")
+        self.assertEqual(self.status(4)["status"], "unverifiable")
+
+
+
+    def test_status_rejects_rehashed_installed_manifest_and_invalid_json(self):
+        self.update()
+        ref = self.current() / "proctor/references/public-interfaces.md"
+        ref.write_text("secret private knowledge")
+        manifest_path = self.current() / "manifest.json"
+        manifest = json.loads(manifest_path.read_text())
+        manifest["files"]["proctor/references/public-interfaces.md"] = hashlib.sha256(ref.read_bytes()).hexdigest()
+        manifest_path.write_text(json.dumps(manifest))
+        self.assertEqual(self.status(4)["status"], "unverifiable")
+        (self.source / "manifest.json").write_text("secret private knowledge")
+        self.assertEqual(self.status(4)["status"], "unverifiable")
+
+    def test_status_unreadable_state_is_unverifiable(self):
+        self.update()
+        state = self.target / ".proctor-skills" / "state.json"
+        state.chmod(0)
+        try:
+            self.assertEqual(self.status(4)["status"], "unverifiable")
+        finally:
+            state.chmod(0o600)
+
 
 if __name__ == "__main__":
     unittest.main()
