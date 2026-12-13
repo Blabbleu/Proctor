@@ -15,6 +15,7 @@ from unittest import mock
 import test_pair_worker_execution as previous
 from proctor import common, db, lab_join
 from proctor.pair_proof import PairProof
+from proctor.supervisor import Blocked
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -25,6 +26,7 @@ class CandidateDocker(previous.WorkerDocker):
         self.root = root
         self.ids = ids
         self.invocations = []
+        self.fail_phases = set()
         self.rsync = os.environ.get("PROCTOR_PAIR_TEST_RSYNC")
         if self.rsync:
             binary = Path(self.rsync)
@@ -104,6 +106,8 @@ class CandidateDocker(previous.WorkerDocker):
                 raise AssertionError("duplicate start")
             if phase == "baseline" or phase.startswith("validate-"):
                 runner, procenv, work = self.translated_runner(mounts, env, cid)
+                if phase in self.fail_phases:
+                    (Path(procenv['HOME']) / 'fail-check').write_text('fixture')
                 child = subprocess.Popen(["/bin/bash", str(runner), "checks"], env=procenv, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
                 self.children[cid] = child
                 self.starts.append(cid)
@@ -126,8 +130,40 @@ class PairCandidateExecutionTests(unittest.TestCase):
     dispatch = previous.PairWorkerExecutionTests.dispatch
     make_runner = previous.PairWorkerExecutionTests.make_runner
 
+    def run_supervised_join_checks(self, adapter, repo, joined, project, original, fail):
+        # Test-only rebinding: import the exact joined object into a private
+        # fixture store. This is not a publication or integration authority.
+        jid = original['id']
+        mirror = self.runner.job_mirror(db.job(self.conn, jid))
+        subprocess.run(['git', '--git-dir', str(mirror), 'fetch', '-q', '--no-tags',
+                        str(repo), 'refs/proctor/lab/combined:refs/proctor/lab/combined'], check=True)
+        round_no = 2 if fail else 1
+        stage = f'validate-r{round_no}'
+        self.conn.execute('UPDATE jobs SET candidate_commit=?,round=? WHERE id=?', (joined, round_no, jid))
+        if fail:
+            adapter.fail_phases.add(stage)
+        self.runner.launch_checks(db.job(self.conn, jid), project, stage, joined)
+        cid = adapter.starts[-1]
+        self.assertEqual(adapter.children[cid].wait(timeout=10), 0)
+        work = Path(next(v[3] for v in adapter.invocations if v[0] == stage and v[1] == jid))
+        inp = self.runner.jdir(jid) / 'in' / f'checks-{stage}.json'
+        self.assertEqual(json.loads(inp.read_text()), {'prepare': project['prepare'], 'checks': project['checks']})
+        out = self.runner.jdir(jid) / 'out' / stage
+        report = json.loads((out / 'checks.json').read_text())
+        if fail:
+            with self.assertRaises(Blocked):
+                self.runner.step_container(db.job(self.conn, jid), project)
+            self.assertEqual(self.conn.execute('SELECT count(*) FROM checks WHERE job_id=? AND stage=?', (jid, stage)).fetchone()[0], 0)
+            self.assertNotEqual(db.job(self.conn, jid)['step'], 'publish')
+        else:
+            self.runner.step_container(db.job(self.conn, jid), project)
+            evidence = self.conn.execute('SELECT commit_sha,status,exit_code FROM checks WHERE job_id=? AND stage=?', (jid, stage)).fetchall()
+            self.assertEqual([tuple(row) for row in evidence], [(joined, 'pass', 0)])
+            self.assertEqual(db.job(self.conn, jid)['step'], 'publish')
+        return work, report
+
     def test_two_candidates_are_frozen_and_validated(self):
-        self.project_file.write_text(self.project_file.read_text() + "\n[[checks]]\nname = \"clean\"\ncommand = \"git diff --quiet && git diff --cached --quiet && test -f left.txt && test -f right.txt\"\nrequired = true\n")
+        self.project_file.write_text(self.project_file.read_text() + "\n[[checks]]\nname = \"clean\"\ncommand = \"git diff --quiet && git diff --cached --quiet && test -f left.txt && test -f right.txt && test ! -e $HOME/fail-check\"\nrequired = true\n")
         project = common.load_project("example")
         self.runner = self.make_runner(PairProof(self.definition, project, self.base, self.ids))
         self.settings["harness"] = {"claude_binary": "/nonexistent/claude"}
@@ -231,3 +267,24 @@ class PairCandidateExecutionTests(unittest.TestCase):
             self.assertEqual(git("hash-object", "-t", "commit", "--stdin", input=raw_commit).decode(), joined)
             self.assertEqual(git("rev-parse", "refs/heads/main").decode(), self.base)
             self.assertEqual(git("rev-parse", "refs/proctor/lab/combined").decode(), joined)
+
+            # Run the same registered candidate spec, not a replacement test,
+            # on two disposable independent checkouts of the joined object.
+            expected_spec = json.loads((self.runner.jdir(rows[0]['id']) / 'in' / 'checks-validate-r0.json').read_text())
+            self.assertEqual(expected_spec, {'prepare': project['prepare'], 'checks': project['checks']})
+            other_spec = json.loads((self.runner.jdir(rows[1]['id']) / 'in' / 'checks-validate-r0.json').read_text())
+            self.assertEqual(other_spec, expected_spec)
+            good_work, good = self.run_supervised_join_checks(adapter, repo, joined, project, rows[0], False)
+            bad_work, bad = self.run_supervised_join_checks(adapter, repo, joined, project, rows[0], True)
+            self.assertNotEqual(good_work.stat().st_ino, bad_work.stat().st_ino)
+            for work, report in ((good_work, good), (bad_work, bad)):
+                self.assertEqual(subprocess.check_output(['git', '-C', str(work), 'rev-parse', 'HEAD'], text=True).strip(), joined)
+                self.assertEqual(report['commit'], joined)
+                self.assertEqual([(c['name'], c['command'], c['required']) for c in report['checks']],
+                                 [(c['name'], c['command'], c['required']) for c in expected_spec['checks']])
+                for role in ('left', 'right'):
+                    self.assertEqual((work / (role + '.txt')).read_bytes(), (role + '-changed').encode())
+            self.assertEqual([(c['status'], c['exit']) for c in good['checks']], [('pass', 0)])
+            self.assertEqual([(c['status'], c['exit']) for c in bad['checks']], [('fail', 1)])
+            self.assertEqual(git('rev-parse', 'refs/heads/main').decode(), self.base)
+            self.assertEqual(git('rev-parse', 'refs/proctor/lab/combined').decode(), joined)
