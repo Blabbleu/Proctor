@@ -135,13 +135,27 @@ class RunningPairSupervisor(PairedLabSupervisor):
         try:
             self.conn.execute('BEGIN IMMEDIATE')
             current = db.job(self.conn, job['id'])
-            if current is None or current['cancel_requested'] or current['state'] != 'preparing' or current['step'] != 'sync' or db.meta(current).get('sync_req') != rid:
+            if current is None or current['cancel_requested'] or current['state'] != 'preparing' or current['step'] != 'sync':
                 raise ValueError('sync job changed')
-            rows = self.conn.execute("SELECT id,status,payload,result FROM requests WHERE job_id=? AND kind='sync'", (job['id'],)).fetchall()
-            if len(rows) != 1 or rows[0]['id'] != rid or rows[0]['status'] != 'done' or json.loads(rows[0]['payload']) != {'project': job['project']}:
-                raise ValueError('sync not complete')
-            result = json.loads(rows[0]['result'])
-            if not isinstance(result, dict) or result.get('head') != self.verify_pair.base or not isinstance(result.get('bundle'), str):
+            meta = self._join_load(current['meta'])
+            if (not isinstance(meta, dict) or type(rid) is not int
+                    or type(meta.get('sync_req')) is not int or meta['sync_req'] != rid):
+                raise ValueError('invalid sync metadata')
+            rows = self.conn.execute(
+                "SELECT id,job_id,kind,status,payload,result FROM requests WHERE id=? OR (job_id=? AND kind='sync')",
+                (rid, job['id'])).fetchall()
+            evidence = self.conn.execute(
+                'SELECT job,request,path FROM lab_sync_evidence WHERE job=? OR request=?',
+                (job['id'], rid)).fetchall()
+            if (len(rows) != 1 or tuple(rows[0][:4]) != (rid, job['id'], 'sync', 'done')
+                    or len(evidence) != 1 or tuple(evidence[0][:2]) != (job['id'], rid)):
+                raise ValueError('sync not complete or ambiguous')
+            payload = self._join_load(rows[0]['payload'])
+            result = self._join_load(rows[0]['result'])
+            if (payload != {'project': current['project']} or not isinstance(result, dict)
+                    or set(result) != {'bundle', 'head', 'remote'}
+                    or not isinstance(result['bundle'], str) or result['bundle'] != evidence[0][2]
+                    or result['head'] != self.verify_pair.base or result['remote'] is not None):
                 raise ValueError('invalid sync result')
             if not lab_sync.verify_transfer(self.conn, job['id'], rid, result):
                 raise ValueError('sync evidence mismatch')
