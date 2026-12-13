@@ -136,6 +136,7 @@ class LabSupervisor(Supervisor):
               WHEN EXISTS (SELECT 1 FROM lab_join_launches WHERE job=NEW.job)
               BEGIN SELECT RAISE(ABORT, 'immutable join launch'); END;
         """)
+        self._ensure_join_schema()
         self._join_evidence_jobs = jobs
 
     @staticmethod
@@ -355,24 +356,180 @@ class LabSupervisor(Supervisor):
                 raise ValueError('base drift')
         except (AttributeError, KeyError, IndexError, TypeError, ValueError, sqlite3.Error) as exc:
             raise Blocked('blocked_environment', 'verified sibling join refused') from exc
-        return lab_join.join(repo, left['base'], left_ref, left['candidate'], left_paths,
-                             right_ref, right['candidate'], right_paths, lab_ref)
+        result = lab_join.join(repo, left["base"], left_ref, left["candidate"], left_paths,
+                               right_ref, right["candidate"], right_paths, lab_ref)
+        binding = {"result": result, "jobs": [left_job, right_job], "siblings": self._sibling_snapshot()}
+        raw = self._join_json(binding)
+        existing = self.side_ledger.execute("SELECT binding FROM lab_verified_joins WHERE commit_sha=?", (result["commit"],)).fetchone()
+        if existing is None:
+            self.side_ledger.execute("INSERT INTO lab_verified_joins VALUES (?,?)", (result["commit"], raw))
+        elif existing[0] != raw:
+            raise Blocked("blocked_environment", "joined evidence changed")
+        return result
+
+    def _ensure_join_schema(self):
+        for table, key in (("lab_verified_joins", "commit_sha"), ("lab_joined_checks", "job"),
+                           ("lab_joined_launches", "job"), ("lab_joined_results", "job")):
+            self.side_ledger.execute("CREATE TABLE IF NOT EXISTS " + table + " (" + key + " TEXT PRIMARY KEY, binding TEXT NOT NULL)")
+            for operation in ("UPDATE", "DELETE"):
+                self.side_ledger.execute("CREATE TRIGGER IF NOT EXISTS " + table + "_no_" + operation.lower() +
+                    " BEFORE " + operation + " ON " + table + " BEGIN SELECT RAISE(ABORT, \"immutable lab evidence\"); END")
+            self.side_ledger.execute("CREATE TRIGGER IF NOT EXISTS " + table + "_no_replace BEFORE INSERT ON " + table +
+                " WHEN EXISTS (SELECT 1 FROM " + table + " WHERE " + key + "=NEW." + key +
+                ") BEGIN SELECT RAISE(ABORT, \"immutable lab evidence\"); END")
+
+    def _sibling_snapshot(self):
+        return {table: [list(row) for row in self.side_ledger.execute("SELECT * FROM " + table + " ORDER BY job")]
+                for table in ("lab_join_launches", "lab_join_results")}
+
+    def _verified_join(self, gate, commit):
+        if (gate.conn is not self.conn or gate.side_ledger is not self.side_ledger
+                or not isinstance(commit, str) or not re.fullmatch(r"(?:[0-9a-f]{40}|[0-9a-f]{64})", commit)):
+            raise ValueError("joined check must use the original ledgers and exact commit")
+        gate.verify_sibling_join_evidence(gate._join_evidence_jobs)
+        rows = self.side_ledger.execute("SELECT binding FROM lab_verified_joins WHERE commit_sha=?", (commit,)).fetchall()
+        if len(rows) != 1:
+            raise ValueError("missing verified join")
+        joined = self._join_load(rows[0][0])
+        result = joined["result"]
+        jobs = joined["jobs"]
+        if not isinstance(jobs, list) or len(jobs) != 2 or set(jobs) != set(gate._join_evidence_jobs):
+            raise ValueError("verified join jobs changed")
+        pins = [self._join_load(self.side_ledger.execute(
+            "SELECT binding FROM lab_join_launches WHERE job=?", (jid,)).fetchone()[0]) for jid in jobs]
+        if (result["commit"] != commit or result["base"] != gate.verify_pair.base
+                or result["parents"] != [pin["candidate"] for pin in pins]
+                or joined["siblings"] != gate._sibling_snapshot() or result["landing_allowed"] is not False):
+            raise ValueError("verified join evidence changed")
+        return joined
+
+    def _joined_object(self, job, joined):
+        result = joined["result"]
+        mirror = self.job_mirror(job)
+        proc = subprocess.run(["git", "--no-replace-objects", "--git-dir", str(mirror), "show", "-s",
+                               "--format=%H%n%P%n%T", result["commit"]],
+                              env={"PATH": "/usr/bin:/bin", "HOME": "/dev/null", "GIT_CONFIG_NOSYSTEM": "1",
+                                   "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_TERMINAL_PROMPT": "0"},
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=20, check=True)
+        if proc.stdout.decode("ascii").splitlines() != [result["commit"], " ".join(result["parents"]), result["tree"]]:
+            raise ValueError("joined object or parents changed")
+
+    def enable_joined_check_evidence(self, gate, jid, commit):
+        # Opt in one independent mock check to a recorded offline join.
+        try:
+            self._ensure_join_schema()
+            joined = self._verified_join(gate, commit)
+            job = db.job(self.conn, jid)
+            project = self.project_loader(job["project"])
+            self._identity(job, project)
+            if (jid in gate._join_evidence_jobs or job["harness"] != "mock"
+                    or job["candidate_commit"] != commit or job["cancel_requested"]
+                    or self._join_json(project) != gate._join_pair_policy(project)):
+                raise ValueError("joined job identity or policy changed")
+            self._joined_object(job, joined)
+            pin = {"job": jid, "commit": commit, "join": joined, "policy": self._join_json(project)}
+            raw = self._join_json(pin)
+            row = self.side_ledger.execute("SELECT binding FROM lab_joined_checks WHERE job=?", (jid,)).fetchone()
+            if row is None:
+                self.side_ledger.execute("INSERT INTO lab_joined_checks VALUES (?,?)", (jid, raw))
+            elif row[0] != raw:
+                raise ValueError("joined check pin changed")
+            self._joined_gate, self._joined_job = gate, jid
+        except (AttributeError, KeyError, IndexError, TypeError, ValueError, OSError, UnicodeError,
+                sqlite3.Error, subprocess.SubprocessError) as exc:
+            raise Blocked("blocked_environment", "joined check evidence invalid") from exc
+
+    def _guard_pinned_check(self, job, stage):
+        if not stage.startswith("validate-"):
+            return
+        for table, enabled in (("lab_join_launches", job["id"] in getattr(self, "_join_evidence_jobs", ())),
+                               ("lab_joined_checks", job["id"] == getattr(self, "_joined_job", None)),
+                               ("lab_joined_launches", job["id"] == getattr(self, "_joined_job", None))):
+            present = self.side_ledger.execute("SELECT 1 FROM sqlite_master WHERE type=? AND name=?", ("table", table)).fetchone()
+            if present and self.side_ledger.execute("SELECT 1 FROM " + table + " WHERE job=?", (job["id"],)).fetchone() and not enabled:
+                raise Blocked("blocked_environment", "pinned lab check not enabled")
+
+    def _joined_check_binding(self, job, project, commit):
+        gate = self._joined_gate
+        rows = self.side_ledger.execute("SELECT binding FROM lab_joined_checks WHERE job=?", (job["id"],)).fetchall()
+        if len(rows) != 1:
+            raise ValueError("missing joined check pin")
+        pin = self._join_load(rows[0][0])
+        joined = self._verified_join(gate, commit)
+        current = db.job(self.conn, job["id"])
+        self._identity(current, project)
+        if (pin != {"job": job["id"], "commit": commit, "join": joined, "policy": self._join_json(project)}
+                or current["harness"] != "mock" or current["candidate_commit"] != commit
+                or current["cancel_requested"] or self._join_json(project) != gate._join_pair_policy(project)):
+            raise ValueError("joined check binding changed")
+        self._joined_object(current, joined)
+        return pin
+
+    def _pin_joined_launch(self, job, project, stage, commit):
+        try:
+            binding = self._joined_check_binding(job, project, commit)
+            current = db.job(self.conn, job["id"])
+            if (current["state"] != "validating" or current["step"] != "validate"
+                    or stage != "validate-r" + str(current["round"]) or current["phase_container"] is not None
+                    or self.conn.execute("SELECT 1 FROM checks WHERE job_id=? AND stage=?", (job["id"], stage)).fetchone()):
+                raise ValueError("joined validation already in flight or collected")
+            seq = current["attempt_seq"] + 1
+            pin = {"job": job["id"], "attempt": job["id"] + "-a" + str(seq), "seq": seq,
+                   "round": current["round"], "stage": stage, "candidate": commit,
+                   "idem_key": current["idem_key"], "base": current["base_commit"], "image": current["image"],
+                   "binding": binding, "launch_id": secrets.token_hex(32)}
+            self.side_ledger.execute("INSERT INTO lab_joined_launches VALUES (?,?)", (job["id"], self._join_json(pin)))
+        except (AttributeError, KeyError, IndexError, TypeError, ValueError, OSError, UnicodeError,
+                sqlite3.Error, subprocess.SubprocessError) as exc:
+            raise Blocked("blocked_environment", "joined launch cannot be pinned") from exc
+
+    def _joined_report_binding(self, job, stage, commit, project):
+        rows = self.side_ledger.execute("SELECT binding FROM lab_joined_launches WHERE job=?", (job["id"],)).fetchall()
+        if len(rows) != 1:
+            raise ValueError("missing joined launch")
+        pin = self._join_load(rows[0][0])
+        current = db.job(self.conn, job["id"])
+        binding = self._joined_check_binding(current, project, commit)
+        attempt = self.conn.execute("SELECT job_id,seq,round,kind,status,exit_code,ended_at FROM attempts WHERE id=?", (pin["attempt"],)).fetchone()
+        if (pin["binding"] != binding or pin["job"] != job["id"] or pin["stage"] != stage
+                or pin["candidate"] != commit or pin["idem_key"] != current["idem_key"]
+                or current["state"] != "validating" or current["step"] != "validate"
+                or current["base_commit"] != pin["base"] or current["image"] != pin["image"]
+                or type(pin["seq"]) is not int or type(pin["round"]) is not int
+                or pin["attempt"] != job["id"] + "-a" + str(pin["seq"])
+                or not isinstance(pin["launch_id"], str) or not re.fullmatch(r"[0-9a-f]{64}", pin["launch_id"])
+                or current["round"] != pin["round"] or stage != "validate-r" + str(pin["round"])
+                or current["attempt_seq"] != pin["seq"] or current["current_attempt"] != pin["attempt"]
+                or current["phase_container"] is not None or attempt is None
+                or tuple(attempt[:6]) != (job["id"], pin["seq"], pin["round"], stage, "ok", 0) or attempt[6] is None):
+            raise ValueError("joined attempt changed")
+        return {key: pin[key] for key in ("job", "attempt", "stage", "candidate", "launch_id")}
+
+    def step_container(self, job, project):
+        self._guard_pinned_check(job, "validate-r" + str(job["round"]) if job["step"] == "validate" else "")
+        return super().step_container(job, project)
+
 
     def launch_checks(self, job, project, stage, commit):
         self._identity(job, project)
         self.job_mirror(job)
-        if job['id'] in getattr(self, '_join_evidence_jobs', ()) and stage.startswith('validate-'):
+        self._guard_pinned_check(job, stage)
+        if job['id'] == getattr(self, '_joined_job', None) and stage.startswith('validate-'):
+            self._pin_joined_launch(job, project, stage, commit)
+        elif job['id'] in getattr(self, '_join_evidence_jobs', ()) and stage.startswith('validate-'):
             self._pin_sibling_launch(job, project, stage, commit)
         return super().launch_checks(job, project, stage, commit)
 
     def launch(self, job, project, phase, mode, mounts, env, **kwargs):
         # The opt-in lab pin is a correlation value, not a secret or proof that
         # an untrusted runner actually performed the checks.
-        if (job['id'] in getattr(self, '_join_evidence_jobs', ())
-                and mode == 'checks' and phase.startswith('validate-')):
+        if mode == "checks":
+            self._guard_pinned_check(job, phase)
+        if (job['id'] in getattr(self, '_join_evidence_jobs', ()) or job['id'] == getattr(self, '_joined_job', None)) and mode == 'checks' and phase.startswith('validate-'):
             try:
+                table = 'lab_joined_launches' if job['id'] == getattr(self, '_joined_job', None) else 'lab_join_launches'
                 rows = self.side_ledger.execute(
-                    'SELECT binding FROM lab_join_launches WHERE job=?', (job['id'],)).fetchall()
+                    'SELECT binding FROM ' + table + ' WHERE job=?', (job['id'],)).fetchall()
                 if len(rows) != 1:
                     raise ValueError('missing launch pin')
                 pin = self._join_load(rows[0][0])
@@ -441,6 +598,7 @@ class LabSupervisor(Supervisor):
         if self.conn.execute('SELECT 1 FROM checks WHERE job_id=? AND stage=? LIMIT 1',
                              (job['id'], stage)).fetchone():
             reject('phase already collected')
+        self._guard_pinned_check(job, stage)
         out = self.jdir(job['id']) / 'out' / stage
         try:
             project = self.project_loader(job['project'])
@@ -452,9 +610,13 @@ class LabSupervisor(Supervisor):
             report = json.loads(read_regular_bytes(out / 'checks.json', 2_000_000).decode('utf-8'),
                                 object_pairs_hook=unique_pairs,
                                 parse_constant=lambda _: (_ for _ in ()).throw(ValueError('nonfinite JSON')))
-            if job['id'] in getattr(self, '_join_evidence_jobs', ()) and stage.startswith('validate-'):
-                expected = self._sibling_report_binding(job, stage, commit, project)
-                if not isinstance(report, dict) or report.get('lab_launch') != expected:
+            if job['id'] == getattr(self, '_joined_job', None) and stage.startswith('validate-'):
+                expected_launch = self._joined_report_binding(job, stage, commit, project)
+                if not isinstance(report, dict) or report.get('lab_launch') != expected_launch:
+                    raise ValueError('report launch identity differs from trusted pin')
+            elif job['id'] in getattr(self, '_join_evidence_jobs', ()) and stage.startswith('validate-'):
+                expected_launch = self._sibling_report_binding(job, stage, commit, project)
+                if not isinstance(report, dict) or report.get('lab_launch') != expected_launch:
                     raise ValueError('report launch identity differs from trusted pin')
             if (not isinstance(report, dict) or report.get('commit') != commit
                     or report.get('prepare_ok') is not True
@@ -487,7 +649,7 @@ class LabSupervisor(Supervisor):
                 read_regular_bytes(out / 'logs' / f'prepare-{index}.log', 1_000_000, tail=True)
             logs = [read_regular_bytes(out / 'logs' / (name + '.log'), 1_000_000, tail=True)
                     .decode('utf-8', 'replace') for name in names]
-        except (OSError, ValueError, TypeError, KeyError, IndexError, UnicodeError, OverflowError, sqlite3.Error) as exc:
+        except (AttributeError, OSError, ValueError, TypeError, KeyError, IndexError, UnicodeError, OverflowError, sqlite3.Error, subprocess.SubprocessError) as exc:
             raise Blocked('blocked_environment', 'lab check evidence invalid or incomplete') from exc
 
         art = self.mkdir(self.jdir(job['id']) / 'artifacts' / 'checks' / stage)
@@ -508,7 +670,10 @@ class LabSupervisor(Supervisor):
             self.conn.execute('RELEASE SAVEPOINT lab_checks')
             raise
         report['rows'] = list(report['checks'])
-        if job['id'] in getattr(self, '_join_evidence_jobs', ()) and stage.startswith('validate-'):
+        if job['id'] == getattr(self, '_joined_job', None) and stage.startswith('validate-'):
+            rows = [list(r) for r in self.conn.execute('SELECT * FROM checks WHERE job_id=? AND stage=? ORDER BY id', (job['id'], stage))]
+            self.side_ledger.execute('INSERT INTO lab_joined_results VALUES (?,?)', (job['id'], self._join_json({'launch': expected_launch, 'checks': rows})))
+        elif job['id'] in getattr(self, '_join_evidence_jobs', ()) and stage.startswith('validate-'):
             self._seal_sibling_result(job, stage, commit)
         return report
 
