@@ -1,6 +1,7 @@
 import json
 import os
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -8,7 +9,7 @@ from pathlib import Path
 
 class JoinTest(unittest.TestCase):
     def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory(dir=os.environ['TMPDIR'])
+        self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.repo = Path(self.tmp.name) / 'fixture.git'
         self.git('init', '--bare', str(self.repo), outside=True)
@@ -34,7 +35,7 @@ class JoinTest(unittest.TestCase):
         return self.git(*args, input=b'fixture\n')
 
     def invoke(self, *extra):
-        return subprocess.run(['/usr/bin/python3', '-B', '-m', 'proctor.lab_join', '--repo', str(self.repo), '--base', self.base, '--left-ref', 'refs/heads/left', '--left', self.left, '--left-path', 'a', '--right-ref', 'refs/heads/right', '--right', self.right, '--right-path', 'b', '--lab-ref', 'refs/proctor/lab/demo', *extra], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        return subprocess.run([sys.executable, '-B', '-m', 'proctor.lab_join', '--repo', str(self.repo), '--base', self.base, '--left-ref', 'refs/heads/left', '--left', self.left, '--left-path', 'a', '--right-ref', 'refs/heads/right', '--right', self.right, '--right-path', 'b', '--lab-ref', 'refs/proctor/lab/demo', *extra], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
 
     def test_join_replays_without_moving_source_refs(self):
         result = self.invoke()
