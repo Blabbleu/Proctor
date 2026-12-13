@@ -100,7 +100,7 @@ class PairExecutionTests(unittest.TestCase):
         self.settings['runner']['uid'] = 1000
         adapter = LocalDocker()
         self.addCleanup(adapter.close)
-        with mock.patch('proctor.supervisor.docker', side_effect=adapter), mock.patch('proctor.supervisor.docker_daemon_id', return_value='offline-daemon'):
+        with mock.patch('grp.getgrnam', side_effect=KeyError('proctor')), mock.patch('proctor.supervisor.proctor_gid', return_value=12345), mock.patch('proctor.supervisor.docker', side_effect=adapter), mock.patch('proctor.supervisor.docker_daemon_id', return_value='offline-daemon'):
             self.runner.tick()
             self.dispatch()
             self.runner.tick()
