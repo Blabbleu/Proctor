@@ -474,6 +474,41 @@ def workflow_command(layout,args,fds):
 def workflow_status(fd,layout):
     return workflow_command(layout,['--json','workflow','status',f'/proc/self/fd/{fd}'],(fd,))
 
+def workflow_skill_identity(identity,definition,nodes):
+    """Validate the CLI advisory report and expose only its public contract."""
+    if not isinstance(identity,dict): raise ValueError('invalid skill identity')
+    pin=definition.get('skill_manifest_sha256')
+    sha=lambda value:isinstance(value,str) and re.fullmatch(r'[0-9a-f]{64}',value,re.ASCII) is not None
+    if ('skill_manifest_sha256' in definition and not sha(pin)) or identity.get('declared_sha256')!=pin or 'declared_sha256' not in identity:
+        raise ValueError('invalid skill pin')
+    if not all(k in identity for k in ('checkout','comparison','job_metadata')): raise ValueError('incomplete skill identity')
+    checkout=identity['checkout']
+    if checkout is not None:
+        if not isinstance(checkout,dict): raise ValueError('invalid skill checkout')
+        version=checkout.get('version'); checkout_digest=checkout.get('manifest_sha256')
+        if not isinstance(version,str) or len(version)>64 or not re.fullmatch(r'[0-9]+\.[0-9]+\.[0-9]+',version,re.ASCII) or not sha(checkout_digest):
+            raise ValueError('invalid skill checkout')
+        checkout=dict(version=version,manifest_sha256=checkout_digest)
+    expected=('unpinned' if pin is None else 'unverifiable' if checkout is None else
+              'match' if checkout['manifest_sha256']==pin else 'drift')
+    if identity['comparison']!=expected: raise ValueError('invalid skill comparison')
+    original=definition.get('nodes')
+    if not isinstance(original,list) or len(original)!=len(nodes): raise ValueError('invalid definition nodes')
+    by_id={}
+    for node in original:
+        if not isinstance(node,dict) or not isinstance(node.get('id'),str) or node['id'] in by_id: raise ValueError('invalid definition nodes')
+        by_id[node['id']]=node
+    metadata=identity['job_metadata']
+    if not isinstance(metadata,dict) or set(metadata)!=set(by_id): raise ValueError('invalid skill metadata')
+    for node in nodes:
+        source=by_id.get(node['id'])
+        if source is None or node['role']!=source.get('role') or node['depends_on']!=source.get('depends_on'): raise ValueError('node mismatch')
+        status=metadata[node['id']]; eligibility=node['eligibility']; job_id=node['job_id']
+        if (eligibility=='submitted') != (job_id is not None): raise ValueError('job mismatch')
+        allowed=('not_applicable',) if pin is None else (('match','mismatch','unverifiable') if eligibility=='submitted' else ('unverifiable',) if eligibility=='ambiguous' else ('not_submitted',))
+        if status not in allowed: raise ValueError('invalid skill metadata status')
+    return dict(declared_sha256=pin,checkout=checkout,comparison=expected,job_metadata={node['id']:metadata[node['id']] for node in nodes})
+
 def workflow_item(project,ident,fd,layout):
     raw=os.read(fd,131073)
     if len(raw)>131072: raise ValueError('definition too large')
@@ -486,7 +521,7 @@ def workflow_item(project,ident,fd,layout):
     definition=json.loads(raw,object_pairs_hook=unique)
     digest=hashlib.sha256(json.dumps(definition,sort_keys=True,separators=(',',':'),ensure_ascii=True).encode()).hexdigest()
     os.lseek(fd,0,os.SEEK_SET)
-    data=json.loads(workflow_status(fd,layout))
+    data=json.loads(workflow_status(fd,layout),object_pairs_hook=unique)
     if not isinstance(data,dict) or data.get('project')!=project or data.get('definition_sha256')!=digest: raise ValueError('inspection mismatch')
     entries=data.get('nodes')
     if not isinstance(entries,list) or not 1<=len(entries)<=32: raise ValueError('invalid nodes')
@@ -494,13 +529,18 @@ def workflow_item(project,ident,fd,layout):
     for n in entries:
         if not isinstance(n,dict): raise ValueError('invalid node')
         ident_node=n.get('id'); role=n.get('role'); deps=n.get('depends_on'); eligibility=n.get('eligibility'); job=n.get('job')
-        if not isinstance(ident_node,str) or not WORKFLOW_ID.fullmatch(ident_node) or ident_node in seen or not isinstance(role,str) or not WORKFLOW_ID.fullmatch(role) or not isinstance(deps,list) or len(deps)>32 or any(not isinstance(d,str) or not WORKFLOW_ID.fullmatch(d) for d in deps) or eligibility not in ('eligible','blocked','submitted'): raise ValueError('invalid node')
+        valid_eligibility=('eligible','blocked','submitted','ambiguous') if 'skill_identity' in data else ('eligible','blocked','submitted')
+        if not isinstance(ident_node,str) or not WORKFLOW_ID.fullmatch(ident_node) or ident_node in seen or not isinstance(role,str) or not WORKFLOW_ID.fullmatch(role) or not isinstance(deps,list) or len(deps)>32 or any(not isinstance(d,str) or not WORKFLOW_ID.fullmatch(d) for d in deps) or eligibility not in valid_eligibility: raise ValueError('invalid node')
         seen.add(ident_node); job_id=job.get('id') if isinstance(job,dict) else None
+        if 'skill_identity' in data and ((eligibility=='submitted' and (not isinstance(job,dict) or job_id is None)) or (eligibility!='submitted' and job is not None)):
+            raise ValueError('invalid node job')
         if job_id is not None and (not isinstance(job_id,str) or not re.fullmatch(r'[A-Za-z0-9_-]{1,96}',job_id,re.ASCII)): raise ValueError('invalid job')
         reason=n.get('reason')
         if reason is not None and not isinstance(reason,str): raise ValueError('invalid reason')
         nodes.append(dict(id=ident_node,role=role,depends_on=deps,eligibility=eligibility,reason=clean_message(reason[:500]) if reason else None,job_id=job_id))
-    return dict(project=project,id=ident,title=ident,definition_sha256=digest,nodes=nodes)
+    item=dict(project=project,id=ident,title=ident,definition_sha256=digest,nodes=nodes)
+    if 'skill_identity' in data: item['skill_identity']=workflow_skill_identity(data['skill_identity'],definition,nodes)
+    return item
 
 @router.get('/workflows')
 def workflows(instance: str):
