@@ -116,7 +116,7 @@ class RunningPairSupervisor(PairedLabSupervisor):
             matches = self.conn.execute('SELECT id FROM jobs WHERE project=? AND idem_key=?', (row['project'], row['idem_key'])).fetchall()
             if len(matches) != 1 or matches[0][0] != row['id']:
                 return False
-            if not workflow_recovery.verify_receipt(self.conn, row['project'], row['idem_key'], row, st, node['title'].strip()[:120], node['goal'].strip(), [x.strip() for x in node['accept'] if x.strip()], node['role'], now):
+            if not workflow_recovery.verify_receipt(self.conn, row['project'], row['idem_key'], row, st, node['title'].strip()[:120], node['goal'].strip(), [x.strip() for x in node['accept'] if x.strip()], node['role'], now, skill_pin=proof.definition.get('skill_manifest_sha256')):
                 return False
             receipt = self.conn.execute('SELECT ts,lane,nonce FROM workflow_accounting_receipts WHERE project=? AND key=?', (row['project'], row['idem_key'])).fetchone()
             if receipt is None:

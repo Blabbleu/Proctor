@@ -687,6 +687,10 @@ def submit_as_orchestrator(fn, ns, conn, *, before_insert=None) -> dict:
                          (reservation['nonce'], reservation['lane'], res['id']))
             conn.execute("UPDATE jobs SET meta=json_set(meta, '$.workflow_base_guard', json(?)) WHERE id=?",
                          (json.dumps(ns._workflow_base_guard), res['id']))
+            pin = reservation.get('skill_manifest_sha256')
+            if pin is not None:
+                conn.execute("UPDATE jobs SET meta=json_set(meta, '$.workflow_skill_manifest_sha256', ?) WHERE id=?",
+                             (pin, res['id']))
             from . import disk_capacity
             try:
                 disk_capacity.reserve(conn, ns._workflow_disk_settings, ns.project,
@@ -1041,17 +1045,17 @@ def cmd_submit(a, conn, *, lab_pin=None):
         if lab_pin is not None:
             import copy
             from . import lab_admission, workflow
-            pin = copy.deepcopy(lab_pin)
-            definition = copy.deepcopy(getattr(a, 'workflow_definition', None))
-            node_id = getattr(a, 'workflow_node', None)
+            operator_pin = copy.deepcopy(lab_pin)
+            lab_definition = copy.deepcopy(getattr(a, 'workflow_definition', None))
+            lab_node_id = getattr(a, 'workflow_node', None)
             try:
                 if 'workflow_pending' in st or a.force or not workflow_key:
                     raise lab_admission.LabAdmissionError('pending workflow, force, or missing key')
-                first_id = lab_admission.verify(conn, p, settings, st, definition, node_id, pin, clock())
-                node = next(n for n in definition['nodes'] if n['id'] == node_id)
+                first_id = lab_admission.verify(conn, p, settings, st, lab_definition, lab_node_id, operator_pin, clock())
+                node = next(n for n in lab_definition['nodes'] if n['id'] == lab_node_id)
                 if (title != node['title'].strip()[:120] or goal != node['goal'].strip()
                         or acc != [x.strip() for x in node['accept'] if x.strip()] or role != node['role']
-                        or workflow_key != workflow.node_key(pin['digest'], node_id)):
+                        or workflow_key != workflow.node_key(operator_pin['digest'], lab_node_id)):
                     raise lab_admission.LabAdmissionError('second root payload mismatch')
             except (lab_admission.LabAdmissionError, StopIteration, KeyError, TypeError) as exc:
                 raise OrchError(f'lab admission refused: {exc}') from exc
@@ -1061,7 +1065,7 @@ def cmd_submit(a, conn, *, lab_pin=None):
                     current_settings = load_settings()
                     if disk_capacity.policy(current_settings) != disk_capacity.policy(settings):
                         raise lab_admission.LabAdmissionError('disk policy changed')
-                    if lab_admission.verify(conn, need_orch(a.project), current_settings, st, definition, node_id, pin, clock()) != first_id:
+                    if lab_admission.verify(conn, need_orch(a.project), current_settings, st, lab_definition, lab_node_id, operator_pin, clock()) != first_id:
                         raise lab_admission.LabAdmissionError('first job changed')
                 except lab_admission.LabAdmissionError as exc:
                     raise OrchError(f'lab admission refused: {exc}') from exc
@@ -1079,12 +1083,20 @@ def cmd_submit(a, conn, *, lab_pin=None):
             if "workflow_pending" in st:
                 raise OrchError("workflow submission requires operator reconciliation")
             from . import dependency_proof, workflow
-            definition, node_id = a.workflow_definition, a.workflow_node
+            import copy
+            definition, node_id = copy.deepcopy(a.workflow_definition), a.workflow_node
+            try:
+                workflow.validate_definition(definition, p['id'], p['roles'])
+                from . import skill_pin
+                pin = skill_pin.verify(definition)
+                skill_pin.verify_siblings(conn, a.project, st, definition, node_id, pin, clock())
+            except workflow.WorkflowError as exc:
+                raise OrchError(str(exc)) from exc
             if workflow.node_key(workflow.definition_hash(definition), node_id) != workflow_key:
                 raise OrchError('workflow definition/node key mismatch')
             rows = conn.execute("SELECT * FROM jobs WHERE project=? AND idem_key=?", (a.project, workflow_key)).fetchall()
             if rows:
-                if len(rows) != 1 or not workflow_recovery.verify_receipt(conn, a.project, workflow_key, rows[0], st, title, goal, acc, role, clock()):
+                if len(rows) != 1 or not workflow_recovery.verify_receipt(conn, a.project, workflow_key, rows[0], st, title, goal, acc, role, clock(), skill_pin=pin):
                     raise OrchError("workflow job accounting mismatch; operator reconciliation required")
                 try:
                     disk_capacity.verify_job(conn, settings, a.project, workflow_key,
@@ -1118,6 +1130,8 @@ def cmd_submit(a, conn, *, lab_pin=None):
             # dies after SQLite admission but before state accounting, later
             # orchestrator submissions fail closed instead of evading caps.
             st["workflow_pending"] = workflow_recovery.reservation(key, lane, t, title, goal, acc, role, disk_policy)
+            if pin is not None:
+                st["workflow_pending"]['skill_manifest_sha256'] = pin
             workflow_recovery.durable_state(store, st)
         ns = argparse.Namespace(project=a.project, goal=goal, accept=acc, title=title, harness=a.harness,
                      model=req_model or (p["orchestrator"]["task_model"] or None) if hname != "mock" else None,
@@ -1129,7 +1143,18 @@ def cmd_submit(a, conn, *, lab_pin=None):
             ns._workflow_disk_settings = settings
         from . import disk_capacity
         try:
-            if lab_recheck is None:
+            if workflow_key and pin is not None:
+                def skill_recheck():
+                    if lab_recheck is not None:
+                        lab_recheck()
+                    try:
+                        if skill_pin.verify(definition) != pin:
+                            raise workflow.WorkflowError('workflow skill pin changed')
+                        skill_pin.verify_siblings(conn, a.project, st, definition, node_id, pin, clock())
+                    except workflow.WorkflowError as exc:
+                        raise OrchError(str(exc)) from exc
+                res = submit_as_orchestrator(_cli().cmd_submit, ns, conn, before_insert=skill_recheck)
+            elif lab_recheck is None:
                 res = submit_as_orchestrator(_cli().cmd_submit, ns, conn)
             else:
                 res = submit_as_orchestrator(_cli().cmd_submit, ns, conn, before_insert=lab_recheck)

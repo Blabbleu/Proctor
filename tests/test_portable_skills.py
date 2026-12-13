@@ -56,6 +56,12 @@ class PortableSkillsTest(unittest.TestCase):
         manifest["version"] = "1.0.1"
         manifest_path.write_text(json.dumps(manifest, indent=2) + "\n")
 
+    def test_cli_works_outside_checkout(self):
+        result = subprocess.run([sys.executable, "-B", str(CLI), "verify", "--source", str(self.source)],
+                                cwd=self.root, text=True, capture_output=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("verified source core", result.stdout)
+
     def test_packaged_manifest_and_skills_verify(self):
         manifest = json.loads((self.source / "manifest.json").read_text())
         self.assertEqual(set(manifest["skills"]), {"proctor", "proctor-swarm", "proctor-orchestrator", "proctor-devops", "proctor-strategy"})

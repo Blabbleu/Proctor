@@ -10,6 +10,19 @@ import sqlite3
 from . import orch, workflow
 
 
+def unique_object(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError("duplicate metadata key")
+        result[key] = value
+    return result
+
+
+def metadata(raw, pin):
+    return json.loads(raw, object_pairs_hook=unique_object if pin is not None else dict)
+
+
 def payload(title, goal, accept, role):
     data = [title.strip()[:120], goal.strip(), [a.strip() for a in accept if a.strip()], role]
     return hashlib.sha256(json.dumps(data, ensure_ascii=True, separators=(',', ':')).encode()).hexdigest()
@@ -48,6 +61,11 @@ def commit_accounting(store, st, conn, project, job, pending):
     boundary blocks admission until reconcile proves the reservation and debit.
     Never manufacture a receipt from a bare job or a bare submitted row.
     """
+    values = (project, pending["key"], job, pending["ts"], pending["lane"], pending["payload"], pending["nonce"])
+    if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='workflow_accounting_receipts'").fetchone():
+        prior = conn.execute("SELECT project,key,job,ts,lane,payload,nonce FROM workflow_accounting_receipts WHERE project=? AND key=? LIMIT 2", values[:2]).fetchall()
+        if len(prior) > 1 or (prior and tuple(prior[0]) != values):
+            raise workflow.WorkflowError("ambiguous receipt; refusing recovery")
     waits = workflow.capacity_waits(st)
     if any(pin != pending.get('disk_policy') for pin in waits.values()):
         raise workflow.WorkflowError('workflow capacity wait policy mismatch; refusing recovery')
@@ -65,33 +83,34 @@ def commit_accounting(store, st, conn, project, job, pending):
         raise workflow.WorkflowError('uncommitted database transaction; refusing accounting')
     receipts(conn)
     values = (project, pending['key'], job, pending['ts'], pending['lane'], pending['payload'], pending['nonce'])
-    prior = conn.execute('SELECT project,key,job,ts,lane,payload,nonce FROM workflow_accounting_receipts WHERE project=? AND key=?', values[:2]).fetchone()
-    if prior is not None and tuple(prior) != values:
+    prior = conn.execute('SELECT project,key,job,ts,lane,payload,nonce FROM workflow_accounting_receipts WHERE project=? AND key=? LIMIT 2', values[:2]).fetchall()
+    if len(prior) > 1 or (prior and tuple(prior[0]) != values):
         raise workflow.WorkflowError('ambiguous receipt; refusing recovery')
-    if prior is None:
+    if not prior:
         conn.execute('INSERT INTO workflow_accounting_receipts VALUES (?,?,?,?,?,?,?)', values)
     waits.pop(pending['key'], None)
     del st['workflow_pending']
     durable_state(store, st)
 
 
-def verify_receipt(conn, project, key, job, st, title, goal, accept, role, now):
+def verify_receipt(conn, project, key, job, st, title, goal, accept, role, now, *, skill_pin=None):
     if not conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='workflow_accounting_receipts'").fetchone():
         return False
-    r = conn.execute('SELECT job,ts,lane,payload,nonce FROM workflow_accounting_receipts WHERE project=? AND key=?', (project, key)).fetchone()
-    if r is None:
+    rows = conn.execute('SELECT job,ts,lane,payload,nonce FROM workflow_accounting_receipts WHERE project=? AND key=? LIMIT 2', (project, key)).fetchall()
+    if len(rows) != 1:
         # Legacy jobs lack evidence that their JSON debit was committed under a
         # reservation. A submitted row or claimed origin alone is forgeable;
         # do not silently bless it as a receipt. Operator intervention is needed.
         return False
-    jid, ts, lane, digest, nonce = tuple(r)
+    jid, ts, lane, digest, nonce = tuple(rows[0])
     try:
-        meta = json.loads(job['meta'])
+        meta = metadata(job['meta'], skill_pin)
         valid = (jid == job['id'] and type(ts) in (int,float) and math.isfinite(ts) and ts > 0
                  and isinstance(nonce, str) and re.fullmatch('[0-9a-f]{64}', nonce)
                  and lane in ('main', 'research') and digest == payload(title, goal, accept, role)
                  and meta.get('origin') == 'orchestrator' and meta.get('workflow_reservation') == nonce
                  and meta.get('workflow_lane') == lane and meta.get('role') == role
+                 and (skill_pin is None or meta.get('workflow_skill_manifest_sha256') == skill_pin)
                  and job['title'] == title and job['goal'] == goal and json.loads(job['acceptance']) == accept)
         matching = [s for s in st['submitted'] if s.get('job') == jid]
         expected = {'job': jid, 'ts': ts, **({'lane': lane} if lane != 'main' else {})}
@@ -123,6 +142,9 @@ def reconcile(definition, node_id, conn, *, expected_nonce=None, wait_required=F
             conn.execute('ROLLBACK')
         except sqlite3.Error as exc:
             raise workflow.WorkflowError('cannot release snapshot check; refusing recovery') from exc
+        from . import skill_pin
+        pin = skill_pin.verify(definition)
+        skill_pin.verify_siblings(conn, definition['project'], st, definition, node_id, pin, orch.clock())
         pending = st.get('workflow_pending')
         if pending is None:
             raise workflow.WorkflowError('no pending workflow admission')
@@ -131,7 +153,8 @@ def reconcile(definition, node_id, conn, *, expected_nonce=None, wait_required=F
             raise workflow.WorkflowError('malformed or legacy reservation; refusing recovery')
         version = pending['version']
         if (version not in (1, 2) or
-                set(pending) != base_fields | ({'disk_policy'} if version == 2 else set())):
+                set(pending) != base_fields | ({'disk_policy'} if version == 2 else set())
+                | ({'skill_manifest_sha256'} if pin is not None else set())):
             raise workflow.WorkflowError('malformed or legacy reservation; refusing recovery')
         if expected_nonce is not None and (not isinstance(expected_nonce, str)
                 or not re.fullmatch(r'[0-9a-f]{64}', expected_nonce)
@@ -143,7 +166,7 @@ def reconcile(definition, node_id, conn, *, expected_nonce=None, wait_required=F
         if any(pin != pending.get('disk_policy') for pin in workflow.capacity_waits(st).values()):
             raise workflow.WorkflowError('workflow capacity wait policy mismatch; refusing recovery')
         ts, lane = pending['ts'], pending['lane']
-        if (pending['key'] != key
+        if (pending['key'] != key or (pin is not None and pending.get('skill_manifest_sha256') != pin)
             or lane not in ('main', 'research') or type(ts) not in (int, float) or not math.isfinite(ts) or ts <= 0
             or not isinstance(pending['nonce'], str) or not re.fullmatch(r'[0-9a-f]{64}', pending['nonce'])
             or pending['payload'] != payload(node['title'], node['goal'], node['accept'], node['role'])):
@@ -181,11 +204,12 @@ def reconcile(definition, node_id, conn, *, expected_nonce=None, wait_required=F
             return {'result': 'cleared'}
         job = rows[0]
         try:
-            meta = json.loads(job['meta'])
+            meta = metadata(job['meta'], pin)
             acc = json.loads(job['acceptance'])
             valid = (isinstance(meta, dict) and meta.get('origin') == 'orchestrator'
                      and meta.get('workflow_reservation') == pending['nonce']
                      and meta.get('workflow_lane') == lane and meta.get('role') == node['role']
+                     and skill_pin.matches(meta, pin)
                      and job['title'] == node['title'].strip()[:120] and job['goal'] == node['goal'].strip()
                      and acc == [x.strip() for x in node['accept'] if x.strip()])
         except (ValueError, TypeError):

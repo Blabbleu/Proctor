@@ -16,8 +16,13 @@ def validate_definition(definition, project, roles):
 
     Eligibility here does not imply permission or capacity to submit a job.
     """
-    if not isinstance(definition, dict) or set(definition) != {"project", "nodes"}:
-        raise WorkflowError("expected only project and nodes")
+    if (not isinstance(definition, dict) or
+            set(definition) not in ({"project", "nodes"}, {"project", "nodes", "skill_manifest_sha256"})):
+        raise WorkflowError("expected project, nodes, and optional skill manifest digest")
+    if "skill_manifest_sha256" in definition:
+        pin = definition["skill_manifest_sha256"]
+        if not isinstance(pin, str) or not re.fullmatch(r"[0-9a-f]{64}", pin):
+            raise WorkflowError("invalid skill manifest digest")
     if definition["project"] != project:
         raise WorkflowError("project does not match registered project")
     nodes = definition["nodes"]
