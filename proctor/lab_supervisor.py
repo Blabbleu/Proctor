@@ -687,12 +687,42 @@ class LabSupervisor(Supervisor):
             raise Blocked('blocked_environment', 'lab validator did not exit successfully')
         return super().after_validate(job, project, exit_code)
 
+    def _hold_evidence_publication(self, job):
+        # An opt-in, launch, or result is enough to hold: never interpret
+        # incomplete or malformed evidence as permission to publish. Durable
+        # pins also cover a reconstructed controller with no in-memory opt-in.
+        jid = job['id']
+        if jid in getattr(self, '_join_evidence_jobs', ()) or jid == getattr(self, '_joined_job', None):
+            return True
+        try:
+            for table in ('lab_join_launches', 'lab_join_results', 'lab_joined_checks',
+                          'lab_joined_launches', 'lab_joined_results'):
+                present = self.side_ledger.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (table,)).fetchone()
+                if present and self.side_ledger.execute(
+                        'SELECT 1 FROM ' + table + ' WHERE job=? LIMIT 1', (jid,)).fetchone():
+                    return True
+        except sqlite3.Error:
+            return True
+        return False
+
     def step_publish(self, job, project):
+        if self._hold_evidence_publication(job):
+            return
         self._identity(job, project)
         self.job_mirror(job)
         return super().step_publish(job, project)
 
     def advance(self, job):
+        # Hold before touching even the private store; cancellation is handled
+        # by the scheduler before advance and remains available on restart.
+        if job['step'] == 'publish' and self._hold_evidence_publication(job):
+            return
+        if (job['step'] == 'validate'
+                and job['id'] not in getattr(self, '_join_evidence_jobs', ())
+                and job['id'] != getattr(self, '_joined_job', None)
+                and self._hold_evidence_publication(job)):
+            return
         # A restart must not advance a later phase without its private store.
         if job['step'] != 'sync':
             self.job_mirror(job)

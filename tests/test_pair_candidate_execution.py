@@ -359,6 +359,25 @@ class PairCandidateExecutionTests(unittest.TestCase):
                 self.assertEqual(self.side.execute('SELECT count(*) FROM lab_joined_results WHERE job=?', (jid,)).fetchone()[0], 1)
                 self.assertEqual(self.conn.execute('SELECT count(*) FROM checks WHERE job_id=? AND stage=?', (jid, stage)).fetchone()[0], len(checks))
                 self.assertEqual(db.job(self.conn, jid)['step'], 'publish')
+                # Isolate this independent validator from the other fixture
+                # jobs while retaining the ordinary Supervisor.tick path.
+                plain = LabSupervisor(self.conn, self.side, self.root, {jid: dict(runner.identities[jid])}, common.load_project)
+                plain.settings = self.settings
+                refs_before = subprocess.check_output(['git', '--git-dir', str(mirror), 'show-ref'])
+                requests_before = [tuple(r) for r in self.conn.execute('SELECT * FROM requests ORDER BY id')]
+                files_before = sorted(str(p.relative_to(self.state)) for p in self.state.rglob('*') if p.is_file() and (p.suffix == '.bundle' or p.name == 'candidate.patch'))
+                starts = len(adapter.starts)
+                for controller in (plain, runner):
+                    guard = controller.guard
+                    with mock.patch.object(controller, 'guard', side_effect=lambda job, fn: guard(job, fn) if job['id'] == jid else None), mock.patch.object(controller, 'admit_jobs'), mock.patch('proctor.supervisor.Supervisor.step_publish', side_effect=AssertionError('unexpected publication')) as publish:
+                        controller.tick()
+                        publish.assert_not_called()
+                self.assertEqual(db.job(self.conn, jid)['step'], 'publish')
+                self.assertEqual(len(adapter.starts), starts)
+                self.assertEqual(self.side.execute('SELECT count(*) FROM lab_joined_results WHERE job=?', (jid,)).fetchone()[0], 1)
+                self.assertEqual(requests_before, [tuple(r) for r in self.conn.execute('SELECT * FROM requests ORDER BY id')])
+                self.assertEqual(refs_before, subprocess.check_output(['git', '--git-dir', str(mirror), 'show-ref']))
+                self.assertEqual(files_before, sorted(str(p.relative_to(self.state)) for p in self.state.rglob('*') if p.is_file() and (p.suffix == '.bundle' or p.name == 'candidate.patch')))
             return work, report
         finally:
             for started in adapter.starts[starts_before:]:
@@ -366,6 +385,32 @@ class PairCandidateExecutionTests(unittest.TestCase):
                 adapter.children[started].wait(timeout=10)
             adapter.fail_phases.discard(stage)
             adapter.hold_phases.discard(stage)
+
+    def test_publication_hold_is_durable_and_non_opted_is_unchanged(self):
+        job = db.job(self.conn, self.ids[0])
+        # No lab evidence: the ordinary publication boundary is unchanged.
+        with closing(sqlite3.connect(':memory:', isolation_level=None)) as side:
+            runner = copy.copy(self.runner)
+            runner.side_ledger = side
+            with mock.patch.object(runner, '_identity'), mock.patch.object(runner, 'job_mirror'), mock.patch('proctor.supervisor.Supervisor.step_publish', return_value='ordinary') as publish:
+                self.assertEqual(runner.step_publish(job, self.project), 'ordinary')
+                publish.assert_called_once()
+            # Partial, malformed pins still hold even on a reconstructed
+            # instance without opt-in; no parsing can turn them into permission.
+            side.execute('CREATE TABLE lab_join_results (job TEXT, checks TEXT)')
+            side.execute('INSERT INTO lab_join_results VALUES (?,?)', (job['id'], 'not json'))
+            with mock.patch.object(runner, 'job_mirror', side_effect=AssertionError('unexpected mirror')), mock.patch('proctor.supervisor.Supervisor.step_publish') as publish:
+                runner.step_publish(job, self.project)
+                runner.advance(dict(job, step='publish'))
+                publish.assert_not_called()
+        # A malformed evidence schema is ambiguous and therefore also held.
+        with closing(sqlite3.connect(':memory:', isolation_level=None)) as side:
+            runner = copy.copy(self.runner)
+            runner.side_ledger = side
+            side.execute('CREATE TABLE lab_join_launches (wrong_column TEXT)')
+            with mock.patch('proctor.supervisor.Supervisor.step_publish') as publish:
+                runner.step_publish(job, self.project)
+                publish.assert_not_called()
 
     def test_two_candidates_are_frozen_and_validated(self):
         self.project_file.write_text('prepare = ["true"]\n' + self.project_file.read_text())
@@ -591,7 +636,33 @@ class PairCandidateExecutionTests(unittest.TestCase):
                             LabSupervisor.collect_checks(shadow, db.job(trial, job['id']), stage, commit)
                 probed.append(job['id'])
                 return collect(job, stage, commit)
+            # Complete only the first validator, then exercise actual scheduler
+            # ticks while the sibling is still observed as pending.
+            adapter.unknown.add(validators[1])
             with mock.patch.object(self.runner, 'collect_checks', side_effect=probe):
+                self.runner.tick()
+                self.assertEqual(probed, [self.ids[0]])
+                self.assertEqual(db.job(self.conn, self.ids[0])['step'], 'publish')
+                self.assertEqual(db.job(self.conn, self.ids[1])['step'], 'validate')
+                refs = {jid: subprocess.check_output(['git', '--git-dir', str(self.runner.job_mirror(db.job(self.conn, jid))), 'show-ref']) for jid in self.ids}
+                requests = [tuple(r) for r in self.conn.execute('SELECT * FROM requests ORDER BY id')]
+                artifacts = {jid: sorted(str(p.relative_to(self.state)) for p in self.state.rglob('*') if p.is_file() and (p.suffix == '.bundle' or p.name == 'candidate.patch')) for jid in self.ids}
+                restarted = self.make_runner(PairProof(self.definition, project, self.base, self.ids))
+                # Block the dangerous method during RED: no publication is ever
+                # actually attempted, but an invocation still fails the test.
+                with mock.patch('proctor.supervisor.Supervisor.step_publish', side_effect=AssertionError('unexpected publication')) as publish:
+                    restarted.tick()  # durable hold without re-enabling
+                    restarted.enable_sibling_join_evidence(self.ids)
+                    restarted.tick()  # and with explicit opt-in
+                    publish.assert_not_called()
+                self.assertEqual(db.job(self.conn, self.ids[0])['step'], 'publish')
+                self.assertEqual(db.job(self.conn, self.ids[1])['step'], 'validate')
+                self.assertEqual(db.job(self.conn, 'j-third')['state'], 'queued')
+                self.assertEqual(len(adapter.starts), 6)
+                self.assertEqual(requests, [tuple(r) for r in self.conn.execute('SELECT * FROM requests ORDER BY id')])
+                self.assertEqual(refs, {jid: subprocess.check_output(['git', '--git-dir', str(self.runner.job_mirror(db.job(self.conn, jid))), 'show-ref']) for jid in self.ids})
+                self.assertEqual(artifacts, {jid: sorted(str(p.relative_to(self.state)) for p in self.state.rglob('*') if p.is_file() and (p.suffix == '.bundle' or p.name == 'candidate.patch')) for jid in self.ids})
+                adapter.unknown.clear()
                 self.runner.tick()
             self.assertCountEqual(probed, self.ids)
             rows = [db.job(self.conn, jid) for jid in self.ids]
@@ -602,6 +673,30 @@ class PairCandidateExecutionTests(unittest.TestCase):
             self.assertEqual(len(validate_runs), 2)
             self.assertEqual({(v[1], v[2]) for v in validate_runs}, {(r["id"], r["candidate_commit"]) for r in rows})
             self.assertEqual(db.job(self.conn, "j-third")["state"], "queued")
+            # Once both results are sealed, further real ticks still cannot
+            # publish, repeat validation, or disturb the evidence for a join.
+            before_rows = {table: [tuple(r) for r in self.conn.execute('SELECT * FROM ' + table)] for table in ('requests', 'checks', 'attempts')}
+            before_seals = {table: [tuple(r) for r in self.side.execute('SELECT * FROM ' + table)] for table in ('lab_join_launches', 'lab_join_results')}
+            before_refs = {r['id']: subprocess.check_output(['git', '--git-dir', str(self.runner.job_mirror(r)), 'show-ref']) for r in rows}
+            before_files = sorted(str(p.relative_to(self.state)) for p in self.state.rglob('*') if p.is_file() and (p.suffix == '.bundle' or p.name == 'candidate.patch'))
+            with mock.patch('proctor.supervisor.Supervisor.step_publish', side_effect=AssertionError('unexpected publication')) as publish:
+                self.runner.tick()
+                self.runner.tick()
+                publish.assert_not_called()
+            self.assertEqual(before_rows, {table: [tuple(r) for r in self.conn.execute('SELECT * FROM ' + table)] for table in before_rows})
+            self.assertEqual(before_seals, {table: [tuple(r) for r in self.side.execute('SELECT * FROM ' + table)] for table in before_seals})
+            self.assertEqual(before_refs, {r['id']: subprocess.check_output(['git', '--git-dir', str(self.runner.job_mirror(r)), 'show-ref']) for r in rows})
+            self.assertEqual(before_files, sorted(str(p.relative_to(self.state)) for p in self.state.rglob('*') if p.is_file() and (p.suffix == '.bundle' or p.name == 'candidate.patch')))
+            self.assertEqual(len(adapter.starts), 6)
+            self.assertEqual(db.job(self.conn, 'j-third')['state'], 'queued')
+            # Cancellation remains available even when publication is held.
+            with self.copied_state('cancel-hold') as trial:
+                shadow = copy.copy(self.runner)
+                shadow.conn = trial
+                trial.execute('UPDATE jobs SET cancel_requested=1 WHERE id=?', (self.ids[0],))
+                with mock.patch.object(shadow, 'export', return_value=None), mock.patch.object(shadow, 'notify'), mock.patch.object(shadow, 'write_summary'):
+                    shadow.tick()
+                self.assertEqual(db.job(trial, self.ids[0])['state'], 'cancelled')
             for row in rows:
                 checks = self.conn.execute("SELECT commit_sha,exit_code,status,required FROM checks WHERE job_id=? AND stage=?", (row["id"], "validate-r0")).fetchall()
                 self.assertEqual([tuple(c) for c in checks], [(row["candidate_commit"], 0, "pass", 1)])
