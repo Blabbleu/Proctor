@@ -174,6 +174,38 @@ class LabSupervisor(Supervisor):
             raise ValueError('launch policy differs from admission')
         return policy
 
+    def _join_consumed_sync(self, proof, requests):
+        """Independently recheck the consumed dispatch against mutable requests.
+
+        This is an offline, exclusive-writer fixture proof, not a defense
+        against a writer able to replace the ledgers or transfer files.
+        """
+        from proctor import lab_sync
+        for jid, rid in zip(self._join_evidence_jobs, requests):
+            job = db.job(self.conn, jid)
+            meta = self._join_load(job['meta'])
+            if not isinstance(meta, dict) or type(meta.get('sync_req')) is not int or meta['sync_req'] != rid:
+                raise ValueError('sync metadata changed')
+            consumed = self.conn.execute(
+                'SELECT job,request FROM running_pair_consumed WHERE job=? OR request=?', (jid, rid)).fetchall()
+            evidence = self.conn.execute(
+                'SELECT job,request,path,size,sha256 FROM lab_sync_evidence WHERE job=? OR request=?', (jid, rid)).fetchall()
+            rows = self.conn.execute(
+                "SELECT id,job_id,kind,status,payload,result FROM requests WHERE id=? OR (job_id=? AND kind='sync')",
+                (rid, jid)).fetchall()
+            if (len(consumed) != 1 or tuple(consumed[0]) != (jid, rid)
+                    or len(evidence) != 1 or tuple(evidence[0][:2]) != (jid, rid)
+                    or len(rows) != 1 or tuple(rows[0][:4]) != (rid, jid, 'sync', 'done')):
+                raise ValueError('sync consumption or dispatch is ambiguous')
+            payload = self._join_load(rows[0][4])
+            result = self._join_load(rows[0][5])
+            if (payload != {'project': job['project']}
+                    or not isinstance(result, dict) or set(result) != {'bundle', 'head', 'remote'}
+                    or not isinstance(result['bundle'], str) or result['bundle'] != evidence[0][2]
+                    or result['head'] != proof.base or result['remote'] is not None
+                    or not lab_sync.verify_transfer(self.conn, jid, rid, result)):
+                raise ValueError('consumed sync result changed')
+
     def _join_admission_evidence(self, project):
         from proctor import disk_capacity
         from proctor.pair_proof import PairProof
@@ -195,7 +227,7 @@ class LabSupervisor(Supervisor):
                     or policy != proof._project_pin
                     or not isinstance(project['checks'], list) or not project['checks']):
                 raise ValueError('launch policy differs from admission')
-            requests = json.loads(records[0][1])
+            requests = self._join_load(records[0][1])
             if (not isinstance(requests, list) or len(requests) != 2
                     or any(type(r) is not int for r in requests) or len(set(requests)) != 2):
                 raise ValueError('invalid admission requests')
@@ -205,6 +237,7 @@ class LabSupervisor(Supervisor):
             with lock:
                 if not RunningPairSupervisor._verified_rows(self, proof, requests):
                     raise ValueError('admission accounting changed')
+                self._join_consumed_sync(proof, requests)
             return policy
         except Exception as exc:
             raise ValueError('pair admission evidence invalid or stale') from exc

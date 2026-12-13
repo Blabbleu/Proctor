@@ -760,6 +760,87 @@ class PairCandidateExecutionTests(unittest.TestCase):
                         shadow.verify_sibling_join_evidence(self.ids)
             verified_args = (by_role["left"]["id"], by_role["right"]["id"], str(repo),
                              "refs/heads/left", "refs/heads/right", "refs/proctor/lab/combined")
+            # Mutate only request rows in a disposable ledger. Exercise the real
+            # join entry point, not its admission helper in isolation.
+            with self.copied_state('sync-join-drift') as trial, closing(sqlite3.connect(':memory:', isolation_level=None)) as side_copy:
+                self.side.backup(side_copy)
+                shadow = copy.copy(self.runner)
+                shadow.conn, shadow.side_ledger = trial, side_copy
+                self.assertTrue(shadow.verify_sibling_join_evidence(self.ids))
+                request_ids = json.loads(trial.execute('SELECT requests FROM running_pair_binding').fetchone()[0])
+                tables = ('jobs', 'attempts', 'checks', 'requests', 'running_pair_binding',
+                          'running_pair_consumed', 'lab_sync_evidence', 'workflow_accounting_receipts', 'workflow_disk_claims')
+                side_tables = ('lab_join_launches', 'lab_join_results', 'lab_verified_joins')
+                for jid, rid in zip(self.ids, request_ids):
+                    request = trial.execute('SELECT * FROM requests WHERE id=?', (rid,)).fetchone()
+                    result = json.loads(request['result'])
+                    mutations = [
+                        ('status', 'UPDATE requests SET status=? WHERE id=?', ('running', rid)),
+                        ('kind', 'UPDATE requests SET kind=? WHERE id=?', ('publish', rid)),
+                        ('job', 'UPDATE requests SET job_id=? WHERE id=?', ('foreign', rid)),
+                        ('payload', 'UPDATE requests SET payload=? WHERE id=?', (json.dumps({'project': 'wrong'}), rid)),
+                        ('payload-extra', 'UPDATE requests SET payload=? WHERE id=?', (json.dumps({'project': project['id'], 'extra': 1}), rid)),
+                        ('payload-duplicate', 'UPDATE requests SET payload=? WHERE id=?', ('{"project":"wrong","project":' + json.dumps(project['id']) + '}', rid)),
+                        ('result-head', 'UPDATE requests SET result=? WHERE id=?', (json.dumps({**result, 'head': '0' * 40}), rid)),
+                        ('result-bundle', 'UPDATE requests SET result=? WHERE id=?', (json.dumps({**result, 'bundle': result['bundle'] + '-wrong'}), rid)),
+                        ('result-remote', 'UPDATE requests SET result=? WHERE id=?', (json.dumps({**result, 'remote': 'wrong'}), rid)),
+                        ('result-extra', 'UPDATE requests SET result=? WHERE id=?', (json.dumps({**result, 'extra': 1}), rid)),
+                        ('result-missing', 'UPDATE requests SET result=? WHERE id=?', (json.dumps({k: v for k, v in result.items() if k != 'remote'}), rid)),
+                        ('result-duplicate', 'UPDATE requests SET result=? WHERE id=?', ('{"head":"wrong",' + request['result'][1:], rid)),
+                        ('duplicate-sync', 'INSERT INTO requests(kind,job_id,payload,status,created_at,result) SELECT kind,job_id,payload,status,created_at,result FROM requests WHERE id=?', (rid,)),
+                        ('missing', 'DELETE FROM requests WHERE id=?', (rid,)),
+                    ]
+                    for name, sql, params in mutations:
+                        with self.subTest(sync_request_drift=(jid, name)), rollback_savepoint(trial):
+                            trial.execute(sql, params)
+                            before = {table: [tuple(r) for r in trial.execute('SELECT * FROM ' + table)] for table in tables}
+                            side_before = {table: [tuple(r) for r in side_copy.execute('SELECT * FROM ' + table)] for table in side_tables}
+                            refs, starts = git('show-ref'), len(adapter.starts)
+                            with mock.patch('proctor.lab_join.join', side_effect=AssertionError('unexpected join')) as join_call:
+                                with self.assertRaises(Blocked):
+                                    shadow.join_verified_siblings(*verified_args)
+                                join_call.assert_not_called()
+                            self.assertEqual(before, {table: [tuple(r) for r in trial.execute('SELECT * FROM ' + table)] for table in tables})
+                            self.assertEqual(side_before, {table: [tuple(r) for r in side_copy.execute('SELECT * FROM ' + table)] for table in side_tables})
+                            self.assertEqual(refs, git('show-ref'))
+                            self.assertEqual(starts, len(adapter.starts))
+                # Simulate unavailable immutable evidence at the read boundary,
+                # without disabling or modifying its triggers or ledger rows.
+                class MissingEvidence:
+                    def __init__(self, conn, table):
+                        self.conn, self.table, self.intercepted = conn, table, 0
+
+                    def __getattr__(self, name):
+                        return getattr(self.conn, name)
+
+                    def execute(self, sql, params=()):
+                        if sql.startswith('SELECT job,request') and (' FROM ' + self.table + ' ') in sql:
+                            self.intercepted += 1
+                            return self.conn.execute('SELECT * FROM (' + sql + ') WHERE 0', params)
+                        return self.conn.execute(sql, params)
+
+                for table in ('running_pair_consumed', 'lab_sync_evidence'):
+                    with self.subTest(unavailable_evidence=table):
+                        missing = MissingEvidence(trial, table)
+                        shadow.conn = missing
+                        refs, starts = git('show-ref'), len(adapter.starts)
+                        before = {name: [tuple(r) for r in trial.execute('SELECT * FROM ' + name)] for name in tables}
+                        side_before = {name: [tuple(r) for r in side_copy.execute('SELECT * FROM ' + name)] for name in side_tables}
+                        with mock.patch('proctor.lab_join.join', side_effect=AssertionError('unexpected join')) as join_call:
+                            with self.assertRaises(Blocked):
+                                shadow.join_verified_siblings(*verified_args)
+                            join_call.assert_not_called()
+                        self.assertGreater(missing.intercepted, 0)
+                        self.assertEqual(before, {name: [tuple(r) for r in trial.execute('SELECT * FROM ' + name)] for name in tables})
+                        self.assertEqual(side_before, {name: [tuple(r) for r in side_copy.execute('SELECT * FROM ' + name)] for name in side_tables})
+                        self.assertEqual((refs, starts), (git('show-ref'), len(adapter.starts)))
+                shadow.conn = trial
+                # Fingerprint mismatch is checked at the dispatch transfer read.
+                with mock.patch('proctor.lab_sync.transfer_evidence', return_value=('wrong', 1, '0' * 64)) as fingerprint, mock.patch('proctor.lab_join.join', side_effect=AssertionError('unexpected join')) as join_call:
+                    with self.assertRaises(Blocked):
+                        shadow.join_verified_siblings(*verified_args)
+                    fingerprint.assert_called()
+                    join_call.assert_not_called()
             # Corrupt only a copy of otherwise immutable admission evidence.
             with closing(sqlite3.connect(":memory:", isolation_level=None)) as trial:
                 trial.row_factory = sqlite3.Row
