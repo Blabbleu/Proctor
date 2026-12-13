@@ -83,19 +83,20 @@ def digest(data):
 def files_in(path, prefix):
     require_dir(path)
     result = set()
-    for entry in os.scandir(path):
-        rel = prefix + "/" + entry.name
-        if entry.is_symlink():
-            fail("symlink in skill tree: " + rel)
-        if entry.is_dir(follow_symlinks=False):
-            nested = files_in(Path(entry.path), rel)
-            if not nested:
-                fail("untracked empty directory: " + rel)
-            result.update(nested)
-        elif entry.is_file(follow_symlinks=False):
-            result.add(rel)
-        else:
-            fail("non-regular entry in skill tree: " + rel)
+    with os.scandir(path) as entries:
+        for entry in entries:
+            rel = prefix + "/" + entry.name
+            if entry.is_symlink():
+                fail("symlink in skill tree: " + rel)
+            if entry.is_dir(follow_symlinks=False):
+                nested = files_in(Path(entry.path), rel)
+                if not nested:
+                    fail("untracked empty directory: " + rel)
+                result.update(nested)
+            elif entry.is_file(follow_symlinks=False):
+                result.add(rel)
+            else:
+                fail("non-regular entry in skill tree: " + rel)
     return result
 
 
@@ -174,10 +175,12 @@ def verify_generation(control, state, generation):
 
 
 def write_state(control, state):
+    raw = (json.dumps(state, sort_keys=True, indent=2) + "\n").encode("utf-8")
+    if len(raw) > JSON_LIMIT:
+        fail("oversized state")
     temporary = control / (".state-" + uuid.uuid4().hex)
-    with temporary.open("x", encoding="utf-8") as stream:
-        json.dump(state, stream, sort_keys=True, indent=2)
-        stream.write("\n")
+    with temporary.open("xb") as stream:
+        stream.write(raw)
         stream.flush()
         os.fsync(stream.fileno())
     os.replace(temporary, control / "state.json")

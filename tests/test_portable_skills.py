@@ -293,6 +293,21 @@ class PortableSkillsTest(unittest.TestCase):
             self.verify_target(ok=False)
             self.assertEqual(self.status(4)["status"], "unverifiable")
 
+    def test_update_does_not_switch_to_oversized_expanded_state(self):
+        self.update()
+        state_path = self.target / ".proctor-skills" / "state.json"
+        state = self.state()
+        state["manifests"].update({format(i, "032x"): "a" * 64 for i in range(9950)})
+        compact = json.dumps(state, separators=(",", ":")).encode()
+        self.assertLessEqual(len(compact), 1024 * 1024)
+        self.assertGreater(len(json.dumps(state, indent=2).encode()), 1024 * 1024)
+        state_path.write_bytes(compact)
+        self.verify_target()
+        self.modify_source()
+        self.update(ok=False)
+        self.assertEqual(state_path.read_bytes(), compact)
+        self.verify_target()
+
     def test_oversized_inputs_are_rejected(self):
         path = self.source / "manifest.json"
         original = path.read_bytes()
