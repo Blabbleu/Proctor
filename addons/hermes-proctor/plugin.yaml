@@ -1,0 +1,7 @@
+name: proctor
+version: "0.1.0"
+description: Run a disposable local sample and read an operator-provided Proctor sample receipt.
+author: Blabbleu
+license: MIT
+provides_tools: []
+provides_hooks: []

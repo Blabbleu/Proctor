@@ -1,3 +1,4 @@
+from contextlib import closing
 import json
 import os
 import shutil
@@ -20,7 +21,7 @@ class RecoveryProcessTests(unittest.TestCase):
                 project = root / 'etc/projects/example/project.toml'
                 project.write_text(project.read_text().replace('enabled = false', 'enabled = true') + '\n[roles.backend]\nbrief = "orchestrator.md"\npaths = ["src/*"]\n')
                 state = root / 'state'; (state / 'db').mkdir(parents=True)
-                with sqlite3.connect(state / 'db/proctor.db') as conn:
+                with closing(sqlite3.connect(state / 'db/proctor.db')) as conn, conn:
                     db.init(conn)
                 env = dict(os.environ, PROCTOR_ETC=str(root / 'etc'), PROCTOR_STATE=str(state), POINT=point)
                 fixture = str(ROOT / 'tests/fixtures/workflow-diamond.json')
@@ -50,5 +51,5 @@ workflow.dispatch(argparse.Namespace(definition=sys.argv[1], workflow_cmd='advan
                 self.assertEqual(len(saved['submitted']), 0 if point == 'before' else 1)
                 if point == 'after':
                     self.assertEqual(saved['submitted'][0]['ts'], original_ts)
-                with sqlite3.connect(state / 'db/proctor.db') as conn:
+                with closing(sqlite3.connect(state / 'db/proctor.db')) as conn, conn:
                     self.assertEqual(conn.execute('select count(*) from jobs').fetchone()[0], 0 if point == 'before' else 1)

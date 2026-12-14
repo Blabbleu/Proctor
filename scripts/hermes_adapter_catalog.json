@@ -1,0 +1,48 @@
+{
+  "archive_sha256": "65cc5109fdfeceeea715ce25fd2da2b7d122f43bc1868fe0dcec5bc2c972abcf",
+  "commit": "ac343efdfa2a686194c8ef71906d7eda7fb2d4e9",
+  "files": {
+    "LICENSE": {
+      "git_blob": "43f73dd51d9a939f46152431b59fa58288abd49c",
+      "sha256": "a386f1bbf20cebf1560763e606aad7546e99ca84adff79d4bfbf2c58d8152a83",
+      "size": 1077
+    },
+    "README.md": {
+      "git_blob": "2998e8bbc814b2d95ae270b1044cbbeae4d7bf4e",
+      "sha256": "92da91112cec433c56bc67b72bc52ac8b9ad188551d0258e6db5438b9d202cd9",
+      "size": 6169
+    },
+    "__init__.py": {
+      "git_blob": "19e6999cb1a1cb3f408e5104ffc57c3718bb162c",
+      "sha256": "5f4c6b64bb44bcb28d8591c82a7bcc628ba45515277675f39324d9ecae7447d5",
+      "size": 6837
+    },
+    "plugin.yaml": {
+      "git_blob": "672dcfb00d2b2c67ac48e41d69fc80495134c00b",
+      "sha256": "017805a29019a8007c3b526dc32e042e49185b1d2cb98706306172347f5c37af",
+      "size": 196
+    },
+    "sample_check.py": {
+      "git_blob": "baa26e12d23e43c3aa3d327a15981283c2be4ac8",
+      "sha256": "339db5e2a9fa74748517d95718807b0af53b54f7425f22c2392c55b80b86b7dd",
+      "size": 856
+    },
+    "sample_worker.py": {
+      "git_blob": "d934cf65eb098c43e457714d6d482e29e9b449c1",
+      "sha256": "c068a5b48778ef8f46d4673abfb54b72a4d02870516555e542984301e36e8d2d",
+      "size": 175
+    },
+    "tests/test_demo.py": {
+      "git_blob": "d6ab3a8a79790be9735456934322e04234330d15",
+      "sha256": "c5210c8ff1628ddbe168a3b67309690d34660485cc2164be21017128a868ba8d",
+      "size": 4825
+    },
+    "tests/test_receipt.py": {
+      "git_blob": "76fb1ed60457e53816c52b3337fa77e13d46eaef",
+      "sha256": "aab3f0e03b19fff0ae586477aa7ba34dcfce52ddc0168376b5d7b84703017d57",
+      "size": 2602
+    }
+  },
+  "repository": "https://github.com/Blabbleu/hermes-proctor",
+  "tree": "9588a7da570d3be61b9ed4db334858841b8def26"
+}

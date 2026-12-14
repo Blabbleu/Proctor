@@ -10,7 +10,7 @@ import logging
 import sqlite3
 import time
 
-from proctor import db, disk_capacity, supervisor, workflow, workflow_recovery
+from proctor import db, disk_capacity, lab_sync, supervisor, workflow, workflow_recovery
 from proctor.pair_proof import PairProof
 from proctor.paired_lab import PairedLabSupervisor
 
@@ -65,7 +65,10 @@ class RunningPairSupervisor(PairedLabSupervisor):
             if any(r is None or r['state'] != 'queued' or r['cancel_requested'] or r['harness'] != 'mock' for r in rows):
                 raise ValueError('pair not queued')
             for row in rows:
-                self._identity(row, supervisor.load_project(row['project']), allow_unset=True)
+                project = supervisor.load_project(row['project'])
+                if project['data']['copy'] or project['data']['mount_ro']:
+                    raise ValueError('snapshots unsupported')
+                self._identity(row, project, allow_unset=True)
             if PairProof.__call__(proof, self.conn, self.settings, rows) is not True:
                 raise ValueError('pair proof failed')
             for row in rows:
@@ -116,7 +119,7 @@ class RunningPairSupervisor(PairedLabSupervisor):
             matches = self.conn.execute('SELECT id FROM jobs WHERE project=? AND idem_key=?', (row['project'], row['idem_key'])).fetchall()
             if len(matches) != 1 or matches[0][0] != row['id']:
                 return False
-            if not workflow_recovery.verify_receipt(self.conn, row['project'], row['idem_key'], row, st, node['title'].strip()[:120], node['goal'].strip(), [x.strip() for x in node['accept'] if x.strip()], node['role'], now):
+            if not workflow_recovery.verify_receipt(self.conn, row['project'], row['idem_key'], row, st, node['title'].strip()[:120], node['goal'].strip(), [x.strip() for x in node['accept'] if x.strip()], node['role'], now, skill_pin=proof.definition.get('skill_manifest_sha256')):
                 return False
             receipt = self.conn.execute('SELECT ts,lane,nonce FROM workflow_accounting_receipts WHERE project=? AND key=?', (row['project'], row['idem_key'])).fetchone()
             if receipt is None:
@@ -132,21 +135,49 @@ class RunningPairSupervisor(PairedLabSupervisor):
         try:
             self.conn.execute('BEGIN IMMEDIATE')
             current = db.job(self.conn, job['id'])
-            if current is None or current['cancel_requested'] or current['state'] != 'preparing' or current['step'] != 'sync' or db.meta(current).get('sync_req') != rid:
+            if current is None or current['cancel_requested'] or current['state'] != 'preparing' or current['step'] != 'sync':
                 raise ValueError('sync job changed')
-            rows = self.conn.execute("SELECT id,status,payload,result FROM requests WHERE job_id=? AND kind='sync'", (job['id'],)).fetchall()
-            if len(rows) != 1 or rows[0]['id'] != rid or rows[0]['status'] != 'done' or json.loads(rows[0]['payload']) != {'project': job['project']}:
-                raise ValueError('sync not complete')
-            result = json.loads(rows[0]['result'])
-            if not isinstance(result, dict) or result.get('head') != self.verify_pair.base or not isinstance(result.get('bundle'), str):
+            meta = self._join_load(current['meta'])
+            if (not isinstance(meta, dict) or type(rid) is not int
+                    or type(meta.get('sync_req')) is not int or meta['sync_req'] != rid):
+                raise ValueError('invalid sync metadata')
+            rows = self.conn.execute(
+                "SELECT id,job_id,kind,status,payload,result FROM requests WHERE id=? OR (job_id=? AND kind='sync')",
+                (rid, job['id'])).fetchall()
+            evidence = self.conn.execute(
+                'SELECT job,request,path FROM lab_sync_evidence WHERE job=? OR request=?',
+                (job['id'], rid)).fetchall()
+            if (len(rows) != 1 or tuple(rows[0][:4]) != (rid, job['id'], 'sync', 'done')
+                    or len(evidence) != 1 or tuple(evidence[0][:2]) != (job['id'], rid)):
+                raise ValueError('sync not complete or ambiguous')
+            payload = self._join_load(rows[0]['payload'])
+            result = self._join_load(rows[0]['result'])
+            if (payload != {'project': current['project']} or not isinstance(result, dict)
+                    or set(result) != {'bundle', 'head', 'remote'}
+                    or not isinstance(result['bundle'], str) or result['bundle'] != evidence[0][2]
+                    or result['head'] != self.verify_pair.base or result['remote'] is not None):
                 raise ValueError('invalid sync result')
+            if not lab_sync.verify_transfer(self.conn, job['id'], rid, result):
+                raise ValueError('sync evidence mismatch')
             self.conn.execute('INSERT INTO running_pair_consumed VALUES (?,?)', (job['id'], rid))
             self.conn.execute('COMMIT')
             return True
-        except (ValueError, TypeError, KeyError, sqlite3.Error):
+        except (ValueError, TypeError, KeyError, OSError, sqlite3.Error):
             if self.conn.in_transaction:
                 self.conn.execute('ROLLBACK')
             return False
+
+    def import_mirror(self, job, project, res):
+        # Verify the actual result argument consumed by the private importer,
+        # not just the earlier request read or the claimed Git head.
+        from proctor.supervisor import Blocked
+        try:
+            rid = db.meta(job)['sync_req']
+            if not lab_sync.verify_transfer(self.conn, job['id'], rid, res):
+                raise ValueError('transfer mismatch')
+        except (KeyError, TypeError, ValueError, OSError, sqlite3.Error) as exc:
+            raise Blocked('blocked_environment', 'sync evidence unavailable') from exc
+        return super().import_mirror(job, project, res)
 
     def tick(self):
         self.settings = supervisor.load_settings()
