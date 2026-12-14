@@ -35,7 +35,7 @@ class Update(unittest.TestCase):
             planner = self.state / 'orch' / project
             planner.mkdir(parents=True)
             (planner / '.lock').touch()
-            (planner / 'state.json').write_text(json.dumps({'handled': {'prior':'hold'}, 'submitted': []}))
+            (planner / 'state.json').write_text(json.dumps({'handled': {'prior': {'outcome': 'hold'}}, 'submitted': []}))
             (planner / 'decisions.md').write_text('prior decision')
         (self.etc / 'settings.toml').write_text('[budget]\nper_task_usd=3\n')
         (self.state/'run').mkdir()

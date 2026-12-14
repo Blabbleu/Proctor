@@ -32,6 +32,7 @@ from proctor import common, db
 from proctor.common import (ACTIVE, JOB_ID_RE, PROVIDER_LABEL, QUOTA_ROW, TERMINAL, ProjectError, list_projects,
                               load_project, load_settings, path_protected, provider_for, read_small, review_enabled)
 from proctor.broker import quota_block_reason, remaining_allowance
+from proctor.ledger_contract import parse_planner_state, validate_planner_state
 
 ACTIVE_STATES = tuple(ACTIVE) + ("queued", "waiting_quota")
 DEDUPE_DAYS = 14
@@ -155,62 +156,13 @@ class Store:
         if new:
             _own(f, 0o660)
 
-    @staticmethod
-    def _state_number(value):
-        return type(value) in (int, float) and (type(value) is int or math.isfinite(value))
-
-    def _validate_state(self, saved):
-        if not isinstance(saved, dict):
-            raise ValueError("state is not an object")
-        for key, typ in (("handled", dict), ("submitted", list)):
-            if key in saved and not isinstance(saved[key], typ):
-                raise ValueError("invalid " + key)
-        for key in ("enabled_at", "last_wake"):
-            if key in saved and saved[key] is not None and not self._state_number(saved[key]):
-                raise ValueError("invalid " + key)
-        if saved.get("decisions_sha") is not None and not isinstance(saved["decisions_sha"], str):
-            raise ValueError("invalid decisions_sha")
-        if saved.get("next_approval") is not None and (type(saved["next_approval"]) is not int or saved["next_approval"] < 0):
-            raise ValueError("invalid next_approval")
-        for item in saved.get("submitted", []):
-            if (not isinstance(item, dict) or not self._state_number(item.get("ts"))
-                    or not isinstance(item.get("job"), str) or not item["job"]
-                    or ("lane" in item and item["lane"] not in ("main", "research"))):
-                raise ValueError("invalid submitted row")
-        for item in saved.get("handled", {}).values():
-            if (not isinstance(item, dict) or ("ts" in item and not self._state_number(item["ts"]))
-                    or not isinstance(item.get("outcome"), str)):
-                raise ValueError("invalid handled row")
-
     def load_state(self) -> dict:
-        def unique(pairs):
-            obj = {}
-            for key, value in pairs:
-                if key in obj:
-                    raise ValueError("duplicate key")
-                obj[key] = value
-            return obj
-
-        def invalid_number(value):
-            raise ValueError("nonfinite number")
-
-        def finite_float(value):
-            number = float(value)
-            if not math.isfinite(number):
-                raise ValueError("nonfinite number")
-            return number
-
         try:
             try:
                 raw = self.path("state.json").read_bytes()
             except FileNotFoundError:
                 raw = None
-            if raw is None:
-                saved = {}
-            else:
-                saved = json.loads(raw.decode("utf-8"), object_pairs_hook=unique,
-                                   parse_constant=invalid_number, parse_float=finite_float)
-                self._validate_state(saved)
+            saved = {} if raw is None else parse_planner_state(raw)
             st = {k: json.loads(json.dumps(v)) for k, v in DEFAULT_STATE.items()}
             st.update(saved)
             return st
@@ -233,7 +185,7 @@ class Store:
                     raise OrchError('orchestrator state missing')
                 st, verify = result
                 try:
-                    self._validate_state(st)
+                    validate_planner_state(st)
                 except (ValueError, TypeError) as exc:
                     raise OrchError(f"{self.path('state.json')} is corrupt; preserve it for recovery") from exc
                 if st.get('enabled_at') is None:

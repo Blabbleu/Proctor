@@ -9,6 +9,7 @@ from __future__ import annotations
 from contextlib import closing
 import hashlib
 import json
+import math
 import re
 import sqlite3
 from pathlib import Path
@@ -60,6 +61,57 @@ OPTIONAL = {
         bytes INTEGER NOT NULL CHECK (bytes > 0), PRIMARY KEY(project,key));''',
     'workflow-release-v2': '''CREATE TABLE workflow_disk_releases (job TEXT PRIMARY KEY NOT NULL, project TEXT NOT NULL, key TEXT NOT NULL, nonce TEXT NOT NULL, evidence TEXT NOT NULL, UNIQUE(project,key))''',
 }
+
+
+def _planner_state_number(value):
+    return type(value) in (int, float) and (type(value) is int or math.isfinite(value))
+
+def validate_planner_state(saved):
+    if not isinstance(saved, dict):
+        raise ValueError("state is not an object")
+    for key, typ in (("handled", dict), ("submitted", list)):
+        if key in saved and not isinstance(saved[key], typ):
+            raise ValueError("invalid " + key)
+    for key in ("enabled_at", "last_wake"):
+        if key in saved and saved[key] is not None and not _planner_state_number(saved[key]):
+            raise ValueError("invalid " + key)
+    if saved.get("decisions_sha") is not None and not isinstance(saved["decisions_sha"], str):
+        raise ValueError("invalid decisions_sha")
+    if saved.get("next_approval") is not None and (type(saved["next_approval"]) is not int or saved["next_approval"] < 0):
+        raise ValueError("invalid next_approval")
+    for item in saved.get("submitted", []):
+        if (not isinstance(item, dict) or not _planner_state_number(item.get("ts"))
+                or not isinstance(item.get("job"), str) or not item["job"]
+                or ("lane" in item and item["lane"] not in ("main", "research"))):
+            raise ValueError("invalid submitted row")
+    for item in saved.get("handled", {}).values():
+        if (not isinstance(item, dict) or ("ts" in item and not _planner_state_number(item["ts"]))
+                or not isinstance(item.get("outcome"), str)):
+            raise ValueError("invalid handled row")
+
+def parse_planner_state(raw):
+    """Parse and validate saved state without initializing or modifying it."""
+    def unique(pairs):
+        obj = {}
+        for key, value in pairs:
+            if key in obj:
+                raise ValueError("duplicate key")
+            obj[key] = value
+        return obj
+
+    def invalid_number(value):
+        raise ValueError("nonfinite number")
+
+    def finite_float(value):
+        number = float(value)
+        if not math.isfinite(number):
+            raise ValueError("nonfinite number")
+        return number
+
+    saved = json.loads(raw.decode("utf-8"), object_pairs_hook=unique,
+                       parse_constant=invalid_number, parse_float=finite_float)
+    validate_planner_state(saved)
+    return saved
 
 
 def strict_json(text):
