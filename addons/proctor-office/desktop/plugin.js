@@ -2334,13 +2334,14 @@ function ConsolePage({ ctx, connection, profile }) {
   return h(Workspace, {
     key: q.data?.instance?.key || "pending",
     ctx,
+    mount,
     connection,
     profile,
     rest,
     q,
   });
 }
-function Workspace({ ctx, connection, profile, rest, q }) {
+function Workspace({ ctx, connection, profile, rest, q, mount }) {
   const [tab, tabTo] = useState("Runs"),
     [project, setP] = useState(""),
     [state, setState] = useState(""),
@@ -2476,7 +2477,7 @@ function Workspace({ ctx, connection, profile, rest, q }) {
       tab === "Signal House"
         ? h(Office, { ctx, connection, profile })
         : tab === "Workflows"
-          ? h('div',{className:'pc-content'},h(WorkflowsView,{key:scope.join('/'),rest,inst,scope,online:!!data && !q.isError}))
+          ? h('div',{className:'pc-content'},h(WorkflowsView,{key:JSON.stringify([...scope,!!data && !q.isError]),rest,inst,scope,mount,online:!!data && !q.isError}))
         : !data
           ? q.isError ? h('div',{className:'pc-note',role:'alert'}, readDiagnostic(q.error,profile),' ',btn('Retry console',()=>q.refetch()))
             : connection == null ? h('p',{role:'status'},'Connect to a gateway to view Proctor.')
@@ -2544,13 +2545,51 @@ function StoragePanel({query,enabled}) {
     h('p',null,...[['Available','available_bytes'],['Minimum','threshold_bytes'],['Reserved','reserved_bytes'],['Preview eligible','preview_eligible_bytes'],['Last recovered','last_recovered_bytes']].map(([name,key],i)=>h('span',{key},i?' · ':'',name+' '+amount(key)))));
 }
 
-function WorkflowsView({rest, inst, scope, online}) {
+// This is an advisory identity report, never evidence that a model used a skill.
+// Recheck the public contract at the display boundary; do not render raw metadata.
+function displaySkillIdentity(w) {
+  const v=w?.skill_identity, nodes=w?.nodes;
+  const record=x=>x!==null && typeof x==='object' && !Array.isArray(x);
+  const sha=x=>typeof x==='string' && /^[0-9a-f]{64}(?![\s\S])/.test(x);
+  if (!record(v) || !Array.isArray(nodes) || !nodes.length || nodes.length>32 ||
+      !Object.hasOwn(v,'declared_sha256') || !(v.declared_sha256===null || sha(v.declared_sha256)) ||
+      !Object.hasOwn(v,'checkout') || !record(v.job_metadata)) return null;
+  const pin=v.declared_sha256, checkout=v.checkout;
+  if (checkout!==null && (!record(checkout) || typeof checkout.version!=='string' ||
+      checkout.version.length>64 || !/^[0-9]+\.[0-9]+\.[0-9]+(?![\s\S])/.test(checkout.version) ||
+      !sha(checkout.manifest_sha256))) return null;
+  const expected=pin===null?'unpinned':checkout===null?'unverifiable':checkout.manifest_sha256===pin?'match':'drift';
+  if (v.comparison!==expected) return null;
+  const ids=new Set();
+  for (const n of nodes) {
+    if (!record(n) || typeof n.id!=='string' || !/^[a-z][a-z0-9_-]{0,31}(?![\s\S])/.test(n.id) || ids.has(n.id) ||
+        !Object.hasOwn(v.job_metadata,n.id)) return null;
+    ids.add(n.id);
+    const submitted=n.eligibility==='submitted';
+    if (!['submitted','ambiguous','eligible','blocked'].includes(n.eligibility) ||
+        (submitted ? typeof n.job_id!=='string' || !/^[A-Za-z0-9_-]{1,96}(?![\s\S])/.test(n.job_id) : n.job_id!==null)) return null;
+    const allowed=pin===null?['not_applicable']:submitted?['match','mismatch','unverifiable']:
+      n.eligibility==='ambiguous'?['unverifiable']:['not_submitted'];
+    if (!allowed.includes(v.job_metadata[n.id])) return null;
+  }
+  if (Object.keys(v.job_metadata).length!==ids.size) return null;
+  return {pin,checkout,comparison:expected,metadata:v.job_metadata};
+}
+const skillComparisonLabel={match:'match',drift:'drift',unverifiable:'unavailable',unpinned:'unpinned'};
+const nodePinLabel={match:'match',mismatch:'mismatch',unverifiable:'unavailable',not_submitted:'not submitted',not_applicable:'not applicable'};
+
+// Each visit and each loss of console verification gets a separate query epoch.
+// Late responses from an earlier epoch cannot authorize the current view.
+let workflowMountSequence = 0;
+function WorkflowsView({rest, inst, scope, mount, online}) {
+  const [workflowMount] = useState(() => ++workflowMountSequence);
   const enabled = online && !!inst && inst.key !== 'none';
-  const q = useQuery({queryKey:[ID,'workflows',...scope], enabled,
+  const q = useQuery({queryKey:[ID,'workflows',...scope,mount,workflowMount], enabled,
     queryFn:async()=>{
       const result=await rest('/workflows?'+new URLSearchParams({instance:inst.key}));
       if (Number(result?.status || result?.statusCode) >= 400) throw Object.assign(Error('HTTP '+(result.status || result.statusCode)),{status:result.status || result.statusCode});
       if (typeof result?.supported !== 'boolean' || !Array.isArray(result.workflows)) throw Error('Unexpected workflows response');
+      if (result.mode==='plan-only' && result.workflows.some(w=>Array.isArray(w?.nodes) && w.nodes.some(n=>n?.eligibility==='submitted' || n?.job_id!=null))) throw Error('Contradictory plan-only response');
       return result;
     },retry:false,networkMode:'always'});
   const errorText=String(q.error?.message || q.error || '');
@@ -2558,21 +2597,26 @@ function WorkflowsView({rest, inst, scope, online}) {
   return h('section',{className:'pc-workflows'},
     h('div',{className:'pc-actions'},h('h2',null,'Workflows'),btn('Refresh workflows',()=>q.refetch(),{disabled:!enabled || q.isFetching})),
     !enabled && h('p',{role:'status'},'Connect to a readable supervisor ledger to inspect workflows.'),
-    enabled && q.isLoading && h('p',{role:'status'},'Loading workflows…'),
-    q.isError && h('p',{role:'alert'},notFound ? 'Workflows are unavailable on this gateway. A backend upgrade is needed.' : 'Workflow read failed. Refresh and check the gateway connection.'),
-    !q.isError && q.data?.supported === false && h('p',{role:'status'},'Workflows unsupported. '+(q.data.reason || 'A backend upgrade may be needed.')),
-    !q.isError && q.data?.supported === true && h('div',null,
+    enabled && q.isFetching && h('p',{role:'status'},'Loading workflows…'),
+    enabled && q.isError && h('p',{role:'alert'},notFound ? 'Workflows are unavailable on this gateway. A backend upgrade is needed.' : 'Workflow read failed. Refresh and check the gateway connection.'),
+    enabled && !q.isFetching && !q.isError && q.data?.supported === false && h('p',{role:'status'},'Workflows unsupported. '+(q.data.reason || 'A backend upgrade may be needed.')),
+    enabled && !q.isFetching && !q.isError && q.data?.supported === true && h('div',null,
       h('p',{className:'pc-note'},'Read-only: workflow advance is not enabled.'),
       q.data.mode && h('p',null,'Mode: ',q.data.mode),
       q.data.reason && h('p',null,q.data.reason),
       !q.data.workflows.length && h('p',null,'No workflows found.'),
-      ...q.data.workflows.map((w,i)=>h('article',{className:'pc-panel pc-workflow',key:w.project+'/'+w.id+'/'+i},
+      ...q.data.workflows.map((w,i)=>{const identity=displaySkillIdentity(w); return h('article',{className:'pc-panel pc-workflow',key:w.project+'/'+w.id+'/'+i},
         h('h3',null,w.title || w.id),h('p',null,'Project: ',w.project,' · Workflow: ',w.id),
+        h('p',null,'Skill identity: '+(identity ? skillComparisonLabel[identity.comparison] : 'unknown')),
+        identity && identity.pin!==null && h('p',null,'Declared SHA-256: ',identity.pin),
+        identity && identity.checkout && h('p',null,'Checkout version: ',identity.checkout.version,' · Manifest SHA-256: ',identity.checkout.manifest_sha256),
+        h('p',{className:'pc-note'},'Advisory identity and job metadata only; not proof of model use.'),
         ...(Array.isArray(w.nodes)?w.nodes:[]).map((n,j)=>h('div',{className:'pc-workflow-node',key:n.id+'/'+j},
           h('strong',null,n.id), ' · ', label(n.eligibility), ' · ', label(n.role),
           h('p',null,'Dependencies: ',Array.isArray(n.depends_on) && n.depends_on.length ? n.depends_on.join(', ') : 'None'),
-          n.reason && h('p',null,n.reason), n.job_id && h('p',null,'Job: ',n.job_id)
-        )))))
+          n.reason && h('p',null,n.reason), n.job_id && h('p',null,'Job: ',n.job_id),
+          h('p',null,'Node pin metadata: '+(identity ? nodePinLabel[identity.metadata[n.id]] : 'unknown'))
+        )))}) )
   );
 }
 
@@ -3213,6 +3257,42 @@ function Page({ ctx }) {
       : h(LocalSnapshot, {key:JSON.stringify([connection,profile,mode]), mode}));
 }
 
+// JSON.parse alone silently accepts duplicate keys. Scan the already-valid JSON
+// as a flat object, decoding each key before checking for duplicates. File size
+// is capped before this runs; nested values are never part of the receipt schema.
+function parseReceipt(text) {
+  const value = JSON.parse(text), keys = new Set();
+  let i = 0;
+  const whitespace = () => { while (/[\x20\t\r\n]/.test(text[i] || '\0')) i++; };
+  const string = () => {
+    if (text[i] !== '"') throw Error('Invalid receipt');
+    const start = i++;
+    while (i < text.length) {
+      if (text[i] === '\\') { i += 2; continue; }
+      if (text[i++] === '"') return text.slice(start, i);
+    }
+    throw Error('Invalid receipt');
+  };
+  whitespace();
+  if (text[i++] !== '{') throw Error('Invalid receipt');
+  whitespace();
+  while (text[i] !== '}') {
+    const key = JSON.parse(string());
+    if (keys.has(key)) throw Error('Duplicate receipt key');
+    keys.add(key); whitespace();
+    if (text[i++] !== ':') throw Error('Invalid receipt');
+    whitespace();
+    if (text[i] === '"') string();
+    else {
+      if (text[i] === '{' || text[i] === '[') throw Error('Invalid receipt');
+      while (i < text.length && text[i] !== ',' && text[i] !== '}') i++;
+    }
+    whitespace();
+    if (text[i] === ',') { i++; whitespace(); }
+    else if (text[i] !== '}') throw Error('Invalid receipt');
+  }
+  return value;
+}
 // A receipt is an inert, exact first-run snapshot, not a general API dump.
 function receiptSnapshot(value) {
   const exact = (v, keys) => v !== null && typeof v === 'object' && !Array.isArray(v) &&
@@ -3236,7 +3316,7 @@ function LocalSnapshot({mode}) {
     if (!file) return;
     try {
       if (file.size > 65536) throw Error('Too large');
-      const value = receiptSnapshot(JSON.parse(await file.text()));
+      const value = receiptSnapshot(parseReceipt(await file.text()));
       if (current === generation.current) setReceipt(value);
     } catch (_) { if (current === generation.current) setInvalid(true); }
   };
@@ -3260,7 +3340,7 @@ function LocalSnapshot({mode}) {
 export default {
   id: ID,
   name: "Proctor",
-  version: "1.5.0",
+  version: "1.5.1",
   register(ctx) {
     ctx.register({
       id: "page",
