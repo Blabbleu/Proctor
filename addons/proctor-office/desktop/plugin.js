@@ -2477,7 +2477,7 @@ function Workspace({ ctx, connection, profile, rest, q, mount }) {
       tab === "Signal House"
         ? h(Office, { ctx, connection, profile })
         : tab === "Workflows"
-          ? h('div',{className:'pc-content'},h(WorkflowsView,{key:scope.join('/'),rest,inst,scope,mount,online:!!data && !q.isError}))
+          ? h('div',{className:'pc-content'},h(WorkflowsView,{key:JSON.stringify([...scope,!!data && !q.isError]),rest,inst,scope,mount,online:!!data && !q.isError}))
         : !data
           ? q.isError ? h('div',{className:'pc-note',role:'alert'}, readDiagnostic(q.error,profile),' ',btn('Retry console',()=>q.refetch()))
             : connection == null ? h('p',{role:'status'},'Connect to a gateway to view Proctor.')
@@ -2578,13 +2578,18 @@ function displaySkillIdentity(w) {
 const skillComparisonLabel={match:'match',drift:'drift',unverifiable:'unavailable',unpinned:'unpinned'};
 const nodePinLabel={match:'match',mismatch:'mismatch',unverifiable:'unavailable',not_submitted:'not submitted',not_applicable:'not applicable'};
 
+// Each visit and each loss of console verification gets a separate query epoch.
+// Late responses from an earlier epoch cannot authorize the current view.
+let workflowMountSequence = 0;
 function WorkflowsView({rest, inst, scope, mount, online}) {
+  const [workflowMount] = useState(() => ++workflowMountSequence);
   const enabled = online && !!inst && inst.key !== 'none';
-  const q = useQuery({queryKey:[ID,'workflows',...scope,mount], enabled,
+  const q = useQuery({queryKey:[ID,'workflows',...scope,mount,workflowMount], enabled,
     queryFn:async()=>{
       const result=await rest('/workflows?'+new URLSearchParams({instance:inst.key}));
       if (Number(result?.status || result?.statusCode) >= 400) throw Object.assign(Error('HTTP '+(result.status || result.statusCode)),{status:result.status || result.statusCode});
       if (typeof result?.supported !== 'boolean' || !Array.isArray(result.workflows)) throw Error('Unexpected workflows response');
+      if (result.mode==='plan-only' && result.workflows.some(w=>Array.isArray(w?.nodes) && w.nodes.some(n=>n?.eligibility==='submitted' || n?.job_id!=null))) throw Error('Contradictory plan-only response');
       return result;
     },retry:false,networkMode:'always'});
   const errorText=String(q.error?.message || q.error || '');
@@ -2592,10 +2597,10 @@ function WorkflowsView({rest, inst, scope, mount, online}) {
   return h('section',{className:'pc-workflows'},
     h('div',{className:'pc-actions'},h('h2',null,'Workflows'),btn('Refresh workflows',()=>q.refetch(),{disabled:!enabled || q.isFetching})),
     !enabled && h('p',{role:'status'},'Connect to a readable supervisor ledger to inspect workflows.'),
-    enabled && q.isLoading && h('p',{role:'status'},'Loading workflows…'),
-    q.isError && h('p',{role:'alert'},notFound ? 'Workflows are unavailable on this gateway. A backend upgrade is needed.' : 'Workflow read failed. Refresh and check the gateway connection.'),
-    !q.isError && q.data?.supported === false && h('p',{role:'status'},'Workflows unsupported. '+(q.data.reason || 'A backend upgrade may be needed.')),
-    !q.isError && q.data?.supported === true && h('div',null,
+    enabled && q.isFetching && h('p',{role:'status'},'Loading workflows…'),
+    enabled && q.isError && h('p',{role:'alert'},notFound ? 'Workflows are unavailable on this gateway. A backend upgrade is needed.' : 'Workflow read failed. Refresh and check the gateway connection.'),
+    enabled && !q.isFetching && !q.isError && q.data?.supported === false && h('p',{role:'status'},'Workflows unsupported. '+(q.data.reason || 'A backend upgrade may be needed.')),
+    enabled && !q.isFetching && !q.isError && q.data?.supported === true && h('div',null,
       h('p',{className:'pc-note'},'Read-only: workflow advance is not enabled.'),
       q.data.mode && h('p',null,'Mode: ',q.data.mode),
       q.data.reason && h('p',null,q.data.reason),

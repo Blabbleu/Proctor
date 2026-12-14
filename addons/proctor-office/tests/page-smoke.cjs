@@ -171,7 +171,16 @@ async function main() {
       if(consoleDenied && p==="/console") throw Error("HTTP 403 forbidden [private diagnostic detail]");
       if(online && p==="/console")return {instance:data.instance,ticket:consoleControls?"fixture-control":null,controls:consoleControls,states:{implementing:1},projects:[{id:"app",name:"Fixture project",roles:["frontend"],total:1,states:{implementing:1},registered:true,enabled:true,checks:["unit"],requests:1,cost_usd:0.125}]};
       if(online && p.startsWith('/approvals?')){const group=new URL(p,'https://t.invalid').searchParams.get('group');if(group==='other')return {counts:{other:1},rows:[{card_id:'unverified',project:'app',aid:'A8',digest:'b'.repeat(64),title:'Unverified fixture',body:'No receipt',state:'consumed',action:null,updated_at:1}],can_decide:false};return {counts:{pending:+!decided,approved:+decided},rows:(group===(decided?'approved':'pending'))?[{card_id:'c1',project:'app',aid:'A7',digest:'a'.repeat(64),title:'Owner fixture',body:'## A7 — Owner fixture\n- **What:** Accept **only this candidate** after `node --test`.\n- **Why:** The baseline failed; the candidate passed.\n- **Risk:** Keep the existing checks. Do not merge.\n- **Asked:** 2026-12-07T23:42:12Z',cands:JSON.stringify([['j1207-835cba','03d15e5b0a70ee24940a34c62e11192c9b9288ad']]),state:decided?'consumed':'open',action:decided?'approve':null,updated_at:1,...(preview||{})}]:[],can_decide:true,ticket:'owner-only'};}
-      if(online && p.startsWith('/workflows?')) {workflowReads++; const instance=new URL(p,'https://t.invalid').searchParams.get('instance'); assert.equal(instance,data.instance.key); if(workflowGate) await workflowGate; if(workflowMode==='404') throw Error('HTTP 404 not found'); if(workflowMode==='unsupported') return {supported:false,reason:'Gateway too old',can_advance:false,workflows:[]}; return {supported:true,mode:'plan-only',reason:'Plan-only: legacy workflow admission is unsupported.',can_advance:workflowMode==='enabled',workflows:workflowMode==='empty'?[]:workflowMode==='identity' && instance==='test-store'?[identityFixture]:[{...workflow,nodes:workflow.nodes.map(n=>({...n,eligibility:'plan-only',reason:'Admission unsupported'}))}]}; }
+      if(online && p.startsWith('/workflows?')) {
+        workflowReads++; const instance=new URL(p,'https://t.invalid').searchParams.get('instance'); assert.equal(instance,data.instance.key);
+        const gate=workflowGate, mode=workflowMode, fixture=identityFixture;
+        if(gate) await gate;
+        if(mode==='404') throw Error('HTTP 404 not found');
+        if(mode==='unsupported') return {supported:false,reason:'Gateway too old',can_advance:false,workflows:[]};
+        if(mode==='legacy-conflict') return {supported:true,mode:'plan-only',can_advance:false,workflows:[fixture]};
+        if(mode==='identity' && instance==='test-store') return {supported:true,can_advance:false,workflows:[fixture]};
+        return {supported:true,mode:'plan-only',reason:'Plan-only: legacy workflow admission is unsupported.',can_advance:false,workflows:mode==='empty'?[]:[{...workflow,nodes:workflow.nodes.map(n=>({...n,eligibility:'plan-only',reason:'Admission unsupported'}))}]};
+      }
       if(online && p==='/workflows/advance') {workflowPosts.push(o.body); assert.equal(o.method,'POST'); if(workflowMode==='error') throw Error('HTTP 409 conflict'); return {ok:true};}
       if(online && p==='/approvals/decide'){assert.equal(o.method,'POST');assert.equal(o.body.ticket,'owner-only');assert.equal(o.body.card,'c1');assert.equal(o.body.decision,'approve');decided=true;return {recorded:true,card:'c1',decision:'approve'};}
       if(online && p.startsWith("/runs?")) return {rows:[{...fixtureJob,project:"app"}],next:null};
@@ -319,6 +328,9 @@ async function main() {
     await page.getByText('Release workflow').waitFor();
     assert.ok((await page.locator('main').innerText()).includes('frontend'));
     assert.ok((await page.locator('main').innerText()).includes('plan-only'));
+    assert.equal(await page.locator('.pc-workflow').getByText('Skill identity: unknown',{exact:true}).count(),1);
+    assert.equal(await page.locator('.pc-workflow').getByText('Node pin metadata: match',{exact:true}).count(),0);
+    assert.ok(!(await page.locator('.pc-workflow').innerText()).includes('synthetic-job'),'legacy plan-only cannot claim a submitted job');
     assert.equal(await page.getByRole('button',{name:/^Advance/}).count(),0);
     assert.equal(workflowPosts.length,0);
     const card=page.locator('.pc-workflow');
@@ -337,6 +349,86 @@ async function main() {
     assert.ok((await card.innerText()).includes(pin));
     assert.ok((await card.innerText()).includes('1.2.3'));
     assert.ok(!(await card.innerText()).includes(secret));
+    workflowMode='legacy-conflict';
+    await page.getByRole('button',{name:'Refresh workflows'}).click();
+    await page.getByText('Workflow read failed. Refresh and check the gateway connection.').waitFor({timeout:3000});
+    assert.equal(await card.count(),0,'contradictory plan-only response must not claim a submitted job');
+    workflowMode='identity';
+    await page.getByRole('button',{name:'Refresh workflows'}).click();
+    await card.getByText('Skill identity: match',{exact:true}).waitFor({timeout:3000});
+    const assertNoWorkflow=async phase=>{
+      const text=await page.locator('.pc-workflows').innerText();
+      for(const stale of ['Release workflow',pin,'Skill identity: match','Node pin metadata: match']) assert.ok(!text.includes(stale),phase+' must hide '+stale);
+    };
+    // Start an old read, then lose console verification while the same console stays mounted.
+    workflowGate=new Promise(resolve=>{releaseWorkflow=resolve});
+    const releaseOld=releaseWorkflow, beforeOld=workflowReads;
+    await page.getByRole('button',{name:'Refresh workflows'}).click();
+    for(let i=0;i<80 && workflowReads===beforeOld;i++) await page.waitForTimeout(25);
+    assert.ok(workflowReads>beforeOld,'old workflow read started');
+    consoleDenied=true;
+    await page.getByRole('button',{name:'Refresh console'}).click();
+    await page.getByText('Connect to a readable supervisor ledger to inspect workflows.').waitFor({timeout:3000});
+    await assertNoWorkflow('denied console');
+    const beforeRecovery=workflowReads;
+    workflowGate=new Promise(resolve=>{releaseWorkflow=resolve});
+    consoleDenied=false;
+    await page.getByRole('button',{name:'Refresh console'}).click();
+    for(let i=0;i<80 && workflowReads===beforeRecovery;i++) await page.waitForTimeout(25);
+    assert.ok(workflowReads>beforeRecovery,'recovery must start a fresh workflow read');
+    await assertNoWorkflow('recovery pending');
+    releaseOld();
+    await page.waitForTimeout(250);
+    await assertNoWorkflow('late pre-denial response');
+    releaseWorkflow(); workflowGate=null;
+    await card.getByText('Skill identity: match',{exact:true}).waitFor({timeout:3000});
+
+    // Also deliver an obsolete response after the new epoch has already succeeded.
+    const freshIdentityFixture=identityFixture;
+    identityFixture={...identityFixture,title:'OBSOLETE WORKFLOW',skill_identity:makeIdentity(other,{version:'2.0.0',manifest_sha256:other},'match',{build:'match',ship:'not_submitted'})};
+    workflowGate=new Promise(resolve=>{releaseWorkflow=resolve});
+    const releaseVeryLate=releaseWorkflow, beforeVeryLate=workflowReads;
+    await page.getByRole('button',{name:'Refresh workflows'}).click();
+    for(let i=0;i<80 && workflowReads===beforeVeryLate;i++) await page.waitForTimeout(25);
+    assert.ok(workflowReads>beforeVeryLate,'obsolete workflow read started');
+    identityFixture=freshIdentityFixture; workflowGate=null; consoleDenied=true;
+    await page.getByRole('button',{name:'Refresh console'}).click();
+    await page.getByText('Connect to a readable supervisor ledger to inspect workflows.').waitFor({timeout:3000});
+    consoleDenied=false;
+    await page.getByRole('button',{name:'Refresh console'}).click();
+    await card.getByText('Skill identity: match',{exact:true}).waitFor({timeout:3000});
+    releaseVeryLate(); await page.waitForTimeout(250);
+    const afterLate=await card.innerText();
+    assert.ok(afterLate.includes(pin),'new epoch keeps its verified pin');
+    assert.ok(!afterLate.includes(other) && !afterLate.includes('OBSOLETE WORKFLOW'),'late obsolete result cannot replace new epoch');
+
+    // A -> B -> A on the same mounted console: old A cannot authorize new A.
+    workflowGate=new Promise(resolve=>{releaseWorkflow=resolve});
+    const releaseOldA=releaseWorkflow, beforeOldA=workflowReads;
+    await page.getByRole('button',{name:'Refresh workflows'}).click();
+    for(let i=0;i<80 && workflowReads===beforeOldA;i++) await page.waitForTimeout(25);
+    assert.ok(workflowReads>beforeOldA,'old A workflow read started');
+    workflowGate=null;
+    data.instance={key:'archive',unit:'proctor-supervisor.service',status:'stored'};
+    await page.getByRole('button',{name:'Refresh console'}).click();
+    await page.locator('.pc-instance').getByText(/stored/i).waitFor();
+    await page.getByRole('tab',{name:'Workflows',exact:true}).click();
+    await card.getByText('Skill identity: unknown',{exact:true}).waitFor();
+    workflowGate=new Promise(resolve=>{releaseWorkflow=resolve});
+    const beforeNewA=workflowReads;
+    data.instance={key:'test-store',unit:'proctor-supervisor.service',status:'running'};
+    await page.getByRole('button',{name:'Refresh console'}).click();
+    await page.locator('.pc-instance').getByText(/running/i).waitFor();
+    await page.getByRole('tab',{name:'Workflows',exact:true}).click();
+    for(let i=0;i<80 && workflowReads===beforeNewA;i++) await page.waitForTimeout(25);
+    assert.ok(workflowReads>beforeNewA,'return to A must start a fresh workflow read');
+    await assertNoWorkflow('return to A pending');
+    releaseOldA();
+    await page.waitForTimeout(250);
+    await assertNoWorkflow('late previous A response');
+    releaseWorkflow(); workflowGate=null;
+    await card.getByText('Skill identity: match',{exact:true}).waitFor({timeout:3000});
+    console.log('PASS workflow denial, recovery, A-B-A and late-response isolation');
     data.instance={key:'archive',unit:'proctor-supervisor.service',status:'stored'};
     await page.getByRole('button',{name:'Refresh console'}).click();
     await page.locator('.pc-instance').getByText(/stored/i).waitFor();
