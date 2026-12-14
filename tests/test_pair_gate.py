@@ -141,3 +141,144 @@ class PairGateTests(unittest.TestCase):
             self.assertTrue(self.conn.in_transaction)
             self.conn.rollback()
             self.assertFalse(self.conn.execute("SELECT 1 FROM sqlite_master WHERE name='pair_quota_reservations'").fetchone())
+
+    def test_live_binding_components_cannot_drift(self):
+        import copy
+        with self.store.locked() as state:
+            state['submitted'] = list(self.submitted)
+            for attr, value in [('_issued', 90), ('_expires', 210),
+                                ('_nodes', ('right', 'left')), ('_roles', ('right', 'left')), ('_nonce', 'other'),
+                                ('_base', 'f' * 40), ('_run_id', 'other'),
+                                ('_definition_pin', '{}'), ('_project_pin', '{}'),
+                                ('_settings_pin', '{}'), ('_source', 'changed'),
+                                ('_briefs', {})]:
+                with self.subTest(attr=attr):
+                    old = copy.deepcopy(getattr(self.authority, attr))
+                    setattr(self.authority, attr, value)
+                    try:
+                        with self.assertRaises(ValueError):
+                            self.authority._verify_environment(150, self.pin)
+                    finally:
+                        setattr(self.authority, attr, old)
+
+    def test_verify_queued_rejects_all_prior_lifecycle(self):
+        with self.store.locked() as state:
+            state['submitted'] = list(self.submitted)
+            self.conn.execute('BEGIN IMMEDIATE')
+            def verify():
+                return self.authority.verify_queued(self.conn, now=150, approved_binding_sha256=self.pin, jobs=self.jobs, state=state)
+            self.assertEqual(verify(), self.pin)
+            for column, value in [('round', 1), ('infra_retries', 1), ('deadline', 1),
+                                  ('finished_at', 1), ('session_id', 'x'), ('phase_started_at', 1),
+                                  ('phase_deadline', 1), ('step', 'x'), ('reason', 'x'),
+                                  ('kill_reason', 'x'), ('candidate_commit', 'x'),
+                                  ('failure_sig', 'x'), ('publication', 'x'),
+                                  ('retry_of', 'old-job'), ('image', 'old-image')]:
+                with self.subTest(column=column):
+                    self.conn.execute('SAVEPOINT dirty')
+                    self.conn.execute('UPDATE jobs SET ' + column + '=? WHERE id=?', (value, 'j0'))
+                    with self.assertRaises(ValueError): verify()
+                    self.conn.execute('ROLLBACK TO dirty'); self.conn.execute('RELEASE dirty')
+            self.conn.execute("INSERT INTO usage(job_id,attempt_id,ts,day,cost_usd) VALUES ('j0','x',1,'1970-01-01',1)")
+            with self.assertRaises(ValueError): verify()
+            self.conn.rollback()
+
+    def test_distinct_nonces_and_strict_debit_timestamps(self):
+        with self.store.locked() as state:
+            state['submitted'] = [dict(x) for x in self.submitted]
+            self.conn.execute('BEGIN IMMEDIATE')
+            def verify():
+                return self.authority.verify_queued(self.conn, now=150, approved_binding_sha256=self.pin, jobs=self.jobs, state=state)
+            self.conn.execute('SAVEPOINT duplicate_nonce')
+            nonce = '1' * 64
+            meta = json.loads(self.conn.execute("SELECT meta FROM jobs WHERE id='j1'").fetchone()[0])
+            meta['workflow_reservation'] = nonce
+            self.conn.execute("UPDATE jobs SET meta=? WHERE id='j1'", (json.dumps(meta),))
+            self.conn.execute("UPDATE workflow_accounting_receipts SET nonce=? WHERE job='j1'", (nonce,))
+            self.conn.execute("UPDATE workflow_disk_claims SET nonce=? WHERE job='j1'", (nonce,))
+            with self.assertRaises(ValueError): verify()
+            self.conn.execute('ROLLBACK TO duplicate_nonce'); self.conn.execute('RELEASE duplicate_nonce')
+            self.conn.rollback()
+
+    def test_boolean_debit_timestamp_is_not_numeric(self):
+        from proctor.pair_authority import PairAuthority
+        f = self.fixture
+        authority = PairAuthority(f.definition, 'example', f.base, ('left', 'right'), run_id='run-1', nonce='nonce-1', issued_at=0, expires_at=200)
+        with self.store.locked() as state:
+            state['submitted'] = [dict(x) for x in self.submitted]
+            self.conn.execute('BEGIN IMMEDIATE')
+            self.conn.execute("UPDATE workflow_accounting_receipts SET ts=1 WHERE job='j0'")
+            state['submitted'][0]['ts'] = True
+            with self.assertRaises(ValueError): authority.verify_queued(self.conn, now=150, approved_binding_sha256=authority.proposal_digest(), jobs=self.jobs, state=state)
+            self.conn.rollback()
+
+    def test_replay_cannot_predate_either_job_or_debit(self):
+        with self.store.locked() as state:
+            state['submitted'] = [dict(x) for x in self.submitted]
+            self.conn.execute('BEGIN IMMEDIATE')
+            self.gate(state)
+            for index, created, debit, reservation in [(0, 120, 120, 99), (0, 130, 120, 125), (0, 120, 130, 125), (1, 130, 120, 125), (1, 120, 130, 125)]:
+                with self.subTest(index=index, created=created, debit=debit, reservation=reservation):
+                    self.conn.execute('SAVEPOINT case_check')
+                    self.conn.execute('UPDATE jobs SET created_at=? WHERE id=?', (created, self.jobs[index]))
+                    self.conn.execute('UPDATE workflow_accounting_receipts SET ts=? WHERE job=?', (debit, self.jobs[index]))
+                    state['submitted'][index]['ts'] = debit
+                    self.conn.execute('UPDATE pair_quota_reservations SET created_at=?', (reservation,))
+                    with self.assertRaises(ValueError): self.gate(state)
+                    self.assertTrue(self.conn.in_transaction)
+                    self.conn.execute('ROLLBACK TO case_check'); self.conn.execute('RELEASE case_check')
+                    state['submitted'][index]['ts'] = 120
+            self.conn.rollback()
+
+    def test_coordinated_internal_pin_and_environment_drift_rejected(self):
+        from proctor.pair_authority import _canonical
+        authority = self.authority
+        authority._definition['nodes'][0]['goal'] = 'Different valid fixture goal'
+        authority._definition_pin = _canonical(authority._definition)
+        with self.assertRaisesRegex(ValueError, 'live approval binding mismatch'):
+            authority._verify_environment(150, self.pin)
+
+    def test_coordinated_brief_or_settings_pin_drift_rejected(self):
+        from proctor.pair_authority import _canonical
+        authority = self.authority
+        brief = self.fixture.etc / 'projects/example/orchestrator.md'
+        original = brief.read_bytes()
+        old_briefs = authority._briefs
+        try:
+            brief.write_bytes(original + b' altered')
+            authority._briefs = authority._brief_hashes(common.load_project('example'))
+            with self.assertRaisesRegex(ValueError, 'live approval binding mismatch'):
+                authority._verify_environment(150, self.pin)
+        finally:
+            brief.write_bytes(original)
+            authority._briefs = old_briefs
+        settings = self.fixture.etc / 'settings.toml'
+        original = settings.read_bytes()
+        old_pin = authority._settings_pin
+        try:
+            settings.write_bytes(original + b'\n[other_fixture]\nvalue=1\n')
+            authority._settings_pin = _canonical(common.load_settings())
+            with self.assertRaisesRegex(ValueError, 'live approval binding mismatch'):
+                authority._verify_environment(150, self.pin)
+        finally:
+            settings.write_bytes(original)
+            authority._settings_pin = old_pin
+        self.assertEqual(authority._verify_environment(150, self.pin)[0]['id'], 'example')
+
+    def test_real_receipt_timestamp_order_and_research_lane(self):
+        # Synthetic evidence follows the real workflow's hold-before-job and
+        # accounting semantics; neither relative timestamp order is assumed.
+        with self.store.locked() as state:
+            state['submitted'] = [dict(x) for x in self.submitted]
+            self.conn.execute('BEGIN IMMEDIATE')
+            self.conn.execute("UPDATE jobs SET created_at=130 WHERE id='j0'")
+            self.conn.execute("UPDATE workflow_accounting_receipts SET ts=130 WHERE job='j1'")
+            state['submitted'][1]['ts'] = 130
+            meta = json.loads(self.conn.execute("SELECT meta FROM jobs WHERE id='j1'").fetchone()[0])
+            meta['workflow_lane'] = 'research'
+            self.conn.execute("UPDATE jobs SET meta=? WHERE id='j1'", (json.dumps(meta),))
+            self.conn.execute("UPDATE workflow_accounting_receipts SET lane='research' WHERE job='j1'")
+            state['submitted'][1]['lane'] = 'research'
+            first = self.gate(state)
+            self.assertEqual(first, self.gate(state))
+            self.conn.rollback()

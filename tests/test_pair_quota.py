@@ -240,3 +240,14 @@ class PairQuotaTests(unittest.TestCase):
         with self.assertRaises(self.pq.PairQuotaError):
             self.reserve()
         self.c.rollback()
+
+    def test_retry_and_image_are_not_untouched_in_either_row_mode(self):
+        for factory in (None, sqlite3.Row):
+            self.c.row_factory = factory
+            for column in ('retry_of', 'image'):
+                with self.subTest(factory=factory, column=column):
+                    self.c.execute('BEGIN IMMEDIATE')
+                    self.c.execute('UPDATE jobs SET ' + column + '=? WHERE id=?', ('prior', 'j1'))
+                    with self.assertRaises(self.pq.PairQuotaError):
+                        self.reserve()
+                    self.c.rollback()

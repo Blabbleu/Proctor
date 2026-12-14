@@ -53,6 +53,19 @@ def _identity(run_id, binding, jobs):
             and all(isinstance(j, str) and j and len(j) <= 256 for j in jobs))
 
 
+def verify_untouched_job(conn, job):
+    """Check lifecycle evidence identically for authority and quota."""
+    row = conn.execute('SELECT project,harness,model,state,cancel_requested,attempt_seq,current_attempt,started_at,phase_container,round,infra_retries,deadline,finished_at,session_id,phase_started_at,phase_deadline,step,reason,kill_reason,candidate_commit,failure_sig,publication,retry_of,image FROM jobs WHERE id=?', (job,)).fetchone()
+    if (not row or tuple(row[1:6]) != ('codex', 'gpt-6.1-terra', 'queued', 0, 0)
+            or any(row[i] is not None for i in (6, 7, 8, 11, 12, 13, 14, 15, 18, 19, 20, 21, 22, 23))
+            or row[9] != 0 or row[10] != 0 or row[16] != '' or row[17] != ''):
+        raise PairQuotaError('job is not an untouched queued Codex job')
+    for table in ('attempts', 'tokens', 'checks', 'requests', 'usage'):
+        if conn.execute('SELECT 1 FROM ' + table + ' WHERE job_id=? LIMIT 1', (job,)).fetchone():
+            raise PairQuotaError('job has prior activity')
+    return row
+
+
 def _reserve(conn, run_id, binding, jobs, settings, now):
     if not _identity(run_id, binding, jobs):
         raise PairQuotaError('invalid reservation identity')
@@ -85,11 +98,7 @@ def _reserve(conn, run_id, binding, jobs, settings, now):
             raise PairQuotaError('active or unknown token, or launch')
         project_id = None
         for job in jobs:
-            row = conn.execute('SELECT project,harness,model,state,cancel_requested,attempt_seq,current_attempt,started_at,phase_container,round,infra_retries,deadline,finished_at,session_id,phase_started_at,phase_deadline,step,reason,kill_reason,candidate_commit,failure_sig,publication FROM jobs WHERE id=?', (job,)).fetchone()
-            if (not row or row[1:6] != ('codex', 'gpt-6.1-terra', 'queued', 0, 0)
-                    or any(row[i] is not None for i in (6,7,8,11,12,13,14,15,18,19,20,21))
-                    or row[9] != 0 or row[10] != 0 or row[16] != '' or row[17] != ''):
-                raise PairQuotaError('job is not an untouched queued Codex job')
+            row = verify_untouched_job(conn, job)
             if project_id is not None and project_id != row[0]:
                 raise PairQuotaError('cross-project pair')
             project_id = row[0]
@@ -98,9 +107,6 @@ def _reserve(conn, run_id, binding, jobs, settings, now):
             if (not project.get('enabled') or not isinstance(allowed, list) or 'codex' not in allowed
                     or not common.model_allowed(project, settings, 'gpt-6.1-terra')):
                 raise PairQuotaError('harness or model not approved for project')
-            for table in ('attempts', 'tokens', 'checks', 'requests', 'usage'):
-                if conn.execute('SELECT 1 FROM ' + table + ' WHERE job_id=? LIMIT 1', (job,)).fetchone():
-                    raise PairQuotaError('job has prior activity')
         # SQLite serializes this write with every other lab reservation.
         conn.execute('CREATE TABLE IF NOT EXISTS pair_quota_reservations (run_id TEXT PRIMARY KEY, binding_sha256 TEXT NOT NULL, job1 TEXT NOT NULL, job2 TEXT NOT NULL, task_usd TEXT NOT NULL, created_at REAL NOT NULL)')
         rows = conn.execute('SELECT run_id,binding_sha256,job1,job2,task_usd,created_at FROM pair_quota_reservations').fetchall()

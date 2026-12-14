@@ -61,7 +61,7 @@ class PairAuthority:
         self._definition = copy.deepcopy(definition)
         self._id, self._base, self._nodes = project_id, base, nodes
         self._issued, self._expires = issued_at, expires_at
-        self._run_id = run_id
+        self._run_id, self._nonce = run_id, nonce
         p, settings = self._snapshot()
         workflow.validate_definition(self._definition, project_id, p['roles'])
         if not self._definition.get('skill_manifest_sha256'):
@@ -131,16 +131,26 @@ class PairAuthority:
 
     def _verify_environment(self, now, approved):
         if (hashlib.sha256(self._binding_document.encode()).hexdigest() != self._binding
-                or json.loads(self._binding_document).get('run_id') != self._run_id
                 or not isinstance(approved, str) or not re.fullmatch(r'[0-9a-f]{64}', approved)
                 or not hmac.compare_digest(approved, self._binding)):
             raise ValueError('approval binding mismatch')
         if type(now) not in (int, float) or not math.isfinite(now) or not self._issued <= now < self._expires:
             raise ValueError('approval not current')
         p, settings = self._snapshot()
+        source = _source_identity(p['source']['path'])
+        briefs = self._brief_hashes(p)
+        live = _canonical({'version': 2, 'definition': self._definition, 'project': p,
+            'settings': settings, 'source_identity': source, 'base': self._base,
+            'nodes': self._nodes, 'roles': self._roles, 'briefs': briefs,
+            'run_id': self._run_id, 'nonce': self._nonce,
+            'issued_at': self._issued, 'expires_at': self._expires})
+        live_digest = hashlib.sha256(live.encode()).hexdigest()
+        if (not hmac.compare_digest(live_digest, approved)
+                or live != self._binding_document or p['id'] != self._id):
+            raise ValueError('live approval binding mismatch')
         if (_canonical(self._definition) != self._definition_pin or _canonical(p) != self._project_pin
-                or _canonical(settings) != self._settings_pin or _source_identity(p['source']['path']) != self._source
-                or self._brief_hashes(p) != self._briefs):
+                or _canonical(settings) != self._settings_pin or source != self._source
+                or briefs != self._briefs):
             raise ValueError('pinned environment drift')
         workflow.validate_definition(self._definition, self._id, p['roles'])
         skill_pin.verify(self._definition)
@@ -186,8 +196,10 @@ class PairAuthority:
             raise ValueError('unexpected nonterminal jobs')
         nodes = {n['id']: n for n in self._definition['nodes']}
         digest = workflow.definition_hash(self._definition)
+        nonces = set()
         for jid, node_id in zip(jobs, self._nodes):
             node = nodes[node_id]
+            pair_quota.verify_untouched_job(conn, jid)
             key = workflow.node_key(digest, node_id)
             row = conn.execute('SELECT * FROM jobs WHERE id=?', (jid,)).fetchone()
             if not isinstance(row, sqlite3.Row):
@@ -203,9 +215,6 @@ class PairAuthority:
                 raise ValueError('job is not untouched queued root')
             if conn.execute('SELECT count(*) FROM jobs WHERE project=? AND idem_key=?', (self._id, key)).fetchone()[0] != 1:
                 raise ValueError('duplicate workflow job')
-            for table in ('attempts', 'tokens', 'checks', 'requests'):
-                if conn.execute('SELECT 1 FROM ' + table + ' WHERE job_id=? LIMIT 1', (jid,)).fetchone():
-                    raise ValueError('job has lifecycle evidence')
             if not workflow_recovery.verify_receipt(conn, self._id, key, row, state, node['title'].strip()[:120],
                     node['goal'].strip(), [a.strip() for a in node['accept'] if a.strip()], node['role'], now,
                     skill_pin=self._definition['skill_manifest_sha256']):
@@ -214,8 +223,13 @@ class PairAuthority:
             ts, lane, nonce = receipt
             if type(ts) not in (int, float) or not math.isfinite(ts) or not (now - 48*3600 < ts <= now and self._issued <= ts):
                 raise ValueError('stale receipt')
+            if nonce in nonces:
+                raise ValueError('duplicate receipt nonce')
+            nonces.add(nonce)
             debit = {'job':jid, 'ts':ts, **({'lane':lane} if lane != 'main' else {})}
-            if [s for s in state['submitted'] if s.get('job') == jid] != [debit]:
+            matching = [s for s in state['submitted'] if s.get('job') == jid]
+            if (matching != [debit] or type(matching[0].get('ts')) not in (int, float)
+                    or not math.isfinite(matching[0]['ts'])):
                 raise ValueError('debit mismatch')
             disk_capacity.verify_job(conn, settings, self._id, key, nonce, jid)
         claims = conn.execute('SELECT job FROM workflow_disk_claims').fetchall()
@@ -237,6 +251,17 @@ class PairAuthority:
                                              jobs=jobs, settings=settings, now=now)
             self.verify_queued(conn, now=now, approved_binding_sha256=approved_binding_sha256,
                                jobs=jobs, state=state)
+            # A workflow's debit can precede its job creation. Check both,
+            # independently, against the original reservation on every replay.
+            reserved_at = result['created_at']
+            if (type(reserved_at) not in (int, float) or not math.isfinite(reserved_at)
+                    or reserved_at < self._issued):
+                raise ValueError('reservation predates approval')
+            for jid in jobs:
+                created = conn.execute('SELECT created_at FROM jobs WHERE id=?', (jid,)).fetchone()[0]
+                debit = next(s['ts'] for s in state['submitted'] if s.get('job') == jid)
+                if reserved_at < created or reserved_at < debit:
+                    raise ValueError('reservation predates job or debit')
             conn.execute('RELEASE pair_authority_reserve')
             return result
         except BaseException:
