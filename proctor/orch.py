@@ -155,15 +155,67 @@ class Store:
         if new:
             _own(f, 0o660)
 
+    @staticmethod
+    def _state_number(value):
+        return type(value) in (int, float) and (type(value) is int or math.isfinite(value))
+
+    def _validate_state(self, saved):
+        if not isinstance(saved, dict):
+            raise ValueError("state is not an object")
+        for key, typ in (("handled", dict), ("submitted", list)):
+            if key in saved and not isinstance(saved[key], typ):
+                raise ValueError("invalid " + key)
+        for key in ("enabled_at", "last_wake"):
+            if key in saved and saved[key] is not None and not self._state_number(saved[key]):
+                raise ValueError("invalid " + key)
+        if saved.get("decisions_sha") is not None and not isinstance(saved["decisions_sha"], str):
+            raise ValueError("invalid decisions_sha")
+        if saved.get("next_approval") is not None and (type(saved["next_approval"]) is not int or saved["next_approval"] < 0):
+            raise ValueError("invalid next_approval")
+        for item in saved.get("submitted", []):
+            if (not isinstance(item, dict) or not self._state_number(item.get("ts"))
+                    or not isinstance(item.get("job"), str) or not item["job"]
+                    or ("lane" in item and item["lane"] not in ("main", "research"))):
+                raise ValueError("invalid submitted row")
+        for item in saved.get("handled", {}).values():
+            if (not isinstance(item, dict) or ("ts" in item and not self._state_number(item["ts"]))
+                    or not isinstance(item.get("outcome"), str)):
+                raise ValueError("invalid handled row")
+
     def load_state(self) -> dict:
-        raw = self.read("state.json")
-        st = {k: (json.loads(json.dumps(v))) for k, v in DEFAULT_STATE.items()}
-        if raw.strip():
+        def unique(pairs):
+            obj = {}
+            for key, value in pairs:
+                if key in obj:
+                    raise ValueError("duplicate key")
+                obj[key] = value
+            return obj
+
+        def invalid_number(value):
+            raise ValueError("nonfinite number")
+
+        def finite_float(value):
+            number = float(value)
+            if not math.isfinite(number):
+                raise ValueError("nonfinite number")
+            return number
+
+        try:
             try:
-                st.update(json.loads(raw))
-            except ValueError as e:
-                raise OrchError(f"{self.path('state.json')} is corrupt ({e}); fix or remove it") from e
-        return st
+                raw = self.path("state.json").read_bytes()
+            except FileNotFoundError:
+                raw = None
+            if raw is None:
+                saved = {}
+            else:
+                saved = json.loads(raw.decode("utf-8"), object_pairs_hook=unique,
+                                   parse_constant=invalid_number, parse_float=finite_float)
+                self._validate_state(saved)
+            st = {k: json.loads(json.dumps(v)) for k, v in DEFAULT_STATE.items()}
+            st.update(saved)
+            return st
+        except (ValueError, UnicodeError, RecursionError, OverflowError) as e:
+            raise OrchError(f"{self.path('state.json')} is corrupt ({e}); preserve it for recovery") from e
 
     @contextlib.contextmanager
     def locked(self, *, durable=False, readonly=False):
@@ -171,11 +223,19 @@ class Store:
         if self._held:
             raise RuntimeError("state lock is not re-entrant")
         if readonly:
-            from . import capacity_release
-            with capacity_release._locked_state(self.pid) as result:
+            from . import capacity_release, disk_capacity
+            with contextlib.ExitStack() as stack:
+                try:
+                    result = stack.enter_context(capacity_release._locked_state(self.pid))
+                except disk_capacity.CapacityError as exc:
+                    raise OrchError(f"{self.path('state.json')} is corrupt or unavailable; preserve it for recovery") from exc
                 if result is None:
                     raise OrchError('orchestrator state missing')
                 st, verify = result
+                try:
+                    self._validate_state(st)
+                except (ValueError, TypeError) as exc:
+                    raise OrchError(f"{self.path('state.json')} is corrupt; preserve it for recovery") from exc
                 if st.get('enabled_at') is None:
                     raise OrchError('orchestrator state not initialized')
                 self._held = True
@@ -192,10 +252,16 @@ class Store:
             try:
                 st = self.load_state()
                 if st["enabled_at"] is None:
+                    pending = st.get('workflow_pending')
+                    if 'workflow_pending' in st and (not isinstance(pending, dict) or
+                            type(pending.get('version')) is not int or pending['version'] not in (1, 2) or
+                            not all(k in pending for k in ('key', 'lane', 'ts', 'payload', 'nonce'))):
+                        raise OrchError('uninitialized state contains ambiguous workflow evidence; preserve it for recovery')
                     st["enabled_at"] = clock()
                     self.write("state.json", json.dumps(st, indent=1, sort_keys=True, default=str) + "\n")
                 yield st
-                if 'workflow_pending' not in st:
+                if ('workflow_pending' not in st and
+                        ('workflow_capacity_waits' not in st or st['workflow_capacity_waits'] == {})):
                     prune_submitted(st, clock())
                 if durable:
                     from . import workflow_recovery
@@ -209,11 +275,22 @@ class Store:
     def snapshot(self, init: bool = True) -> dict:
         """State for read-only paths. With init, the first sight of a project records enabled_at (creating
         the state dir); without it nothing is written and enabled_at stays None (= nothing is in scope)."""
-        st = self.load_state() if self.path("state.json").exists() else None
-        if st and st["enabled_at"] is not None:
+        if init:
+            self.ensure()
+        try:
+            lk = open(self.path(".lock"), "r")
+        except FileNotFoundError:
+            if self.path("state.json").exists():
+                raise OrchError("orchestrator state lock missing; preserve state for recovery")
+            return self.load_state()
+        with lk:
+            fcntl.flock(lk, fcntl.LOCK_EX)
+            try:
+                st = self.load_state()
+            finally:
+                fcntl.flock(lk, fcntl.LOCK_UN)
+        if st["enabled_at"] is not None or not init:
             return st
-        if not init:
-            return st or self.load_state()
         with self.locked() as st:
             return json.loads(json.dumps(st))
 
@@ -820,7 +897,7 @@ def review_block(conn, settings, an, j) -> list[str]:
         L.append(f"branch: {b['branch']} " + ("(repo unreadable: " + b["error"] + ")" if not b["known"] else
                  f"exists={b['exists']} merged_into_base={b.get('merged')} ff_mergeable={b.get('ff_mergeable')}"))
         if p["orchestrator"]["merge"] == "audit":
-            ap = " --approved A<n>" if d["approval_hits"] else ""
+            ap = ""
             cmds.append(f"proctor orch merge {j['id']}{ap}")
         cmds += [f"proctor orch keep {j['id']} --note \"...\"", f"proctor orch reject {j['id']} --reason \"...\""]
     else:
@@ -857,7 +934,7 @@ def build_context(conn, settings, an, header: list[str] | None = None) -> str:
           f"night={o['night']}, day_gap_hours={o['day_gap_hours']}, task_model={o['task_model'] or '(project default)'}",
           f"- merge policy: {o['merge']}" + (" (push after merge)" if o["push"] else ""),
           f"- approval_paths: {o['approval_paths'] or '-'}", f"- protected_paths: {p['protected_paths'] or '-'}",
-          "- cross-model review before merge: " + ("ON (`proctor orch qa <job>`; merge needs APPROVE or --approved A<n>)"
+          "- cross-model review before merge: " + ("ON (`proctor orch qa <job>`; merge needs candidate-pinned APPROVE)"
                                                     if review_enabled(p, settings) else "off")]
     if p.get("roles"):
         L += ["", "## Worker roles (`proctor orch submit ... --role <name>`; changes outside the role's paths are rejected)"]
@@ -991,10 +1068,10 @@ def cmd_review(a, conn):
         L.append(f"repository unreadable: {b['error']}")
     L += ["", "## Changed files", diff_line(d)]
     if d["approval_hits"]:
-        L.append(f"APPROVAL-PATH hits: {', '.join(d['approval_hits'])} (merge needs `--approved A<n>` + 'approve A<n>' in decisions.md)")
+        L.append(f"APPROVAL-PATH hits: {', '.join(d['approval_hits'])} (merge blocked pending authenticated structured decisions)")
     ach = approval_check_hits(conn, j["id"], p)
     if ach:
-        L.append(f"APPROVAL-CHECK not passing: {', '.join(ach)} (merge needs `--approved A<n>` + 'approve A<n>' in decisions.md)")
+        L.append(f"APPROVAL-CHECK not passing: {', '.join(ach)} (merge blocked pending authenticated structured decisions)")
     if d["protected_hits"]:
         L.append(f"protected-path hits: {', '.join(d['protected_hits'])}")
     for f in d["files"]:
@@ -1259,10 +1336,84 @@ def cmd_reject(a, conn):
 
 
 def approval_granted(decisions: str, aid: str) -> bool:
-    for line in decisions.splitlines():
-        if re.search(rf"\bapprove\s+{aid}\b", line, re.I) and not re.search(r"\b(not|never|don't|dont|no)\b[^.\n]*\bapprove\b", line, re.I):
-            return True
+    """Free text is not an authenticated decision."""
     return False
+
+
+def merge_eligibility(conn, j, p, diff=None):
+    """Re-evaluate required checks, gated paths and candidate-pinned review."""
+    if type(j['round']) is not int or j['round'] < 0 or not re.fullmatch(r'(?:[0-9a-f]{40}|[0-9a-f]{64})', j['candidate_commit'] or ''):
+        raise OrchError('merge refused: invalid candidate or validation round')
+    config = p['checks']
+    by_name = {}
+    for check in config:
+        name = check.get('name')
+        if not isinstance(name, str) or not name or name in by_name or not isinstance(check.get('command'), str):
+            raise OrchError('merge refused: invalid or duplicate registered checks')
+        by_name[name] = check
+    def unique_pairs(pairs):
+        result = {}
+        for key, value in pairs:
+            if key in result:
+                raise ValueError('duplicate metadata key')
+            result[key] = value
+        return result
+    try:
+        meta = json.loads(j['meta'] or '{}', object_pairs_hook=unique_pairs)
+        if not isinstance(meta, dict):
+            raise ValueError('invalid metadata')
+    except (ValueError, TypeError, RecursionError) as exc:
+        raise OrchError('merge refused: invalid job metadata') from exc
+    role = meta.get('role')
+    if role is not None and not isinstance(role, str):
+        raise OrchError('merge refused: invalid job role')
+    roles = p.get('roles') or {}
+    if role and role not in roles:
+        raise OrchError('merge refused: job role is no longer registered')
+    role_checks = (roles.get(role) or {}).get('checks') or []
+    if not isinstance(role_checks, list) or any(not isinstance(n, str) or n not in by_name for n in role_checks):
+        raise OrchError('merge refused: invalid role checks')
+    required = {n for n, c in by_name.items() if c.get('required', True)} | set(role_checks)
+    stage = f"validate-r{j['round']}"
+    rows = conn.execute('SELECT * FROM checks WHERE job_id=? AND stage=?', (j['id'], stage)).fetchall()
+    final = {}
+    for row in rows:
+        name = row['name']
+        if name not in by_name:
+            raise OrchError(f"merge refused: unexpected final check {name}; registered policy changed")
+        if name in final:
+            raise OrchError(f'merge refused: duplicate final check {name}')
+        final[name] = row
+    if config and not rows:
+        raise OrchError('merge refused: no final validation evidence')
+    # Optional checks may fail, but cannot disappear or describe another run.
+    for name, check in by_name.items():
+        row = final.get(name)
+        label = 'required' if name in required else 'optional'
+        if (row is None or row['command'] != check['command'] or row['commit_sha'] != j['candidate_commit']
+                or type(check.get('required', True)) is not bool
+                or row['required'] != int(check.get('required', True))
+                or type(row['exit_code']) is not int):
+            raise OrchError(f'merge refused: {label} final check {name} missing, stale or inconsistent')
+        passed = row['status'] == 'pass' and row['exit_code'] == 0
+        failed = row['status'] == 'fail' and row['exit_code'] not in (0, 126, 127, 137, -9)
+        if not passed and (name in required or not failed):
+            raise OrchError(f'merge refused: {label} final check {name} failed or inconsistent')
+    d = diff_summary(j, p) if diff is None else diff
+    if not d['available']:
+        raise OrchError('merge refused: cannot read the diff to check approval paths')
+    gated = list(d['approval_hits'])
+    for name in p['orchestrator'].get('approval_checks') or []:
+        row, check = final.get(name), by_name.get(name)
+        if (not check or not row or row['command'] != check['command'] or row['commit_sha'] != j['candidate_commit']
+                or row['status'] != 'pass' or type(row['exit_code']) is not int or row['exit_code'] != 0):
+            gated.append(name)
+    if gated:
+        raise OrchError('merge refused: approval-gated change (' + ', '.join(gated) + '); authenticated structured decisions are not yet supported; keep the job for owner action')
+    if review_enabled(p, load_settings()):
+        rv = stored_review(j)
+        if not isinstance(rv, dict) or rv.get('verdict') != 'approve':
+            raise OrchError(f"merge refused: candidate needs an approving independent review; run `proctor orch qa {j['id']}` or retry/reject the job")
 
 
 def cmd_merge(a, conn):
@@ -1277,38 +1428,9 @@ def cmd_merge(a, conn):
     h = st["handled"].get(j["id"])
     if h and h["outcome"] in ("rejected", "retried"):
         raise OrchError(f"merge refused: {j['id']} was already handled as {h['outcome']}")
-    d = diff_summary(j, p)
-    if not d["available"]:
-        raise OrchError("merge refused: cannot read the diff, so approval_paths cannot be checked")
-    gated = [f"approval_paths {x}" for x in d["approval_hits"]] + [f"approval_checks {n}" for n in approval_check_hits(conn, j["id"], p)]
-    aid = (a.approved or "").upper()
-    if gated and not aid:
-        raise OrchError(f"merge refused: needs owner approval ({', '.join(gated)}); ask the owner with "
-                        "`proctor orch ask`, then merge with --approved A<n> once decisions.md says 'approve A<n>'")
-    owner_ok = False
-    if aid:
-        if not re.fullmatch(r"A\d+", aid):
-            raise OrchError("--approved must look like A3")
-        if not approval_granted(Store(j["project"]).read("decisions.md"), aid):
-            raise OrchError(f"merge refused: decisions.md has no line with 'approve {aid}'")
-        owner_ok = True
-    bad = [c for c in check_table(conn, j["id"], p) if c["required"] and c["validate"] not in (None, "pass")]
-    if bad:
-        raise OrchError("merge refused: required check(s) not passing in the final validation: "
-                        + ", ".join(f"{c['name']}={c['validate']} (baseline {c['baseline'] or '-'})" for c in bad))
-    if p["checks"] and latest_validate_stage(conn, j["id"]) is None:
-        raise OrchError("merge refused: no supervisor validation evidence recorded for this job")
-    if review_enabled(p, load_settings()) and not owner_ok:
-        rv = stored_review(j)
-        if rv is None:
-            raise OrchError(f"merge refused: no cross-model review for candidate {(j['candidate_commit'] or '')[:12]}; run "
-                            f"`proctor orch qa {j['id']}` first (an owner approval via --approved A<n> overrides)")
-        if rv["verdict"] != "approve":
-            raise OrchError(f"merge refused: cross-model review by {rv['model']} says {rv['verdict'].upper()}: {rv.get('summary', '')}\n"
-                            + "\n".join(f"  - [{i['severity']}] {i['file']}{':' + str(i['line']) if i.get('line') else ''}: {i['what']} ({i['why']})"
-                                        for i in rv.get("issues") or [])
-                            + f"\nAct on it: `proctor orch retry {j['id']} --note \"<the issues above>\"` (new job on a fresh base) or "
-                              f"`proctor orch reject {j['id']} --reason ...`; if the owner approves anyway (`proctor orch ask`), merge with --approved A<n>.")
+    if a.approved is not None:
+        raise OrchError('merge refused: --approved free text cannot authorize or override review; authenticated structured decisions are not yet supported')
+    merge_eligibility(conn, j, p)
     status, r, rid = broker_request(conn, "merge", j["id"], {"project": j["project"], "job_id": j["id"]}, WAIT["merge"], cancel_on_timeout=True)
     if status != "done":
         raise OrchError(f"merge failed (request {rid}): {r.get('error')}")
@@ -1352,7 +1474,7 @@ def cmd_qa(a, conn):
     if r["verdict"] == "approve":
         L.append(f"next: `proctor orch merge {j['id']}`")
     else:
-        L.append(f"next: `proctor orch retry {j['id']} --note \"<issues>\"` or `proctor orch reject {j['id']} --reason ...`, or ask the owner and merge with --approved A<n>")
+        L.append(f"next: `proctor orch retry {j['id']} --note \"<issues>\"` or `proctor orch reject {j['id']} --reason ...`")
     emit(a, {"job": j["id"], **r}, "\n".join(L))
 
 
@@ -1468,7 +1590,7 @@ def add_parsers(sp):
     s.set_defaults(orch_fn=cmd_submit)
     m = sp.add_parser("merge", help="fast-forward the base branch to a reviewed job (merge = audit only)")
     m.add_argument("job")
-    m.add_argument("--approved", metavar="A<n>")
+    m.add_argument("--approved", metavar="A<n>", help="disabled: free-text approvals cannot authorize merges")
     m.set_defaults(orch_fn=cmd_merge)
     q = sp.add_parser("qa", help="cross-model code review of a ready job (needed before merge)")
     q.add_argument("job")

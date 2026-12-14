@@ -68,7 +68,7 @@ async function main() {
     await local.evaluate(()=>{window.testConnection=null});
     await local.addScriptTag({content:built.outputFiles[0].text});
     await local.getByText('Connect to a gateway to view Proctor.').waitFor({timeout:3000});
-    assert.deepEqual(await local.evaluate(()=>window.testRegistration),{id:'proctor-office',version:'1.5.0',entries:[{id:'page',area:'route',path:'/proctor-office'},{id:'nav',area:'nav',path:'/proctor-office'},{id:'open',area:'palette',path:undefined}]});
+    assert.deepEqual(await local.evaluate(()=>window.testRegistration),{id:'proctor-office',version:'1.5.1',entries:[{id:'page',area:'route',path:'/proctor-office'},{id:'nav',area:'nav',path:'/proctor-office'},{id:'open',area:'palette',path:undefined}]});
     await local.locator('summary').filter({hasText:'Explore locally'}).click({timeout:2000});
     await local.getByRole('button',{name:'Local demo',exact:true}).click();
     await local.getByText('Synthetic demo · not live').waitFor();
@@ -112,6 +112,30 @@ async function main() {
     for (const value of [receipt.project,receipt.job_id,receipt.candidate_sha,receipt.check]) assert.ok(snapshot.includes(value));
     assert.match(snapshot,/unverified/i);
     assert.ok(await local.evaluate(()=>document.documentElement.scrollWidth<=innerWidth),'receipt fits mobile');
+    const duplicates=[
+      JSON.stringify(receipt).replace('"passed":true','"passed":false,"passed":true'),
+      JSON.stringify(receipt).replace('"passed":true','"passed":true,"p\\u0061ssed":false'),
+      JSON.stringify(receipt).replace('"schema":1','"schema":1,"schema":1'),
+      JSON.stringify(receipt).replace('"project":"proctor-sample"','"project":"proctor-sample","\\u0070roject":"proctor-sample"'),
+    ];
+    for (const [i,bad] of duplicates.entries()) {
+      await select(JSON.stringify(receipt));
+      await local.getByText('Saved receipt · local snapshot').waitFor();
+      await select(bad);
+      await local.getByRole('alert').filter({hasText:'Invalid receipt. Choose a valid receipt JSON.'}).waitFor({timeout:1500});
+      assert.equal(await local.locator('[data-local-snapshot]').count(),0,'duplicate '+i+' clears prior snapshot');
+      assert.equal(localReads,0,'duplicate receipt makes no REST calls');
+      assert.deepEqual(localRequests,[],'duplicate receipt makes no network calls');
+    }
+    console.log('PASS conflicting and escaped duplicate receipt keys rejected without stale snapshot or calls');
+    const escapedValid=JSON.stringify({...receipt,passed:false},null,2).replace('"schema"','"\\u0073chema"');
+    await select(escapedValid);
+    await local.getByText('Saved receipt · local snapshot').waitFor();
+    assert.deepEqual(await local.locator('[data-local-snapshot] dd').allTextContents(),[receipt.project,receipt.job_id,receipt.candidate_sha,receipt.check,'No'],'unique escaped keys and false value remain valid');
+    const sampleReceipt={...receipt,job_id:'sample-'+'b'.repeat(32)};
+    await select(JSON.stringify(sampleReceipt));
+    await local.getByText('Saved receipt · local snapshot').waitFor();
+    assert.deepEqual(await local.locator('[data-local-snapshot] dd').allTextContents(),[sampleReceipt.project,sampleReceipt.job_id,sampleReceipt.candidate_sha,sampleReceipt.check,'Yes'],'sample first-run format remains valid');
     for (const bad of ['not JSON',JSON.stringify({...receipt,secret:'private-secret'}),JSON.stringify({...receipt,project:'../../private-secret'}),JSON.stringify({...receipt,job_id:'<img src=x onerror=alert(1)>'}),JSON.stringify({...receipt,job_id:'x'.repeat(97)}),JSON.stringify({...receipt,candidate_sha:'z'.repeat(40)}),JSON.stringify({...receipt,check:'private-secret\nline'}),JSON.stringify({...receipt,passed:'true'}),JSON.stringify({...receipt,schema:2}),JSON.stringify({schema:1}),JSON.stringify({version:1,counts:{active:1,waiting:0,recent:0}}), ' '.repeat(65537)]) {
       await select(bad);
       await local.getByRole('alert').filter({hasText:'Invalid receipt. Choose a valid receipt JSON.'}).waitFor();
@@ -146,6 +170,8 @@ async function main() {
         viewport: { width: 930, height: 790 },
       }),
       errors = [];
+    const pageRequests=[];
+    page.on('request', request=>pageRequests.push(request.url()));
     page.on("pageerror", (e) => errors.push(e.message));
     data.instance ||= {
       key: "test-store",
@@ -157,7 +183,9 @@ async function main() {
     let submitted=0,cancelled=0,consoleDenied=false, decided=false, reads=0;
     let consoleGate=null, releaseConsole=null, consoleControls=true, requestPaths=[];
     let workflowMode='404', workflowPosts=[], workflowReads=0, storageMode='low', storageReads=0;
+    let workflowGate=null, releaseWorkflow=null;
     const workflow = {project:'app',id:'release',title:'Release workflow',definition_sha256:'a'.repeat(64),nodes:[{id:'build',role:'frontend',depends_on:[],eligibility:'eligible',reason:'',job_id:null},{id:'ship',role:'reviewer',depends_on:['build'],eligibility:'blocked',reason:'Waiting for build',job_id:null}]};
+    let identityFixture;
     await page.exposeFunction("read", async (p,o) => {
       reads++; requestPaths.push(p);
       if (online && p.startsWith('/storage?')) {
@@ -169,7 +197,17 @@ async function main() {
       if(consoleDenied && p==="/console") throw Error("HTTP 403 forbidden [private diagnostic detail]");
       if(online && p==="/console")return {instance:data.instance,ticket:consoleControls?"fixture-control":null,controls:consoleControls,states:{implementing:1},projects:[{id:"app",name:"Fixture project",roles:["frontend"],total:1,states:{implementing:1},registered:true,enabled:true,checks:["unit"],requests:1,cost_usd:0.125}]};
       if(online && p.startsWith('/approvals?')){const group=new URL(p,'https://t.invalid').searchParams.get('group');if(group==='other')return {counts:{other:1},rows:[{card_id:'unverified',project:'app',aid:'A8',digest:'b'.repeat(64),title:'Unverified fixture',body:'No receipt',state:'consumed',action:null,updated_at:1}],can_decide:false};return {counts:{pending:+!decided,approved:+decided},rows:(group===(decided?'approved':'pending'))?[{card_id:'c1',project:'app',aid:'A7',digest:'a'.repeat(64),title:'Owner fixture',body:'## A7 — Owner fixture\n- **What:** Accept **only this candidate** after `node --test`.\n- **Why:** The baseline failed; the candidate passed.\n- **Risk:** Keep the existing checks. Do not merge.\n- **Asked:** 2026-12-07T23:42:12Z',cands:JSON.stringify([['j1207-835cba','03d15e5b0a70ee24940a34c62e11192c9b9288ad']]),state:decided?'consumed':'open',action:decided?'approve':null,updated_at:1,...(preview||{})}]:[],can_decide:true,ticket:'owner-only'};}
-      if(online && p.startsWith('/workflows?')) {workflowReads++; assert.equal(new URL(p,'https://t.invalid').searchParams.get('instance'),'test-store'); if(workflowMode==='404') throw Error('HTTP 404 not found'); if(workflowMode==='unsupported') return {supported:false,reason:'Gateway too old',can_advance:false,workflows:[]}; return {supported:true,mode:'plan-only',reason:'Plan-only: legacy workflow admission is unsupported.',can_advance:workflowMode==='enabled',workflows:workflowMode==='empty'?[]:[{...workflow,nodes:workflow.nodes.map(n=>({...n,eligibility:'plan-only',reason:'Admission unsupported'}))}]}; }
+      if(online && p.startsWith('/workflows?')) {
+        workflowReads++; const instance=new URL(p,'https://t.invalid').searchParams.get('instance'); assert.equal(instance,data.instance.key);
+        const gate=workflowGate, mode=workflowMode, fixture=identityFixture;
+        if(gate) await gate;
+        if(mode==='404') throw Error('HTTP 404 not found');
+        if(mode==='unsupported') return {supported:false,reason:'Gateway too old',can_advance:false,workflows:[]};
+        if(mode==='legacy-conflict') return {supported:true,mode:'plan-only',can_advance:false,workflows:[fixture]};
+        if(mode==='enabled') return {supported:true,mode:'enabled',can_advance:true,workflows:[fixture || workflow]};
+        if(mode==='identity' && instance==='test-store') return {supported:true,can_advance:false,workflows:[fixture]};
+        return {supported:true,mode:'plan-only',reason:'Plan-only: legacy workflow admission is unsupported.',can_advance:false,workflows:mode==='empty'?[]:[{...workflow,nodes:workflow.nodes.map(n=>({...n,eligibility:'plan-only',reason:'Admission unsupported'}))}]};
+      }
       if(online && p==='/workflows/advance') {workflowPosts.push(o.body); assert.equal(o.method,'POST'); if(workflowMode==='error') throw Error('HTTP 409 conflict'); return {ok:true};}
       if(online && p==='/approvals/decide'){assert.equal(o.method,'POST');assert.equal(o.body.ticket,'owner-only');assert.equal(o.body.card,'c1');assert.equal(o.body.decision,'approve');decided=true;return {recorded:true,card:'c1',decision:'approve'};}
       if(online && p.startsWith("/runs?")) return {rows:[{...fixtureJob,project:"app"}],next:null};
@@ -234,7 +272,12 @@ async function main() {
     await page.getByRole('button',{name:'Saved receipt',exact:true}).click();
     await page.getByLabel('Choose receipt JSON').setInputFiles({name:'receipt.json',mimeType:'application/json',buffer:Buffer.from(JSON.stringify(receipt))});
     await page.getByText('Saved receipt · local snapshot').waitFor();
+    const localStartRequests=pageRequests.length;
+    await page.getByLabel('Choose receipt JSON').setInputFiles({name:'receipt.json',mimeType:'application/json',buffer:Buffer.from(duplicates[1])});
+    await page.getByRole('alert').filter({hasText:'Invalid receipt. Choose a valid receipt JSON.'}).waitFor();
+    assert.equal(await page.locator('[data-local-snapshot]').count(),0,'invalid receipt clears the connected-to-local snapshot');
     assert.equal(reads,localStartReads,'receipt must not query an existing connection');
+    assert.equal(pageRequests.length,localStartRequests,'receipt must not make network requests from an existing connection');
     consoleControls=false;
     consoleGate=new Promise(resolve=>{releaseConsole=resolve});
     const returnStart=requestPaths.length;
@@ -313,12 +356,209 @@ async function main() {
     await page.getByText('Plan-only: legacy workflow admission is unsupported.').waitFor();
     await page.getByText('No workflows found.').waitFor();
     assert.equal(await page.getByRole('button',{name:/^Advance/}).count(),0);
+    workflowMode='plan'; await page.getByRole('button',{name:'Refresh workflows'}).click();
+    await page.getByText('Release workflow').waitFor();
+    assert.ok((await page.locator('.pc-workflow').innerText()).includes('plan-only'));
+    assert.ok(!(await page.locator('.pc-workflow').innerText()).includes('synthetic-job'),'legacy plan-only cannot claim a submitted job');
+    assert.equal(await page.getByRole('button',{name:/advance/i}).count(),0);
     workflowMode='enabled'; await page.getByRole('button',{name:'Refresh workflows'}).click();
+    await page.getByText('Mode: enabled').waitFor();
     await page.getByText('Release workflow').waitFor();
     assert.ok((await page.locator('main').innerText()).includes('frontend'));
-    assert.ok((await page.locator('main').innerText()).includes('plan-only'));
+    assert.ok((await page.locator('main').innerText()).includes('Mode: enabled'));
+    assert.equal(await page.locator('.pc-workflow').getByText('Skill identity: unknown',{exact:true}).count(),1);
+    assert.equal(await page.locator('.pc-workflow').getByText('Node pin metadata: match',{exact:true}).count(),0);
+    assert.ok(!(await page.locator('.pc-workflow').innerText()).includes('synthetic-job'),'unsubmitted fixture has no job');
     assert.equal(await page.getByRole('button',{name:/^Advance/}).count(),0);
     assert.equal(workflowPosts.length,0);
+    const card=page.locator('.pc-workflow');
+    await card.getByText('Skill identity: unknown',{exact:true}).waitFor();
+    assert.equal(await card.getByText('Node pin metadata: unknown',{exact:true}).count(),2);
+    const pin='a'.repeat(64), other='b'.repeat(64), secret='SYNTHETIC_PRIVATE_CONTENT';
+    const makeIdentity=(declared,checkout,comparison,metadata)=>({declared_sha256:declared,checkout,comparison,job_metadata:metadata,extra:secret});
+    const setIdentity=async identity=>{
+      identityFixture={...workflow,skill_identity:identity,nodes:[{...workflow.nodes[0],eligibility:'submitted',job_id:'synthetic-job'},{...workflow.nodes[1],eligibility:'blocked'}]};
+      workflowMode='identity'; await page.getByRole('button',{name:'Refresh workflows'}).click();
+    };
+    await setIdentity(makeIdentity(pin,{version:'1.2.3',manifest_sha256:pin,extra:secret},'match',{build:'match',ship:'not_submitted'}));
+    await card.getByText('Skill identity: match',{exact:true}).waitFor();
+    assert.equal(await card.getByText('Node pin metadata: match',{exact:true}).count(),1);
+    assert.equal(await card.getByText('Node pin metadata: not submitted',{exact:true}).count(),1);
+    assert.ok((await card.innerText()).includes(pin));
+    assert.ok((await card.innerText()).includes('1.2.3'));
+    assert.ok(!(await card.innerText()).includes(secret));
+    const submittedIdentityFixture=identityFixture;
+    identityFixture={...identityFixture,nodes:workflow.nodes,skill_identity:makeIdentity(pin,{version:'1.2.3',manifest_sha256:pin},'match',{build:'not_submitted',ship:'not_submitted'})};
+    const eligibleIdentityFixture=identityFixture;
+    workflowMode='enabled'; await page.getByRole('button',{name:'Refresh workflows'}).click();
+    await page.getByText('Mode: enabled').waitFor();
+    await card.getByText('Skill identity: match',{exact:true}).waitFor();
+    assert.match(await card.innerText(),/eligible/,'adversarial enabled fixture has an eligible node');
+    assert.equal(await card.getByText('Node pin metadata: not submitted',{exact:true}).count(),2);
+    const assertNoAdvance=async phase=>{
+      assert.equal(await page.getByRole('button',{name:/advance/i}).count(),0,phase+' has no advance buttons');
+      assert.equal(workflowPosts.length,0,phase+' has no advance POSTs');
+    };
+    await assertNoAdvance('enabled compatible identity');
+    await page.setViewportSize({width:390,height:844});
+    for (const prefix of ['Declared SHA-256: ','Checkout version: ']) {
+      await card.locator('p').filter({hasText:prefix}).scrollIntoViewIfNeeded();
+      const pinLayout=await card.evaluate((el,{pin,prefix})=>{
+        const p=[...el.querySelectorAll('p')].find(p=>p.textContent.startsWith(prefix));
+        const node=[...p.childNodes].find(n=>n.nodeType===Node.TEXT_NODE && n.textContent.includes(pin));
+        const range=document.createRange(), start=node.textContent.indexOf(pin); range.setStart(node,start); range.setEnd(node,start+pin.length);
+        const rects=[...range.getClientRects()].map(r=>({left:r.left,right:r.right,top:r.top,bottom:r.bottom,width:r.width}));
+        const clipped=[];
+        for(let a=p;a;a=a.parentElement) {
+          const s=getComputedStyle(a), b=a.getBoundingClientRect();
+          if(s.visibility!=='visible' || s.display==='none' || Number(s.opacity)===0 || rects.some(r=>
+            (/(hidden|clip|scroll|auto)/.test(s.overflowX) && (r.left<b.left-1 || r.right>b.right+1)) ||
+            (/(hidden|clip|scroll|auto)/.test(s.overflowY) && (r.top<b.top-1 || r.bottom>b.bottom+1)))) clipped.push(a.className || a.tagName);
+        }
+        return {text:node.textContent.slice(start,start+pin.length),rects,clipped,documentWidth:document.documentElement.scrollWidth,viewport:innerWidth,height:innerHeight,cardWidth:el.scrollWidth,cardClient:el.clientWidth};
+      },{pin,prefix});
+      assert.equal(pinLayout.text,pin,'full '+prefix+'pin rendered');
+      assert.ok(pinLayout.rects.length && pinLayout.rects.every(r=>r.width>0 && r.left>=0 && r.right<=pinLayout.viewport+1 && r.top>=0 && r.bottom<=pinLayout.height+1),'full pin visible at phone width: '+JSON.stringify(pinLayout));
+      assert.deepEqual(pinLayout.clipped,[],'full pin not clipped or hidden by ancestors');
+      assert.ok(pinLayout.documentWidth<=pinLayout.viewport && pinLayout.cardWidth<=pinLayout.cardClient+1,'skill pin does not overflow: '+JSON.stringify(pinLayout));
+    }
+    await page.setViewportSize({width:930,height:790});
+    console.log('PASS enabled workflow compatible identity is read-only and full pin fits phone');
+    identityFixture=submittedIdentityFixture;
+    workflowMode='legacy-conflict';
+    await page.getByRole('button',{name:'Refresh workflows'}).click();
+    await page.getByText('Workflow read failed. Refresh and check the gateway connection.').waitFor({timeout:3000});
+    assert.equal(await card.count(),0,'contradictory plan-only response must not claim a submitted job');
+    workflowMode='identity';
+    await page.getByRole('button',{name:'Refresh workflows'}).click();
+    await card.getByText('Skill identity: match',{exact:true}).waitFor({timeout:3000});
+    const assertNoWorkflow=async phase=>{
+      const text=await page.locator('.pc-workflows').innerText();
+      for(const stale of ['Release workflow',pin,'Skill identity: match','Node pin metadata: match']) assert.ok(!text.includes(stale),phase+' must hide '+stale);
+    };
+    // Start an old read, then lose console verification while the same console stays mounted.
+    workflowGate=new Promise(resolve=>{releaseWorkflow=resolve});
+    const releaseOld=releaseWorkflow, beforeOld=workflowReads;
+    await page.getByRole('button',{name:'Refresh workflows'}).click();
+    for(let i=0;i<80 && workflowReads===beforeOld;i++) await page.waitForTimeout(25);
+    assert.ok(workflowReads>beforeOld,'old workflow read started');
+    consoleDenied=true;
+    await page.getByRole('button',{name:'Refresh console'}).click();
+    await page.getByText('Connect to a readable supervisor ledger to inspect workflows.').waitFor({timeout:3000});
+    await assertNoWorkflow('denied console');
+    const beforeRecovery=workflowReads;
+    workflowGate=new Promise(resolve=>{releaseWorkflow=resolve});
+    consoleDenied=false;
+    await page.getByRole('button',{name:'Refresh console'}).click();
+    for(let i=0;i<80 && workflowReads===beforeRecovery;i++) await page.waitForTimeout(25);
+    assert.ok(workflowReads>beforeRecovery,'recovery must start a fresh workflow read');
+    await assertNoWorkflow('recovery pending');
+    releaseOld();
+    await page.waitForTimeout(250);
+    await assertNoWorkflow('late pre-denial response');
+    releaseWorkflow(); workflowGate=null;
+    await card.getByText('Skill identity: match',{exact:true}).waitFor({timeout:3000});
+
+    // Also deliver an obsolete response after the new epoch has already succeeded.
+    const freshIdentityFixture=identityFixture;
+    identityFixture={...eligibleIdentityFixture,title:'OBSOLETE WORKFLOW',skill_identity:makeIdentity(other,{version:'2.0.0',manifest_sha256:other},'match',{build:'not_submitted',ship:'not_submitted'})};
+    workflowMode='enabled';
+    workflowGate=new Promise(resolve=>{releaseWorkflow=resolve});
+    const releaseVeryLate=releaseWorkflow, beforeVeryLate=workflowReads;
+    await page.getByRole('button',{name:'Refresh workflows'}).click();
+    for(let i=0;i<80 && workflowReads===beforeVeryLate;i++) await page.waitForTimeout(25);
+    assert.ok(workflowReads>beforeVeryLate,'obsolete workflow read started');
+    identityFixture=freshIdentityFixture; workflowMode='identity'; workflowGate=null; consoleDenied=true;
+    await page.getByRole('button',{name:'Refresh console'}).click();
+    await page.getByText('Connect to a readable supervisor ledger to inspect workflows.').waitFor({timeout:3000});
+    consoleDenied=false;
+    await page.getByRole('button',{name:'Refresh console'}).click();
+    await card.getByText('Skill identity: match',{exact:true}).waitFor({timeout:3000});
+    releaseVeryLate(); await page.waitForTimeout(250);
+    const afterLate=await card.innerText();
+    assert.ok(afterLate.includes(pin),'new epoch keeps its verified pin');
+    assert.ok(!afterLate.includes(other) && !afterLate.includes('OBSOLETE WORKFLOW'),'late obsolete result cannot replace new epoch');
+    await assertNoAdvance('late obsolete response');
+
+    // A -> B -> A on the same mounted console: old A cannot authorize new A.
+    identityFixture=eligibleIdentityFixture; workflowMode='enabled'; workflowGate=new Promise(resolve=>{releaseWorkflow=resolve});
+    const releaseOldA=releaseWorkflow, beforeOldA=workflowReads;
+    await page.getByRole('button',{name:'Refresh workflows'}).click();
+    for(let i=0;i<80 && workflowReads===beforeOldA;i++) await page.waitForTimeout(25);
+    assert.ok(workflowReads>beforeOldA,'old A workflow read started');
+    workflowGate=null; workflowMode='identity'; identityFixture=submittedIdentityFixture;
+    data.instance={key:'archive',unit:'proctor-supervisor.service',status:'stored'};
+    await page.getByRole('button',{name:'Refresh console'}).click();
+    await page.locator('.pc-instance').getByText(/stored/i).waitFor();
+    await page.getByRole('tab',{name:'Workflows',exact:true}).click();
+    await card.getByText('Skill identity: unknown',{exact:true}).waitFor();
+    workflowGate=new Promise(resolve=>{releaseWorkflow=resolve});
+    const beforeNewA=workflowReads;
+    data.instance={key:'test-store',unit:'proctor-supervisor.service',status:'running'};
+    await page.getByRole('button',{name:'Refresh console'}).click();
+    await page.locator('.pc-instance').getByText(/running/i).waitFor();
+    await page.getByRole('tab',{name:'Workflows',exact:true}).click();
+    for(let i=0;i<80 && workflowReads===beforeNewA;i++) await page.waitForTimeout(25);
+    assert.ok(workflowReads>beforeNewA,'return to A must start a fresh workflow read');
+    await assertNoWorkflow('return to A pending');
+    releaseOldA();
+    await page.waitForTimeout(250);
+    await assertNoWorkflow('late previous A response');
+    releaseWorkflow(); workflowGate=null;
+    await card.getByText('Skill identity: match',{exact:true}).waitFor({timeout:3000});
+    console.log('PASS workflow denial, recovery, A-B-A and late-response isolation');
+    await assertNoAdvance('late A-B-A response');
+    data.instance={key:'archive',unit:'proctor-supervisor.service',status:'stored'};
+    await page.getByRole('button',{name:'Refresh console'}).click();
+    await page.locator('.pc-instance').getByText(/stored/i).waitFor();
+    await page.getByRole('tab',{name:'Workflows',exact:true}).click();
+    await card.getByText('Skill identity: unknown',{exact:true}).waitFor();
+    assert.ok(!(await card.innerText()).includes(pin),'instance switch must not reuse pin');
+    data.instance={key:'test-store',unit:'proctor-supervisor.service',status:'running'};
+    await page.getByRole('button',{name:'Refresh console'}).click();
+    await page.locator('.pc-instance').getByText(/running/i).waitFor();
+    await page.getByRole('tab',{name:'Workflows',exact:true}).click();
+    await card.getByText('Skill identity: match',{exact:true}).waitFor();
+    await page.locator('summary').filter({hasText:'Explore locally'}).click();
+    await page.getByRole('button',{name:'Local demo',exact:true}).click();
+    await page.getByText('Synthetic demo · not live').waitFor();
+    const demoWorkflowReads=workflowReads;
+    assert.ok(!(await page.locator('body').innerText()).includes(pin),'demo must not reveal connected pin');
+    await page.waitForTimeout(250);
+    assert.equal(workflowReads,demoWorkflowReads,'demo must not query workflows');
+    workflowGate=new Promise(resolve=>{releaseWorkflow=resolve});
+    consoleGate=new Promise(resolve=>{releaseConsole=resolve});
+    await page.getByRole('button',{name:'Connected experience',exact:true}).click();
+    assert.ok(!(await page.locator('body').innerText()).includes(pin),'unverified return must not reveal pin');
+    releaseConsole(); consoleGate=null;
+    await page.getByRole('tab',{name:'Workflows',exact:true}).click();
+    for(let i=0;i<40 && workflowReads===demoWorkflowReads;i++) await page.waitForTimeout(25);
+    assert.ok(workflowReads>demoWorkflowReads,'return must freshly query workflows');
+    assert.ok(!(await page.locator('body').innerText()).includes(pin),'pending workflow read must not show previous pin');
+    releaseWorkflow(); workflowGate=null;
+
+    await card.getByText('Skill identity: match',{exact:true}).waitFor();
+    await setIdentity(makeIdentity(pin,{version:'1.2.3',manifest_sha256:other},'drift',{build:'mismatch',ship:'not_submitted'}));
+    await card.getByText('Skill identity: drift',{exact:true}).waitFor();
+    await card.getByText('Node pin metadata: mismatch',{exact:true}).waitFor();
+    await setIdentity(makeIdentity(pin,{version:'1.2.3',manifest_sha256:pin},'match',{build:'match',ship:'match'}));
+    await card.getByText('Skill identity: unknown',{exact:true}).waitFor();
+    assert.equal(await card.getByText('Node pin metadata: unknown',{exact:true}).count(),2);
+    await setIdentity(makeIdentity(pin,null,'unverifiable',{build:'unverifiable',ship:'not_submitted'}));
+    await card.getByText('Skill identity: unavailable',{exact:true}).waitFor();
+    await card.getByText('Node pin metadata: unavailable',{exact:true}).waitFor();
+    await setIdentity(makeIdentity(null,null,'unpinned',{build:'not_applicable',ship:'not_applicable'}));
+    await card.getByText('Skill identity: unpinned',{exact:true}).waitFor();
+    assert.equal(await card.getByText('Node pin metadata: not applicable',{exact:true}).count(),2);
+    await setIdentity(makeIdentity(pin,{version:'1.2.3\n',manifest_sha256:pin},'match',{build:'match',ship:'not_submitted'}));
+    await card.getByText('Skill identity: unknown',{exact:true}).waitFor();
+    assert.equal(await card.getByText('Node pin metadata: unknown',{exact:true}).count(),2);
+    await setIdentity(makeIdentity(pin,{version:'1.2.3',manifest_sha256:other},'match',{build:'match',ship:'not_submitted'}));
+    await card.getByText('Skill identity: unknown',{exact:true}).waitFor();
+    assert.equal(await card.getByText('Node pin metadata: unknown',{exact:true}).count(),2);
+    await setIdentity(makeIdentity(pin,{version:secret,manifest_sha256:pin},'match',{build:secret,ship:'not_submitted'}));
+    await card.getByText('Skill identity: unknown',{exact:true}).waitFor();
+    assert.ok(!(await card.innerText()).includes(secret));
     await page.setViewportSize({width:390,height:844});
     assert.ok(await page.locator('.pc-content').evaluate(el=>el.scrollWidth<=el.clientWidth+1));
     await page.setViewportSize({width:930,height:790});

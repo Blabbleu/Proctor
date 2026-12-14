@@ -23,7 +23,7 @@ import time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-from proctor import db, harness  # noqa: E402
+from proctor import db, harness, check_evidence  # noqa: E402
 from proctor.common import (ACTIVE, APP, STATE, TERMINAL, ProjectError, db_meta_role, iso, load_project,  # noqa: E402
                               load_settings, now, path_protected, provider_for, read_small, role_paths,
                               role_violations, tail_text, read_regular_bytes)
@@ -601,13 +601,36 @@ class Supervisor:
             if f.is_file():
                 f.unlink()
         self.mkdir(out / "logs")
+        self.mkdir(jd / "in")
         inp = jd / "in" / f"checks-{stage}.json"
-        inp.write_text(json.dumps({"prepare": project["prepare"], "checks": project["checks"]}))
+        role = db_meta_role(job)
+        roles = project.get('roles', {})
+        if role and (role not in roles or not isinstance(roles[role].get('checks', []), list)):
+            raise Blocked('blocked_environment', 'invalid role check policy')
+        required = roles[role].get('checks', []) if role else []
+        if any(n not in [c['name'] for c in project['checks']] for n in required):
+            raise Blocked('blocked_environment', 'unknown role check')
+        spec = {"prepare": project["prepare"], "checks": project["checks"]}
+        pin = {"role": role, "role_checks": required, "stage": stage,
+               "commit": job["base_commit"] if stage == "baseline" else job["candidate_commit"],
+               "round": job["round"], "job": job["id"],
+               "attempt": f"{job['id']}-a{job['attempt_seq'] + 1}", "spec": spec}
+        pindir = self.mkdir(jd / "check-pins", mode=0o700)
+        fd, tmp = tempfile.mkstemp(prefix=".pin-", dir=pindir)
+        try:
+            with os.fdopen(fd, "w") as f:
+                json.dump(pin, f)
+            os.replace(tmp, pindir / (stage + ".json"))
+        finally:
+            if os.path.exists(tmp): os.unlink(tmp)
+        inp.write_text(json.dumps(spec))
         os.chmod(inp, 0o664)
         shutil.copy2(inp, jd / "in" / "checks.json")
         return out
 
     def launch_checks(self, job, project, stage, commit):
+        if commit != (job["base_commit"] if stage == "baseline" else job["candidate_commit"]):
+            raise Blocked("blocked_environment", "check launch commit mismatch")
         out = self.checks_spec(job, project, stage)
         jd = self.jdir(job["id"])
         stage_in = self.mkdir(jd / "in-stage" / stage)
@@ -773,29 +796,66 @@ class Supervisor:
         return True
 
     def collect_checks(self, job, stage, commit):
-        out = self.jdir(job["id"]) / "out" / stage
-        raw = read_small(out / "checks.json")
-        if not raw:
-            return None
-        res = json.loads(raw)
-        art = self.mkdir(self.jdir(job["id"]) / "artifacts" / "checks" / stage)
-        rows = []
-        for p in res.get("prepare", []):
-            if p["status"] != "pass":
-                rows.append({"name": "prepare", **p})
-        for c in res.get("checks", []):
-            src = out / c["log"]
-            dst = art / f"{c['name']}.log"
-            dst.write_text(tail_text(src, 1_000_000))
-            self.conn.execute("INSERT INTO checks(job_id, stage, name, command, required, commit_sha, exit_code, duration, status, log_path, ts)"
-                              " VALUES (?,?,?,?,?,?,?,?,?,?,?)",
-                              (job["id"], stage, c["name"], c["command"], int(c["required"]), res.get("commit"), c["exit"],
-                               c["seconds"], c["status"], str(dst), now()))
-            c["tail"] = tail_text(src, 4000)
-            rows.append(c)
-        if res.get("commit") != commit:
-            raise RuntimeError(f"check report is for {res.get('commit')}, expected {commit}")
-        res["rows"] = rows
+        return self._collect_serial_checks(job, stage, commit, load_project(job["project"]))
+
+    def collect_checks_for_project(self, job, stage, commit, project):
+        if type(self).collect_checks is not Supervisor.collect_checks:
+            return self.collect_checks(job, stage, commit)
+        return self._collect_serial_checks(job, stage, commit, project)
+
+    def _collect_serial_checks(self, job, stage, commit, project):
+        out = self.jdir(job['id']) / 'out' / stage
+        try:
+            spec = check_evidence.parse(read_regular_bytes(self.jdir(job['id']) / 'in' / f'checks-{stage}.json', 2_000_000))
+            pin = check_evidence.parse(read_regular_bytes(self.jdir(job['id']) / 'check-pins' / (stage + '.json'), 2_000_000))
+            res = check_evidence.parse(read_regular_bytes(out / 'checks.json', 2_000_000))
+            role = db_meta_role(job)
+            roles = project.get('roles', {})
+            if role and (role not in roles or not isinstance(roles[role].get('checks', []), list)):
+                raise ValueError('invalid role policy')
+            role_checks = roles[role].get('checks', []) if role else []
+            expected_pin = {'role': role, 'role_checks': role_checks, 'stage': stage,
+                            'commit': commit, 'round': job['round'], 'job': job['id'],
+                            'attempt': job['current_attempt'], 'spec': spec}
+            if pin != expected_pin or job['current_attempt'] != f"{job['id']}-a{job['attempt_seq']}" or any(n not in [c['name'] for c in project['checks']] for n in role_checks):
+                raise ValueError('launch identity or role changed')
+            attempt = self.conn.execute(
+                "SELECT job_id,seq,round,kind,status,exit_code,ended_at FROM attempts WHERE id=?",
+                (job["current_attempt"],)).fetchone()
+            if (attempt is None or tuple(attempt[:6]) !=
+                    (job["id"], job["attempt_seq"], job["round"], stage, "ok", 0)
+                    or attempt[6] is None):
+                raise ValueError("check attempt not verified")
+            names = check_evidence.validate(res, spec, project, commit)
+            if self.conn.execute('SELECT 1 FROM checks WHERE job_id=? AND stage=?', (job['id'],stage)).fetchone():
+                raise ValueError('stage already collected')
+            for i in range(len(spec['prepare'])):
+                read_regular_bytes(out / 'logs' / f'prepare-{i}.log', 1_000_000, tail=True)
+            logs = [read_regular_bytes(out / 'logs' / (name + '.log'), 1_000_000, tail=True).decode('utf-8','replace') for name in names]
+        except (OSError, ValueError, TypeError, KeyError, UnicodeError, OverflowError, RecursionError) as exc:
+            raise Blocked('blocked_environment', 'invalid or incomplete check evidence') from exc
+        art = self.mkdir(self.jdir(job['id']) / 'artifacts' / 'checks' / stage)
+        self.conn.execute('SAVEPOINT serial_checks')
+        try:
+            for c, name, text in zip(res['checks'], names, logs):
+                dst = art / (name + '.log')
+                fd, tmp = tempfile.mkstemp(prefix='.check-', dir=art)
+                try:
+                    with os.fdopen(fd, 'w', encoding='utf-8') as f:
+                        os.fchmod(f.fileno(), 0o660)
+                        f.write(text)
+                    os.replace(tmp, dst)
+                finally:
+                    if os.path.exists(tmp): os.unlink(tmp)
+                self.conn.execute('INSERT INTO checks(job_id,stage,name,command,required,commit_sha,exit_code,duration,status,log_path,ts) VALUES (?,?,?,?,?,?,?,?,?,?,?)',
+                                  (job['id'],stage,name,c['command'],int(c['required']),commit,c['exit'],c['seconds'],c['status'],str(dst),now()))
+                c['tail'] = text[-4000:]
+            self.conn.execute('RELEASE SAVEPOINT serial_checks')
+        except Exception:
+            self.conn.execute('ROLLBACK TO SAVEPOINT serial_checks')
+            self.conn.execute('RELEASE SAVEPOINT serial_checks')
+            raise
+        res['rows'] = list(res['checks'])
         return res
 
     def phase_hold(self, job, detail):
@@ -931,7 +991,9 @@ class Supervisor:
         getattr(self, f"after_{phase}")(job, project, exit_code)
 
     def after_baseline(self, job, project, exit_code):
-        res = self.collect_checks(job, "baseline", job["base_commit"])
+        if type(exit_code) is not int or exit_code != 0:
+            raise Blocked("blocked_environment", "baseline runner failed")
+        res = self.collect_checks_for_project(job, "baseline", job["base_commit"], project)
         if res is None:
             raise Blocked("blocked_environment", f"baseline produced no report (exit {exit_code})")
         if not res.get("prepare_ok", True):
@@ -1090,7 +1152,9 @@ class Supervisor:
 
     def after_validate(self, job, project, exit_code):
         stage = f"validate-r{job['round']}"
-        res = self.collect_checks(job, stage, job["candidate_commit"])
+        if type(exit_code) is not int or exit_code != 0:
+            raise Blocked("blocked_environment", "validator runner failed")
+        res = self.collect_checks_for_project(job, stage, job["candidate_commit"], project)
         if res is None:
             raise Blocked("blocked_environment", f"validation produced no report (exit {exit_code})")
         baseline = db.meta(job).get("baseline", {})
@@ -1103,7 +1167,7 @@ class Supervisor:
         for c in res["checks"]:
             if not (c["required"] or c["name"] in role_checks):
                 continue
-            if c["status"] != "pass" and baseline.get(c["name"]) == "pass":
+            if c["status"] != "pass":
                 failures.append(c)
         pre = [c["name"] for c in res["checks"] if c["status"] != "pass" and baseline.get(c["name"]) != "pass"]
         if not failures:

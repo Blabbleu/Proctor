@@ -110,7 +110,15 @@ class OfflineBehaviorTests(unittest.TestCase):
         self.assertEqual(orch.stored_review(job)['verdict'], 'approve')
         job['candidate_commit'] = 'other'
         self.assertIsNone(orch.stored_review(job))
-        self.assertTrue(orch.approval_granted('approve A3', 'A3'))
+        # A structured, candidate-bound independent review still admits ordinary work.
+        sha = "a" * 40
+        job.update(id="j0101-abcdef", round=1, candidate_commit=sha,
+                   meta=json.dumps({"review": {"candidate_commit": sha, "verdict": "approve", "model": "reviewer"}}))
+        project = {"checks": [], "roles": {}, "orchestrator": {"review": True, "approval_checks": []}}
+        with mock.patch.object(orch, "load_settings", return_value={}):
+            orch.merge_eligibility(self.conn, job, project, diff={"available": True, "approval_hits": []})
+        for text in ('approve A3', 'A3', 'Should we approve A3?', 'do not approve A3'):
+            self.assertFalse(orch.approval_granted(text, 'A3'))
         self.assertFalse(orch.approval_granted('do not approve A3', 'A3'))
         self.assertFalse(orch.approval_granted('approve A30', 'A3'))
 

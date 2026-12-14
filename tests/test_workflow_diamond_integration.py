@@ -111,9 +111,18 @@ paths = ["*"]
                 sha = git('rev-parse', 'HEAD')
                 git('branch', f'proctor/{jid}', sha)
                 git('checkout', '-q', 'main')
+                with mock.patch.object(common, "ETC", etc):
+                    registered = common.load_project("example")
+                attempt = f"{jid}-a1"
+                spec_dir = state / "jobs" / jid / "in"
+                spec_dir.mkdir(parents=True, exist_ok=True)
+                pin = {"role": "backend", "role_checks": registered["roles"]["backend"].get("checks", []),
+                       "stage": "validate-r1", "commit": sha, "round": 1, "job": jid}
+                (spec_dir / "checks-validate-r1.json").write_text(json.dumps({"prepare": registered["prepare"], "checks": registered["checks"], "pin": pin}))
                 with closing(sqlite3.connect(database)) as conn, conn:
-                    conn.execute('UPDATE jobs SET state=?, base_branch=?, base_commit=?, candidate_commit=?, round=?, publication=? WHERE id=?',
-                                 ('ready_for_review', 'main', base, sha, 1, json.dumps({'branch': f'proctor/{jid}', 'local': 'created'}), jid))
+                    conn.execute("INSERT INTO attempts(id,job_id,seq,round,kind,started_at,ended_at,status,exit_code) VALUES (?,?,?,?,?,?,?,?,?)", (attempt,jid,1,1,"repair",1,2,"done",0))
+                    conn.execute("UPDATE jobs SET state=?, base_branch=?, base_commit=?, candidate_commit=?, round=?, publication=?, attempt_seq=?, current_attempt=? WHERE id=?",
+                                 ("ready_for_review", "main", base, sha, 1, json.dumps({"branch": f"proctor/{jid}", "local": "created"}), 1, attempt, jid))
                     conn.execute('INSERT INTO checks(job_id,stage,name,command,required,commit_sha,exit_code,status,ts) VALUES (?,?,?,?,?,?,?,?,?)',
                                  (jid, 'validate-r1', 'unit', 'true', 1, sha, 0 if passed else 1, 'pass' if passed else 'fail', time.time()))
                 return sha
@@ -149,7 +158,14 @@ paths = ["*"]
             self.assertEqual({n['id']: n['eligibility'] for n in cli('status')['nodes']}['left'], 'blocked')
             foundation = candidate(root_job, 'foundation', passed=False)
             cli('advance', 'left', ok=False)  # checked failure and not yet merged
+            with self.assertRaises(orch.OrchError):
+                land(root_job)  # failed required validation cannot land
+            with closing(sqlite3.connect(database)) as conn, conn:
+                conn.execute("UPDATE checks SET status='pass', exit_code=0 WHERE job_id=?", (root_job,))
             land(root_job)
+            # Corrupt the synthetic proof after landing to exercise dependency refusal.
+            with closing(sqlite3.connect(database)) as conn, conn:
+                conn.execute("UPDATE checks SET status='fail', exit_code=1 WHERE job_id=?", (root_job,))
             self.assertIn('check', cli('advance', 'left', ok=False).lower())  # merged, but required check failed
             with closing(sqlite3.connect(database)) as conn, conn:
                 conn.execute("UPDATE checks SET status='pass', exit_code=0 WHERE job_id=?", (root_job,))
