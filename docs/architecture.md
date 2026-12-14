@@ -41,6 +41,24 @@ Review verdicts are associated with candidate SHAs. A verdict for an earlier can
 
 The root broker is a trusted executor, not an independent enforcement boundary for all CLI policy. A process able to edit the control-plane database or registry can bypass assumptions. See [the threat model](../SECURITY.md).
 
+## Enforced Python dependency boundaries
+
+`tests/test_architecture_boundaries.py` parses local Python with the standard-library AST; it never executes application or synthetic source. It follows static local import edges transitively and reports a shortest module path. The checked direction is deliberately narrow:
+
+- The updater entry point and `project_update` must not eagerly reach the broker, supervisor, orchestrator, lab modules, paired executors or mock worker. Shared release/database code is allowed.
+- Production `orch`, `cli`, `commands`, `workflow`, `supervisor` and `broker` must not eagerly reach the explicitly named experimental paired/lab execution modules. The test lists these modules, rather than banning every module with `pair` or `lab` in its name: read-only capability/evidence modules such as `lab_admission` and `pair_proof` are not execution modules.
+- The isolated `check_evidence` validator must not statically reach privileged executors, even through imports inside functions. It may be imported by the supervisor; the reverse direction is prohibited.
+
+Eager means syntactic imports at module scope, including class bodies and both sides of conditionals, try blocks and loops, irrespective of runtime conditions. Function bodies are deferred for the first two checks, so the updater's optional, function-local `ledger_contract` and `portable_skills` readers remain supported; this is not a blanket exemption for their eager imports. Decorator and default expressions are visited, but only static import statements create edges. The scanner tracks each `proctor/**/__init__.py` as a package: its relative imports resolve from that package, while ordinary modules resolve from their parent. Graph edges include known parent package initializers even when the starting root itself is a submodule. Symbols imported from a module are not assumed to be modules unless a matching local module exists. Namespace packages have no initializer node. Missing external modules are outside the graph.
+
+These are regression checks, not a security boundary or complete Python import analysis: dynamic `importlib`/`__import__`, imports performed indirectly by calls or decorators, external packages, runtime path manipulation and generated modules are not resolved. Function-local imports can still run during a call. CLI dynamically dispatches to `commands`, so both are explicit roots. Revisit the explicit module sets and roots when adding execution entry points or modules; passing does not prove isolation or sandboxing.
+
+Run offline from the repository root:
+
+```sh
+/usr/bin/python3 -B -m unittest discover -s tests -p test_architecture_boundaries.py -v
+```
+
 ## Deliberate trade-offs
 
 | Choice | Benefit | Cost / boundary |
