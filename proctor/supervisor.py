@@ -817,7 +817,7 @@ class Supervisor:
             expected_pin = {'role': role, 'role_checks': role_checks, 'stage': stage,
                             'commit': commit, 'round': job['round'], 'job': job['id'],
                             'attempt': job['current_attempt'], 'spec': spec}
-            if pin != expected_pin or job['current_attempt'] != f"{job['id']}-a{job['attempt_seq']}" or any(n not in [c['name'] for c in project['checks']] for n in role_checks):
+            if not check_evidence.same_json(pin, expected_pin) or job['current_attempt'] != f"{job['id']}-a{job['attempt_seq']}" or any(n not in [c['name'] for c in project['checks']] for n in role_checks):
                 raise ValueError('launch identity or role changed')
             attempt = self.conn.execute(
                 "SELECT job_id,seq,round,kind,status,exit_code,ended_at FROM attempts WHERE id=?",

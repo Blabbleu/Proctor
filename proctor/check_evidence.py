@@ -11,10 +11,20 @@ def unique(pairs):
 def parse(raw):
     return json.loads(raw.decode('utf-8'), object_pairs_hook=unique, parse_constant=lambda x: (_ for _ in ()).throw(ValueError('nonfinite JSON')))
 
+def same_json(left, right):
+    """Compare JSON values without Python equating booleans and numbers."""
+    if type(left) is not type(right):
+        return False
+    if isinstance(left, dict):
+        return left.keys() == right.keys() and all(same_json(left[k], right[k]) for k in left)
+    if isinstance(left, list):
+        return len(left) == len(right) and all(same_json(a, b) for a, b in zip(left, right))
+    return left == right
+
 def validate(report, spec, project, commit):
     if not isinstance(commit, str) or not re.fullmatch(r'(?:[0-9a-f]{40}|[0-9a-f]{64})', commit):
         raise ValueError('invalid commit')
-    if not isinstance(spec, dict) or any(k not in spec or k not in project or spec[k] != project[k] for k in ('checks','prepare')):
+    if not isinstance(spec, dict) or any(k not in spec or k not in project or not same_json(spec[k], project[k]) for k in ('checks','prepare')):
         raise ValueError('launch policy differs from project')
     checks, prepare = spec['checks'], spec['prepare']
     if not isinstance(checks,list) or not isinstance(prepare,list):
