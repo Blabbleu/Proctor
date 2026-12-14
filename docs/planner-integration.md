@@ -36,9 +36,9 @@ proctor orch keep <job> --note "Awaiting owner review"
 
 `qa` invokes a configured model and may consume quota. `submit` creates real work. The examples above are reference commands, not the credential-free demo.
 
-For an approval-required change, use `proctor orch ask` to create a project-local approval ID, authenticate the owner's decision in your messaging/application layer, and write only that authorized decision to the trusted decision store. A literal `approve A<n>` string in a file is not authentication by itself. Do not hand untrusted workers control of approvals.
+`--approved` and free-text decisions cannot authorize a merge or override review. Approval-gated paths and checks are held: keep the job for owner action until authenticated, structured decisions are implemented. No authentication is implied by `ask`, a decision file, a token, quotation, or question.
 
-For an approved merge, inspect the exact candidate and validation table again before using `proctor orch merge <job> --approved A<n>`. Owner approval can override model review but must not be represented as a waiver for failed required checks. A moved base may require a fresh run and fresh evidence instead of force-merging.
+For an ordinary non-gated merge, the CLI and broker recheck required and role checks against the current candidate, round and registered commands, and require candidate-pinned independent approval when review is enabled. Missing or inconsistent evidence blocks. A moved base may require a fresh run and fresh evidence rather than force-merging. Existing ledger rows do not prove a pinned launch-time policy or validator isolation; these require separate qualification.
 
 ## Optional operational loops
 

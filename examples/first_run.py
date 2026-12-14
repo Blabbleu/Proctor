@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -25,6 +26,7 @@ def run_fixture(root, scenario='good'):
     if scenario not in ('good', 'bad'):
         raise ValueError('unsupported fixture scenario')
     supervisor.STATE = root
+    check_command = shlex.join([sys.executable, '-I', '-c', "import runpy; d=runpy.run_path('tests/test_proctor_mock.py'); d['test_proctor_mock_regression']()"])
     env = {'PATH': '/usr/bin:/bin', 'HOME': str(root), 'LANG': 'C.UTF-8', 'GIT_CONFIG_NOSYSTEM': '1', 'GIT_TERMINAL_PROMPT': '0'}
     repo = root / 'source'
     repo.mkdir()
@@ -65,6 +67,11 @@ def run_fixture(root, scenario='good'):
             return patch
 
         def launch_checks(self, job, project, stage, commit):
+            # Pin the trusted configured policy before the check process runs.
+            if commit != job["candidate_commit"]:
+                raise RuntimeError("check commit mismatch")
+            self.checks_spec(job, project, stage)
+            aid, _ = self.new_attempt(job, stage)
             # Separate checkout and process, after the candidate was frozen.
             checkout = root / 'check'
             command('git', 'clone', '-q', '--no-checkout', str(mirror), str(checkout), env=env)
@@ -72,12 +79,13 @@ def run_fixture(root, scenario='good'):
             actual = command('git', 'rev-parse', 'HEAD', cwd=checkout, env=env).strip()
             if actual != commit:
                 raise RuntimeError('check checkout differs from candidate')
-            check = subprocess.run([sys.executable, '-I', '-c', "import runpy; d=runpy.run_path('tests/test_proctor_mock.py'); d['test_proctor_mock_regression']()"], cwd=checkout, env=env, capture_output=True, text=True, timeout=30)
+            check = subprocess.run(['bash', '-c', project['checks'][0]['command']], cwd=checkout, env=env, capture_output=True, text=True, timeout=30)
             outdir = jobdir / 'out' / stage
-            (outdir / 'logs').mkdir(parents=True)
+            (outdir / 'logs').mkdir(parents=True, exist_ok=True)
             (outdir / 'logs/sample.log').write_text(check.stdout + check.stderr)
-            report = {'commit': actual, 'prepare': [], 'prepare_ok': True, 'checks': [{'name': 'sample', 'command': 'independent sample regression', 'required': True, 'exit': check.returncode, 'seconds': 0, 'status': 'pass' if check.returncode == 0 else 'fail', 'log': 'logs/sample.log'}]}
+            report = {'commit': actual, 'prepare': [], 'prepare_ok': True, 'checks': [{'name': 'sample', 'command': check_command, 'required': True, 'exit': check.returncode, 'seconds': 0, 'status': 'pass' if check.returncode == 0 else 'fail', 'log': 'logs/sample.log'}]}
             (outdir / 'checks.json').write_text(json.dumps(report))
+            self.end_attempt(aid, 'ok', 0)
 
     s = object.__new__(FixtureSupervisor)
     s.conn = conn
@@ -90,7 +98,7 @@ def run_fixture(root, scenario='good'):
         s.end_attempt(aid, 'ok' if worker.returncode == 0 else 'exit', worker.returncode)
         if worker.returncode != 0:
             raise RuntimeError('mock worker failed')
-        project = {'limits': {'max_patch_kb': 1024, 'repair_rounds': 0}, 'protected_paths': [], 'roles': {}}
+        project = {'prepare': [], 'checks': [{'name': 'sample', 'command': check_command, 'required': True}], 'limits': {'max_patch_kb': 1024, 'repair_rounds': 0}, 'protected_paths': [], 'roles': {}}
         s.after_worker(db.job(conn, jid), project, worker.returncode)
         job = db.job(conn, jid)
         if job['state'] != 'validating' or not re.fullmatch('[0-9a-f]{40}', job['candidate_commit'] or ''):
