@@ -7,7 +7,9 @@ this slice never infers that an external action is safe to repeat.
 import hashlib
 import json
 import logging
+import re
 import sqlite3
+from pathlib import Path
 import time
 
 from proctor import db, disk_capacity, lab_sync, supervisor, workflow, workflow_recovery
@@ -18,6 +20,60 @@ log = logging.getLogger(__name__)
 
 
 class RunningPairSupervisor(PairedLabSupervisor):
+    def __init__(self, conn, side_ledger, root, identities, project_loader,
+                 run_declaration, verify_pair, *, mock_skill_worker=False):
+        if type(mock_skill_worker) is not bool:
+            raise ValueError('mock worker flag must be boolean')
+        if mock_skill_worker and (type(verify_pair) is not PairProof or
+                                  not verify_pair.definition.get('skill_manifest_sha256')):
+            raise ValueError('mock worker requires a pinned pair')
+        super().__init__(conn, side_ledger, root, identities, project_loader,
+                         run_declaration, verify_pair)
+        self.mock_skill_worker = mock_skill_worker
+
+    def launch(self, job, project, phase, mode, mounts, env, network='none',
+               minutes=30, tmpfs_work=False, kind=None):
+        if self.mock_skill_worker and mode == 'worker':
+            if job['harness'] != 'mock' or env.get('PROCTOR_HARNESS') != 'mock':
+                raise ValueError('pinned worker is mock-only')
+            inputs = [Path(src) for src, dst, access in mounts
+                      if dst == '/job/in' and access == 'ro']
+            if len(inputs) != 1:
+                raise ValueError('worker input must be mounted read-only')
+            # Snapshot the public bundle, not the local/project stores. The
+            # verifier and wrapper are inert scripts; skill bytes are data only.
+            from proctor import skill_pin
+            pin = self.verify_pair.definition['skill_manifest_sha256']
+            if not isinstance(pin, str) or not re.fullmatch(r'[0-9a-f]{64}', pin):
+                raise ValueError('invalid mock worker pin')
+            inp = inputs[0]
+            (inp / 'skill-payload.json').write_bytes(skill_pin.worker_payload(pin))
+            # Informational copy only: the verifier uses the independently
+            # bound launch pin embedded in the read-only wrapper, not this file.
+            (inp / 'skill-pin').write_text(pin, encoding='ascii')
+            wrapper = inp / 'mock-skill-wrapper.sh'
+            wrapper.write_text(
+                '#!/bin/bash\n'
+                f'python3 /opt/proctor/mock/skill-verifier.py {pin} '
+                '< /job/in/skill-payload.json > /job/out/skill-evidence.json || exit 78\n'
+                'exec bash /opt/proctor/mock/original.sh\n', encoding='ascii')
+            root = Path(__file__).resolve().parents[1]
+            mounts = [*mounts,
+                      (str(wrapper), '/opt/proctor/mock/mock.sh', 'ro'),
+                      (str(root / 'runner/mock/mock.sh'), '/opt/proctor/mock/original.sh', 'ro'),
+                      (str(Path(__file__).with_name('mock_skill_worker.py')),
+                       '/opt/proctor/mock/skill-verifier.py', 'ro')]
+        return super().launch(job, project, phase, mode, mounts, env,
+                              network=network, minutes=minutes,
+                              tmpfs_work=tmpfs_work, kind=kind)
+
+    def after_worker(self, job, project, exit_code):
+        # 78 is reserved by the opt-in wrapper for a failed verification. Do
+        # not export or retry an attempt that never passed its input boundary.
+        if self.mock_skill_worker and exit_code == 78:
+            return self.finish(job['id'], 'failed', 'mock skill input verification failed', preserve=False)
+        return super().after_worker(job, project, exit_code)
+
     def recover(self):
         # The ordinary recovery loop writes to every active job, including
         # foreign and unbound jobs. Inventory alone is appropriate here.
@@ -30,7 +86,8 @@ class RunningPairSupervisor(PairedLabSupervisor):
                            'source': proof._source_pin, 'base': proof.base,
                            'identities': {k: dict(self.identities[k]) for k in self.pair},
                            'settings_sha256': hashlib.sha256(json.dumps(self.settings, sort_keys=True, separators=(',', ':')).encode()).hexdigest(),
-                           'disk_policy': disk_capacity.policy(self.settings)},
+                           'disk_policy': disk_capacity.policy(self.settings),
+                           **({'mock_skill_worker': True} if self.mock_skill_worker else {})},
                           sort_keys=True, separators=(',', ':'))
 
     def _record(self):

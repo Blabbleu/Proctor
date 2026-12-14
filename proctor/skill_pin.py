@@ -3,6 +3,7 @@
 This records identity only: it never loads skill text into a prompt or selects
 an external store. The checkout and its parent directories must be trusted.
 """
+import base64
 import json
 import sqlite3
 from pathlib import Path
@@ -71,3 +72,26 @@ def verify_siblings(conn, project, state, definition, node_id, pin, now):
                     raise ValueError("invalid sibling evidence")
     except (ValueError, TypeError, AttributeError, KeyError, sqlite3.Error) as exc:
         raise workflow.WorkflowError('sibling skill identity or accounting mismatch') from exc
+
+
+def worker_payload(pin):
+    """Snapshot only the verified public bundle for the offline mock worker.
+
+    Re-hash the bytes actually read, rather than trusting the earlier scan. The
+    trusted checkout and its parents must not be modified concurrently.
+    """
+    from . import portable_skills
+    try:
+        manifest, raw = portable_skills.verify_bundle(CORE_ROOT, expected_manifest=pin)
+        total = len(raw)
+        files = {}
+        for name, digest in sorted(manifest['files'].items()):
+            data = portable_skills.read_bounded(CORE_ROOT / name, portable_skills.FILE_LIMIT)
+            total += len(data)
+            if total > 32 * 1024 * 1024 or portable_skills.digest(data) != digest:
+                raise ValueError('bundle changed or too large')
+            files[name] = base64.b64encode(data).decode('ascii')
+        payload = {'manifest': base64.b64encode(raw).decode('ascii'), 'files': files}
+        return json.dumps(payload, sort_keys=True, separators=(',', ':')).encode('ascii')
+    except Exception as exc:
+        raise workflow.WorkflowError('public core worker input unverifiable') from exc
