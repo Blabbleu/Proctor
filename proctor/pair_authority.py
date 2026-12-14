@@ -10,7 +10,7 @@ import sqlite3
 import stat
 import subprocess
 
-from . import common, disk_capacity, pair_quota, sibling_scope, skill_pin, workflow, workflow_recovery
+from . import common, disk_capacity, pair_quota, sibling_scope, skill_pin, workflow, workflow_base, workflow_recovery
 from .pair_proof import _source_identity
 
 
@@ -208,8 +208,15 @@ class PairAuthority:
         nonces = set()
         for jid, node_id in zip(jobs, self._nodes):
             node = nodes[node_id]
-            pair_quota.verify_untouched_job(conn, jid)
+            untouched = pair_quota.verify_untouched_job(conn, jid)
             key = workflow.node_key(digest, node_id)
+            meta = pair_quota._clean_metadata(untouched[24])
+            expected_guard = {'key': key, 'project': self._id,
+                              'base_branch': p['base_branch'], 'candidates': []}
+            if meta.get('workflow_base_guard') != expected_guard:
+                raise workflow_base.BaseMismatch('workflow root base evidence missing or changed')
+            if set(meta) != pair_quota._CLEAN_META_KEYS:
+                raise ValueError('incomplete root metadata')
             row = conn.execute('SELECT * FROM jobs WHERE id=?', (jid,)).fetchone()
             if not isinstance(row, sqlite3.Row):
                 raise ValueError('SQLite Row required')

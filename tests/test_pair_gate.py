@@ -6,7 +6,7 @@ from unittest import mock
 
 # Import the module, not its TestCase, so discovery does not inherit its tests.
 import test_pair_authority as authority_fixture
-from proctor import common, disk_capacity, orch, pair_quota, workflow, workflow_recovery
+from proctor import common, disk_capacity, orch, pair_quota, workflow, workflow_base, workflow_recovery
 
 
 class PairGateTests(unittest.TestCase):
@@ -31,7 +31,7 @@ class PairGateTests(unittest.TestCase):
         for idx, node in enumerate(f.definition['nodes']):
             jid = self.jobs[idx]; nonce = str(idx + 1) * 64
             key = workflow.node_key(workflow.definition_hash(f.definition), node['id'])
-            meta = json.dumps({'origin':'orchestrator', 'workflow_reservation':nonce, 'workflow_lane':'main', 'role':node['role'], 'workflow_skill_manifest_sha256':f.definition['skill_manifest_sha256']})
+            meta = json.dumps({'origin':'orchestrator', 'workflow_reservation':nonce, 'workflow_lane':'main', 'role':node['role'], 'workflow_skill_manifest_sha256':f.definition['skill_manifest_sha256'], 'workflow_base_guard': {'key':key, 'project':'example', 'base_branch':'main', 'candidates':[]}})
             self.conn.execute('INSERT INTO jobs(id,project,title,goal,acceptance,harness,model,state,idem_key,created_at,meta) VALUES (?,?,?,?,?,?,?,?,?,?,?)', (jid,'example',node['title'],node['goal'],json.dumps(node['accept']),'codex','gpt-6.1-terra','queued',key,120,meta))
             self.conn.execute('INSERT INTO workflow_accounting_receipts VALUES (?,?,?,?,?,?,?)', ('example',key,jid,120,'main',workflow_recovery.payload(node['title'],node['goal'],node['accept'],node['role']),nonce))
             self.conn.execute('INSERT INTO workflow_disk_claims VALUES (?,?,?,?,?)', ('example',key,nonce,jid,6*disk_capacity.GIB))
@@ -322,3 +322,82 @@ class PairGateTests(unittest.TestCase):
             first = self.gate(state)
             self.assertEqual(first, self.gate(state))
             self.conn.rollback()
+
+    def test_exact_root_metadata_and_base_guard_before_initial_and_replay(self):
+        with self.store.locked() as state:
+            state['submitted'] = list(self.submitted)
+            self.conn.execute('BEGIN IMMEDIATE')
+            first = self.gate(state)
+            self.conn.commit()
+            raw = self.conn.execute("SELECT meta FROM jobs WHERE id='j0'").fetchone()[0]
+            good = json.loads(raw)
+            guard = good['workflow_base_guard']
+            variants = []
+            for name in ('key', 'project', 'base_branch', 'candidates'):
+                missing = dict(guard); missing.pop(name)
+                variants.append(missing)
+            variants += [None, {}, {**guard, 'extra': 0}, {**guard, 'key':'wrong'},
+                         {**guard, 'project':'wrong'}, {**guard, 'base_branch':'wrong'},
+                         {**guard, 'candidates':['f' * 40]}, {**guard, 'candidates':None}]
+            for replay in (False, True):
+                with self.subTest(replay=replay, missing='workflow_base_guard'):
+                    self.conn.execute('BEGIN IMMEDIATE')
+                    try:
+                        if not replay: self.conn.execute('DELETE FROM pair_quota_reservations')
+                        meta = dict(good); meta.pop('workflow_base_guard')
+                        self.conn.execute("UPDATE jobs SET meta=? WHERE id='j0'", (json.dumps(meta),))
+                        with self.assertRaises(workflow_base.BaseMismatch): self.gate(state)
+                    finally:
+                        self.conn.rollback()
+                for bad_guard in variants:
+                    with self.subTest(replay=replay, guard=bad_guard):
+                        self.conn.execute('BEGIN IMMEDIATE')
+                        try:
+                            if not replay: self.conn.execute('DELETE FROM pair_quota_reservations')
+                            self.conn.execute("UPDATE jobs SET meta=? WHERE id='j0'", (json.dumps({**good, 'workflow_base_guard': bad_guard}),))
+                            with self.assertRaises(workflow_base.BaseMismatch): self.gate(state)
+                            self.assertTrue(self.conn.in_transaction)
+                            self.assertEqual(self.conn.execute('SELECT count(*) FROM pair_quota_reservations').fetchone()[0], int(replay))
+                        finally:
+                            self.conn.rollback()
+                for field in ('origin', 'role', 'workflow_reservation', 'workflow_lane', 'workflow_skill_manifest_sha256'):
+                    with self.subTest(replay=replay, missing=field):
+                        self.conn.execute('BEGIN IMMEDIATE')
+                        try:
+                            if not replay: self.conn.execute('DELETE FROM pair_quota_reservations')
+                            meta = dict(good); meta.pop(field)
+                            self.conn.execute("UPDATE jobs SET meta=? WHERE id='j0'", (json.dumps(meta),))
+                            with self.assertRaises(ValueError): self.gate(state)
+                        finally:
+                            self.conn.rollback()
+            self.conn.execute('BEGIN IMMEDIATE')
+            self.assertEqual(first, self.gate(state))
+            self.conn.rollback()
+
+    def test_metadata_drift_after_reserve_rolls_back_internal_writes(self):
+        original_reserve = pair_quota.reserve_pair
+        self.conn.execute('CREATE TABLE caller_marker (value TEXT)')
+        with self.store.locked() as state:
+            state['submitted'] = list(self.submitted)
+            for guard_drift in (False, True):
+                with self.subTest(guard_drift=guard_drift):
+                    self.conn.execute('BEGIN IMMEDIATE')
+                    try:
+                        self.conn.execute("INSERT INTO caller_marker VALUES ('keep')")
+                        def drift(*args, **kwargs):
+                            result = original_reserve(*args, **kwargs)
+                            meta = json.loads(self.conn.execute("SELECT meta FROM jobs WHERE id='j0'").fetchone()[0])
+                            if guard_drift: meta['workflow_base_guard']['candidates'] = ['f' * 40]
+                            else: meta['finish_pending'] = False
+                            self.conn.execute("UPDATE jobs SET meta=? WHERE id='j0'", (json.dumps(meta),))
+                            return result
+                        with mock.patch.object(pair_quota, 'reserve_pair', side_effect=drift):
+                            with self.assertRaises(workflow_base.BaseMismatch if guard_drift else ValueError): self.gate(state)
+                        self.assertTrue(self.conn.in_transaction)
+                        self.assertEqual(self.conn.execute('SELECT count(*) FROM caller_marker').fetchone()[0], 1)
+                        self.assertFalse(self.conn.execute("SELECT 1 FROM sqlite_master WHERE name='pair_quota_reservations'").fetchone())
+                        meta = json.loads(self.conn.execute("SELECT meta FROM jobs WHERE id='j0'").fetchone()[0])
+                        self.assertNotIn('finish_pending', meta)
+                        self.assertEqual(meta['workflow_base_guard']['candidates'], [])
+                    finally:
+                        self.conn.rollback()

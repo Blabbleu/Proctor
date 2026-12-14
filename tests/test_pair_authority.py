@@ -203,7 +203,7 @@ class PairAuthorityTests(unittest.TestCase):
         state = {'submitted': []}
         for idx, node in enumerate(self.definition['nodes']):
             jid = 'j'+str(idx); nonce = str(idx+1)*64; key = workflow.node_key(workflow.definition_hash(self.definition), node['id'])
-            meta = json.dumps({'origin':'orchestrator','workflow_reservation':nonce,'workflow_lane':'main','role':node['role'], 'workflow_skill_manifest_sha256':self.definition['skill_manifest_sha256']})
+            meta = json.dumps({'origin':'orchestrator','workflow_reservation':nonce,'workflow_lane':'main','role':node['role'], 'workflow_skill_manifest_sha256':self.definition['skill_manifest_sha256'], 'workflow_base_guard': {'key': key, 'project': 'example', 'base_branch': 'main', 'candidates': []}})
             self.conn.execute('INSERT INTO jobs(id,project,title,goal,acceptance,harness,model,state,idem_key,created_at,meta) VALUES (?,?,?,?,?,?,?,?,?,?,?)', (jid,'example',node['title'],node['goal'],json.dumps(node['accept']),'codex','gpt-6.1-terra','queued',key,120,meta))
             self.conn.execute('INSERT INTO workflow_accounting_receipts VALUES (?,?,?,?,?,?,?)', ('example',key,jid,120,'main',workflow_recovery.payload(node['title'],node['goal'],node['accept'],node['role']),nonce))
             self.conn.execute('INSERT INTO workflow_disk_claims VALUES (?,?,?,?,?)', ('example',key,nonce,jid,6*disk_capacity.GIB))

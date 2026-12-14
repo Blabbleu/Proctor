@@ -1,5 +1,6 @@
 """Offline pair quota ledger tests: no broker or provider is involved."""
 import copy
+import json
 import sqlite3
 import tempfile
 import unittest
@@ -304,3 +305,30 @@ class PairQuotaTests(unittest.TestCase):
                     with self.assertRaises(self.pq.PairQuotaError):
                         self.reserve()
                     self.c.rollback()
+
+    def test_metadata_rejects_lifecycle_unknown_and_invalid_json_on_initial_and_replay(self):
+        self.c.execute('BEGIN IMMEDIATE')
+        original = self.reserve()
+        self.c.commit()
+        markers = ('quota_wait', 'finish_pending', 'internal_errors', 'sync_req', 'data',
+                   'baseline', 'report', 'candidate_tree', 'publish_req', 'unknown')
+        bad = [json.dumps({key: value}) for key in markers for value in (None, False, 0, '', [], {})]
+        bad += ['null', '[]', '"text"', '{', '{"role":"a","role":"b"}',
+                '{"workflow_base_guard":{"key":"a","key":"b"}}',
+                '{"workflow_base_guard":{"key":NaN}}', '{"role": Infinity}',
+                '{"role":1e999}', '{"role":{"report":false}}']
+        for replay in (False, True):
+            for raw in bad:
+                with self.subTest(replay=replay, raw=raw):
+                    self.c.execute('BEGIN IMMEDIATE')
+                    try:
+                        self.c.execute('UPDATE jobs SET meta=? WHERE id=?', (raw, 'j1' if replay else 'j3'))
+                        with self.assertRaises(self.pq.PairQuotaError):
+                            self.reserve() if replay else self.reserve(('j3', 'j4'), 'run-2', 'b' * 64)
+                        self.assertTrue(self.c.in_transaction)
+                        self.assertEqual(self.c.execute('SELECT count(*) FROM pair_quota_reservations').fetchone()[0], 1)
+                    finally:
+                        self.c.rollback()
+        self.c.execute('BEGIN IMMEDIATE')
+        self.assertEqual(self.reserve(), original)
+        self.c.rollback()

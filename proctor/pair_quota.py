@@ -4,6 +4,7 @@ This is not a broker integration or authority to launch workers. The trusted
 controller must fence all other writers and own an existing BEGIN IMMEDIATE.
 """
 import datetime
+import json
 import math
 import re
 import sqlite3
@@ -62,13 +63,52 @@ def _identity(run_id, binding, jobs):
             and all(isinstance(j, str) and j and len(j) <= 256 for j in jobs))
 
 
+_CLEAN_META_KEYS = frozenset(('origin', 'role', 'workflow_reservation', 'workflow_lane',
+                              'workflow_skill_manifest_sha256', 'workflow_base_guard'))
+
+
+def _clean_metadata(raw):
+    """Parse a strict, duplicate-free JSON object; allow only submission fields."""
+    def unique(pairs):
+        result = {}
+        for key, value in pairs:
+            if key in result:
+                raise ValueError('duplicate metadata key')
+            result[key] = value
+        return result
+
+    def invalid_constant(value):
+        raise ValueError('invalid JSON constant')
+
+    def finite_float(value):
+        result = float(value)
+        if not math.isfinite(result):
+            raise ValueError('non-finite JSON number')
+        return result
+
+    try:
+        if not isinstance(raw, str):
+            raise ValueError('metadata must be text')
+        meta = json.loads(raw, object_pairs_hook=unique, parse_constant=invalid_constant,
+                          parse_float=finite_float)
+        if not isinstance(meta, dict) or not meta.keys() <= _CLEAN_META_KEYS:
+            raise ValueError('unexpected metadata')
+        if any(not isinstance(value, str) for key, value in meta.items()
+               if key != 'workflow_base_guard'):
+            raise ValueError('invalid submission metadata value')
+        return meta
+    except (ValueError, TypeError, RecursionError) as exc:
+        raise PairQuotaError('invalid or unclean job metadata') from exc
+
+
 def verify_untouched_job(conn, job):
     """Check lifecycle evidence identically for authority and quota."""
-    row = conn.execute('SELECT project,harness,model,state,cancel_requested,attempt_seq,current_attempt,started_at,phase_container,round,infra_retries,deadline,finished_at,session_id,phase_started_at,phase_deadline,step,reason,kill_reason,candidate_commit,failure_sig,publication,retry_of,image FROM jobs WHERE id=?', (job,)).fetchone()
+    row = conn.execute('SELECT project,harness,model,state,cancel_requested,attempt_seq,current_attempt,started_at,phase_container,round,infra_retries,deadline,finished_at,session_id,phase_started_at,phase_deadline,step,reason,kill_reason,candidate_commit,failure_sig,publication,retry_of,image,meta FROM jobs WHERE id=?', (job,)).fetchone()
     if (not row or tuple(row[1:6]) != ('codex', 'gpt-6.1-terra', 'queued', 0, 0)
             or any(row[i] is not None for i in (6, 7, 8, 11, 12, 13, 14, 15, 18, 19, 20, 21, 22, 23))
             or row[9] != 0 or row[10] != 0 or row[16] != '' or row[17] != ''):
         raise PairQuotaError('job is not an untouched queued Codex job')
+    _clean_metadata(row[24])
     for table in ('attempts', 'tokens', 'checks', 'requests', 'usage'):
         if conn.execute('SELECT 1 FROM ' + table + ' WHERE job_id=? LIMIT 1', (job,)).fetchone():
             raise PairQuotaError('job has prior activity')

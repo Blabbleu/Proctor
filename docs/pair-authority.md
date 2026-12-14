@@ -30,6 +30,8 @@ Queued verification requires `sqlite3.Row` rows, two distinct job IDs in node or
 
 Queued checks also require distinct receipt nonces and finite, non-boolean numeric debit timestamps. They reject prior usage, retries, finished or candidate state, image and other lifecycle evidence using the same untouched-job check as the quota ledger. A genuine workflow hold/debit may precede job creation; the verifier does not impose an ordering between those two timestamps.
 
+Each root must have exactly the six genuine submission metadata fields: `origin`, `role`, `workflow_reservation`, `workflow_lane`, `workflow_skill_manifest_sha256`, and `workflow_base_guard`. The receipt verifier checks the first five against the pinned workflow and receipt. The base guard must have exactly `key`, `project`, `base_branch`, and `candidates`, matching the workflow node key, project and configured base branch, with an empty candidate list for a dependency-free root. Missing or changed base guards raise `workflow_base.BaseMismatch`. Strict duplicate-free JSON, including nested objects, is required; lifecycle markers and unknown metadata are rejected even when falsy. These checks apply both before and after reservation and on replay.
+
 
 ## Atomic offline quota coordination
 
