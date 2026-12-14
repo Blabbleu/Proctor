@@ -23,6 +23,7 @@ import http.client
 import http.server
 import json
 import logging
+import math
 import os
 import pwd
 import re
@@ -144,7 +145,34 @@ def remaining_allowance(conn, settings, job_id):
     return min(task_left, day_left, month_left), {"task": task_left, "day": day_left, "month": month_left}
 
 
+QUOTA_MAX_AGE = 600  # seconds; shared by cached decisions and reviewer refresh
+
+
+def _quota_number(value, low, high):
+    try:
+        return (type(value) in (int, float) and math.isfinite(value)
+                and low <= value <= high)
+    except OverflowError:
+        return False
+
+
+def _quota_reading_complete(q, max_age=QUOTA_MAX_AGE):
+    if q is None:
+        return False
+    t = now()
+    return (_quota_number(t, 0, float('inf'))
+            and _quota_number(q['ts'], 0, t)
+            and t - q['ts'] <= max_age
+            and _quota_number(q['util_5h'], 0, 1)
+            and _quota_number(q['util_7d'], 0, 1))
+
+
 def quota_block_reason(conn, settings, provider="anthropic"):
+    """Cached provider-wide observations are advisory, not account-bound send authorization.
+
+    Even a complete fresh row cannot establish which bearer/account produced it, or
+    control in-flight and external usage. This predicate does not prove safe sends.
+    """
     q = conn.execute("SELECT * FROM quota WHERE id=?", (QUOTA_ROW[provider],)).fetchone()
     g = settings.get("quota", {})
     if not g.get("enabled", True):
@@ -152,6 +180,12 @@ def quota_block_reason(conn, settings, provider="anthropic"):
     if q is None:
         return None if not g.get("require_fresh", False) else "no quota reading yet"
     lbl = PROVIDER_LABEL[provider]
+    if g.get("require_fresh", False):
+        for name, default in (("max_5h", 0.85), ("max_7d", 0.90)):
+            if not _quota_number(g.get(name, default), 0, 1):
+                return f"{lbl} invalid quota limit {name}"
+        if not _quota_reading_complete(q, QUOTA_MAX_AGE):
+            return f"{lbl} quota reading missing, stale, future or invalid"
     if q["status"] and q["status"] not in ("allowed", "allowed_warning"):
         return f"{lbl} subscription status {q['status']}"
     if q["util_5h"] is not None and q["util_5h"] >= g.get("max_5h", 0.85):
@@ -790,12 +824,19 @@ def handle_merge(conn, req, payload):
         raise RuntimeError(f"project {p['id']} does not allow broker merges ([orchestrator].merge = {o['merge']!r})")
     if job["state"] != "ready_for_review":
         raise RuntimeError(f"job {job['id']} is {job['state']}, not ready_for_review")
+    from . import orch
+    orch.merge_eligibility(conn, job, p, diff={"available": True, "approval_hits": []})
     branch, cand = f"proctor/{job['id']}", job["candidate_commit"]
     pub = json.loads(job["publication"] or "{}")
     if not cand or pub.get("branch") != branch or pub.get("local") not in ("created", "exists"):
         raise RuntimeError(f"job {job['id']} has no local review branch in its publication record")
     cur = _rev(owner, repo, f"refs/heads/{branch}")
     base_tip = _rev(owner, repo, f"refs/heads/{base}")
+    if not re.fullmatch(r"(?:[0-9a-f]{40}|[0-9a-f]{64})", job["base_commit"] or ""):
+        raise RuntimeError("merge refused: invalid job base")
+    source_diff = owner_git(owner, repo, "diff", "--name-only", "--no-renames", "-z", job["base_commit"], cand).stdout.split("\0")
+    hits = [path for path in source_diff if path and orch.path_protected(path, o.get("approval_paths") or [])]
+    orch.merge_eligibility(conn, job, p, diff={"available": True, "approval_hits": hits})
     if base_tip is None:
         raise RuntimeError(f"base branch {base} not found in {repo}")
     res = {"merged": False, "already": False, "base_before": base_tip, "base_after": base_tip, "post_merge": [], "push": None,
@@ -816,8 +857,16 @@ def handle_merge(conn, req, payload):
             return {**res, "merged": True, "already": True}
         if not _is_ancestor(owner, repo, base_tip, cand):
             return {**res, "reason": "base moved; needs a fresh run", "needs_rebase": True}
-        changed = owner_git(owner, repo, "diff", "--name-only", "-z", base_tip, cand).stdout.split("\0")
+        changed = owner_git(owner, repo, "diff", "--name-only", "--no-renames", "-z", base_tip, cand).stdout.split("\0")
         changed = [c for c in changed if c]
+        # Re-read mutable policy and job evidence at the side-effect boundary.
+        fresh_project = load_project(p['id'])
+        fresh_job = _job_for(conn, payload, p['id'])
+        if fresh_job['state'] != 'ready_for_review' or fresh_job['candidate_commit'] != cand or fresh_job['base_commit'] != job['base_commit'] or fresh_project != p:
+            raise RuntimeError('merge refused: job or policy changed before mutation')
+        orch.merge_eligibility(conn, fresh_job, fresh_project, diff={"available": True, "approval_hits": hits})
+        if any(orch.path_protected(path, fresh_project['orchestrator'].get('approval_paths') or []) for path in changed):
+            raise RuntimeError('merge refused: approval-gated path; authenticated structured decisions are not yet supported')
         head = owner_git(owner, repo, "symbolic-ref", "-q", "HEAD", check=False).stdout.strip()
         if head == f"refs/heads/{base}":
             r = owner_git(owner, repo, "merge", "--ff-only", "--no-edit", cand, check=False)
@@ -1037,19 +1086,19 @@ def parse_review(text):
             "tests_adequate": bool(d.get("tests_adequate", False))}
 
 
-QUOTA_MAX_AGE = 600  # seconds a quota reading is trusted before a reviewer choice re-reads it
-
-
-def refresh_quota_if_stale(conn, provider, max_age=QUOTA_MAX_AGE) -> bool:
+def refresh_quota_if_stale(conn, provider, max_age=QUOTA_MAX_AGE, require_fresh=False) -> bool:
     """Re-read a provider's quota from `hermes usage` when its row is missing or older than max_age.
 
     Quota rows only refresh from model-call headers or from the broker loop while jobs are active.
     When nothing ran since a window reset, a stale high reading kept blocking that provider: cross-model
     review silently fell back to a same-family reviewer for two days while Claude was actually at 4%.
     A stale low reading is just as wrong (it could let a review spend past the guard), so refresh either
-    way. On failure the old row stays and the caller judges it as before."""
-    q = conn.execute("SELECT ts FROM quota WHERE id=?", (QUOTA_ROW[provider],)).fetchone()
-    if q is not None and now() - q["ts"] <= max_age:
+    way. On failure the old row stays; require_fresh callers reject invalid old rows."""
+    q = conn.execute("SELECT * FROM quota WHERE id=?", (QUOTA_ROW[provider],)).fetchone()
+    if require_fresh:
+        if _quota_reading_complete(q, max_age):
+            return False
+    elif q is not None and now() - q["ts"] <= max_age:
         return False
     try:
         handle_quota(conn, None, {"provider": provider})
@@ -1069,7 +1118,9 @@ def pick_reviewer(conn, settings, project, job):
         if not model_allowed(project, settings, m):
             skipped.append(f"{m}: not approved/priced for {project['id']}")
             continue
-        refresh_quota_if_stale(conn, provider_for(m))
+        quota_settings = settings.get("quota", {})
+        strict = quota_settings.get("enabled", True) and quota_settings.get("require_fresh", False)
+        refresh_quota_if_stale(conn, provider_for(m), require_fresh=strict)
         qr = quota_block_reason(conn, settings, provider_for(m))
         if qr:
             skipped.append(f"{m}: {qr}")

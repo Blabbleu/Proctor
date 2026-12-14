@@ -326,7 +326,7 @@ def _locked_state(project):
                 if not math.isfinite(result):
                     raise ValueError('invalid state number')
                 return result
-            state = json.loads(raw, object_pairs_hook=unique, parse_constant=invalid_constant,
+            state = json.loads(raw.decode("utf-8"), object_pairs_hook=unique, parse_constant=invalid_constant,
                                parse_float=finite_float)
             if (not isinstance(state, dict) or not isinstance(state.get('handled'), dict)
                     or not isinstance(state.get('submitted'), list)
