@@ -824,7 +824,7 @@ def handle_merge(conn, req, payload):
         raise RuntimeError(f"project {p['id']} does not allow broker merges ([orchestrator].merge = {o['merge']!r})")
     if job["state"] != "ready_for_review":
         raise RuntimeError(f"job {job['id']} is {job['state']}, not ready_for_review")
-    from . import orch
+    from proctor import orch
     orch.merge_eligibility(conn, job, p, diff={"available": True, "approval_hits": []})
     branch, cand = f"proctor/{job['id']}", job["candidate_commit"]
     pub = json.loads(job["publication"] or "{}")

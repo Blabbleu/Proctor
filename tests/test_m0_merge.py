@@ -13,7 +13,7 @@ class MergeSafety(unittest.TestCase):
         self.c.executescript(db.SCHEMA)
         self.addCleanup(self.c.close)
         self.sha = 'a' * 40
-        self.p = {'id':'demo', 'base_branch':'main', 'source':{'owner':'nobody','path':'/unused'},
+        self.p: dict = {'id':'demo', 'base_branch':'main', 'source':{'owner':'nobody','path':'/unused'},
                   'data':{'lock':False}, 'protected_paths':[],
                   'checks':[{'name':'unit','command':'unit','required':True}, {'name':'lint','command':'lint','required':False}],
                   'roles':{'dev':{'checks':['lint']}},
@@ -55,6 +55,34 @@ class MergeSafety(unittest.TestCase):
         self.d['approval_hits']=['secret']
         with self.assertRaises(orch.OrchError): self.cli()
         self.assertFalse(self.reached)
+
+    def test_script_entrypoint_reaches_same_evidence_gate(self):
+        # The installed systemd unit launches broker.py by filename, not -m.
+        import runpy
+        import sys
+        with patch.object(sys, 'path', list(sys.path)):
+            handler = runpy.run_path(broker.__file__)['handle_merge']
+        self.c.execute("DELETE FROM checks WHERE name='unit'")
+        with patch.dict(handler.__globals__, load_project=lambda _: self.p), self.assertRaisesRegex(orch.OrchError, 'required final check'):
+            handler(self.c, {}, {'project':'demo', 'job_id':'j1214-abc123'})
+
+    def test_optional_inventory_must_still_match_frozen_candidate(self):
+        self.p['roles']['dev']['checks'] = []
+        for sql in ("DELETE FROM checks WHERE name='lint'",
+                    "UPDATE checks SET commit_sha='stale' WHERE name='lint'",
+                    "UPDATE checks SET required=1 WHERE name='lint'",
+                    "UPDATE checks SET status='timeout',exit_code=124 WHERE name='lint'"):
+            with self.subTest(sql=sql):
+                self.c.execute('SAVEPOINT optional')
+                self.c.execute(sql)
+                try:
+                    with self.assertRaises(orch.OrchError): self.cli()
+                    self.assertFalse(self.reached)
+                finally:
+                    self.c.execute('ROLLBACK TO optional')
+                    self.c.execute('RELEASE optional')
+        self.c.execute("UPDATE checks SET status='fail',exit_code=1 WHERE name='lint'")
+        with self.assertRaisesRegex(RuntimeError,'reached broker'): self.cli()
 
     def test_broker_rechecks_before_mutation(self):
         self.c.execute("DELETE FROM checks WHERE name='unit'")

@@ -1386,12 +1386,19 @@ def merge_eligibility(conn, j, p, diff=None):
         final[name] = row
     if config and not rows:
         raise OrchError('merge refused: no final validation evidence')
-    for name in required:
-        row, check = final.get(name), by_name[name]
+    # Optional checks may fail, but cannot disappear or describe another run.
+    for name, check in by_name.items():
+        row = final.get(name)
+        label = 'required' if name in required else 'optional'
         if (row is None or row['command'] != check['command'] or row['commit_sha'] != j['candidate_commit']
-                or row['required'] != int(bool(check.get('required', True))) or row['status'] != 'pass'
-                or type(row['exit_code']) is not int or row['exit_code'] != 0):
-            raise OrchError(f'merge refused: required final check {name} missing, stale, inconsistent or not passing')
+                or type(check.get('required', True)) is not bool
+                or row['required'] != int(check.get('required', True))
+                or type(row['exit_code']) is not int):
+            raise OrchError(f'merge refused: {label} final check {name} missing, stale or inconsistent')
+        passed = row['status'] == 'pass' and row['exit_code'] == 0
+        failed = row['status'] == 'fail' and row['exit_code'] not in (0, 126, 127, 137, -9)
+        if not passed and (name in required or not failed):
+            raise OrchError(f'merge refused: {label} final check {name} failed or inconsistent')
     d = diff_summary(j, p) if diff is None else diff
     if not d['available']:
         raise OrchError('merge refused: cannot read the diff to check approval paths')
