@@ -126,7 +126,8 @@ def _collect(conn, project, state, definition, node_id):
                 or _json(job['acceptance']) != [a.strip() for a in node['accept'] if a.strip()]):
             _fail('job payload or origin mismatch')
         if not workflow_recovery.verify_receipt(conn, project['id'], key, job, state, node['title'].strip(), node['goal'].strip(),
-                                                [a.strip() for a in node['accept']], node['role'], orch.clock()):
+                                                [a.strip() for a in node['accept']], node['role'], orch.clock(),
+                                                skill_pin=definition.get('skill_manifest_sha256')):
             _fail('missing or invalid workflow accounting receipt')
         sha, before = job['candidate_commit'], job['base_commit']
         if (job['state'] != 'ready_for_review' or job['base_branch'] != branch

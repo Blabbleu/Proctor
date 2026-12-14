@@ -12,7 +12,7 @@ import re
 import sqlite3
 import subprocess
 
-from . import common, disk_capacity, sibling_scope, workflow, workflow_recovery
+from . import common, disk_capacity, sibling_scope, skill_pin, workflow, workflow_recovery
 
 
 class LabAdmissionError(ValueError):
@@ -38,6 +38,7 @@ def verify(conn, project, settings, state, definition, node_id, pin, now):
         if pin['digest'] != digest or not re.fullmatch(r'[0-9a-f]{64}', digest):
             raise LabAdmissionError('definition digest mismatch')
         workflow.validate_definition(definition, project['id'], project['roles'])
+        skill_digest = skill_pin.verify(definition)
         nodes = {n['id']: n for n in definition['nodes']}
         if any(i not in nodes or nodes[i]['depends_on'] for i in ids):
             raise LabAdmissionError('pinned nodes must be workflow roots')
@@ -76,7 +77,7 @@ def verify(conn, project, settings, state, definition, node_id, pin, now):
             raise LabAdmissionError('first job is not the untouched queued root')
         if not workflow_recovery.verify_receipt(conn, project['id'], key, job, state,
                 first['title'].strip()[:120], first['goal'].strip(),
-                [x.strip() for x in first['accept'] if x.strip()], first['role'], now):
+                [x.strip() for x in first['accept'] if x.strip()], first['role'], now, skill_pin=skill_digest):
             raise LabAdmissionError('first job accounting mismatch')
         matching = [s for s in state['submitted'] if isinstance(s, dict) and s.get('job') == job['id']]
         if len(matching) != 1:

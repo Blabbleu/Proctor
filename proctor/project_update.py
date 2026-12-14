@@ -244,6 +244,32 @@ def storage_preflight(current, candidate, etc, state, backups, staged=False, bac
         return {'sufficient': False, 'error': 'storage capacity or estimate unavailable: ' + str(exc)}
 
 
+def skill_bundle_status(current, candidate, pins, historical_pins):
+    """Verify the bundle beside the live slot using this updater's verifier."""
+    report = dict(pins=pins, historical_pins=historical_pins, verified=False, manifest=None)
+    if not pins and not historical_pins:
+        return report
+    try:
+        from . import portable_skills
+        for module in ('skill_pin.py', 'portable_skills.py'):
+            trusted = Path(__file__).with_name(module).read_bytes()
+            if any((package / module).read_bytes() != trusted for package in (current, candidate)):
+                return report
+        _, raw = portable_skills.verify_bundle(current.parent / 'skills')
+        digest = portable_skills.digest(raw)
+        report.update(manifest=digest, verified=all(pin == digest for pin in pins))
+    except Exception:
+        # Unverifiable is never permission to switch.
+        return report
+    return report
+
+
+def recheck_skills(current, other, approved, phase):
+    saved = approved['skill_bundle']
+    check(skill_bundle_status(current, other, saved['pins'], saved['historical_pins']) == saved,
+          'workflow skill bundle unavailable ' + phase)
+
+
 def plan(current, candidate, etc, state, expected, backups=Path('/var/backups'), staged=False):
     from .ledger_contract import inspect_ledger, strict_json
     snapshot = []
@@ -289,10 +315,14 @@ def plan(current, candidate, etc, state, expected, backups=Path('/var/backups'),
               'package does not declare support for ledger schema')
     busy.update({k:v for k,v in ledger['busy'].items() if v})
     storage = storage_preflight(current, candidate, etc, state, backups, staged)
-    status = ('blocked' if result['policy_changes'] else 'current' if result['current'] == expected
-              else 'busy' if busy else 'deferred' if not storage['sufficient'] else 'compatible')
+    pins = ledger['skill_pins']
+    bundle = skill_bundle_status(current, candidate, pins, ledger['historical_pins'])
+    bundle_ready = bundle['verified'] or not (pins or ledger['historical_pins'])
+    status = ('blocked' if result['policy_changes'] else 'deferred' if not bundle_ready
+              else 'current' if result['current'] == expected else 'busy' if busy
+              else 'deferred' if not storage['sufficient'] else 'compatible')
     return dict(result, status=status, busy=busy, rows=ledger['counts'], schema_sha256=ledger['schema_sha256'],
-                storage=storage, admission_guard={'installed':guarded(current),'candidate':guarded(candidate)})
+                storage=storage, skill_bundle=bundle, admission_guard={'installed':guarded(current),'candidate':guarded(candidate)})
 
 
 def exchange(left, right):
@@ -495,6 +525,7 @@ def activate(current, candidate, etc, state, source, expected, backups, services
                 standard_metadata(incoming, 0o644)
                 package_metadata(current)
                 package_metadata(staged)
+                recheck_skills(current, staged, approved, 'before switch')
                 exchange(current, staged)
                 exchange(previous, staged/'cli.py')
                 check(payload(staged) == source, 'old package drift')
@@ -508,6 +539,7 @@ def activate(current, candidate, etc, state, source, expected, backups, services
                 exchange(incoming, current/'cli.py')
                 try:
                     check(payload(current) == expected, 'installed package drift')
+                    recheck_skills(current, staged, approved, 'before reopening')
                     fence(writer, False)
                 except BaseException:
                     exchange(incoming, current/'cli.py')

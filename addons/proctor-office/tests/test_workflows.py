@@ -18,7 +18,7 @@ class Workflows(unittest.TestCase):
         self.addCleanup(self.client.close)
 
     def test_inspects_registered_definition_using_real_cli(self):
-        import json, os, shutil, sqlite3, subprocess, sys, tempfile
+        import hashlib, json, os, shutil, sqlite3, subprocess, sys, tempfile
         from contextlib import closing
         source = ROOT.parents[1]
         with tempfile.TemporaryDirectory() as d:
@@ -27,28 +27,132 @@ class Workflows(unittest.TestCase):
             proj = etc/'projects/example'; cfg = proj/'project.toml'
             cfg.write_text(cfg.read_text() + '\n[roles.backend]\nbrief="orchestrator.md"\npaths=["src/*"]\n')
             wf = proj/'workflows'; wf.mkdir()
-            shutil.copyfile(source/'tests/fixtures/workflow-diamond.json', wf/'diamond.json')
+            definition=json.loads((source/'tests/fixtures/workflow-diamond.json').read_text())
+            pin=hashlib.sha256((source/'skills/manifest.json').read_bytes()).hexdigest()
+            definition['skill_manifest_sha256']=pin
+            (wf/'diamond.json').write_text(json.dumps(definition))
+            digest=hashlib.sha256(json.dumps(definition,sort_keys=True,separators=(',',':'),ensure_ascii=True).encode()).hexdigest()
             (state/'db').mkdir(parents=True)
             db = state/'db/proctor.db'
             with closing(sqlite3.connect(db)) as c:
                 schema=(source/'proctor/db.py').read_text().split('SCHEMA = """',1)[1].split('"""',1)[0]
-                c.executescript(schema); c.commit()
+                c.executescript(schema)
+                c.execute('INSERT INTO jobs (id,project,title,goal,acceptance,harness,state,idem_key,created_at,meta) VALUES (?,?,?,?,?,?,?,?,?,?)',
+                          ('synthetic-job','example','synthetic','synthetic','[]','mock','queued',f'workflow-{digest}-foundation',1,json.dumps({'workflow_skill_manifest_sha256':pin,'private':'SYNTHETIC_PRIVATE_CONTENT'})))
+                c.commit()
             before = db.read_bytes()
             inst = {'key':'fixture','unit':'proctor-supervisor.service','status':'running'}
             def invoke(fd, layout):
                 env=dict(os.environ, PROCTOR_ETC=str(etc), PROCTOR_STATE=str(state))
-                p=subprocess.run([sys.executable,'-m','proctor.cli','--json','workflow','status',f'/proc/self/fd/{fd}'],cwd=source,env=env,pass_fds=(fd,),capture_output=True,timeout=10)
+                p=subprocess.run([sys.executable,'-B','-m','proctor.cli','--json','workflow','status',f'/proc/self/fd/{fd}'],cwd=source,env=env,pass_fds=(fd,),capture_output=True,timeout=10)
                 self.assertEqual(p.returncode,0,p.stderr.decode());return p.stdout
             with patch.object(self.m,'discover',return_value=(db,inst)), patch.object(self.m,'installation',return_value=(etc,'unused','unused')), patch.object(self.m,'workflow_runtime',return_value=True), patch.object(self.m,'workflow_status',side_effect=invoke), patch.object(self.m,'trusted_workflow_stat',return_value=True):
                 r=self.client.get('/workflows',params={'instance':'fixture'})
                 self.assertEqual(r.status_code,200,r.text); result=r.json()
                 self.assertTrue(result['supported'],result); self.assertFalse(result['can_advance'])
                 item,=result['workflows']; self.assertEqual(item['id'],'diamond'); self.assertEqual(item['project'],'example')
-                self.assertEqual(len(item['definition_sha256']),64); self.assertEqual(item['nodes'][0]['eligibility'],'eligible')
-                self.assertNotIn('goal',r.text); self.assertNotIn('accept',r.text)
+                self.assertEqual(item['definition_sha256'],digest); self.assertEqual(item['nodes'][0]['eligibility'],'submitted')
+                identity=item['skill_identity']
+                self.assertEqual(identity,{'declared_sha256':pin,'checkout':{'version':json.loads((source/'skills/manifest.json').read_text())['version'],'manifest_sha256':pin},'comparison':'match','job_metadata':{'foundation':'match','left':'not_submitted','right':'not_submitted','join':'not_submitted'}})
+                self.assertNotIn('goal',r.text); self.assertNotIn('accept',r.text); self.assertNotIn('SYNTHETIC_PRIVATE_CONTENT',r.text)
+                self.assertNotIn(str(root),r.text)
+                self.assertIn(self.client.post('/workflows/advance',json={}).status_code,(404,405))
                 self.assertEqual(db.read_bytes(),before)
                 (wf/'link.json').symlink_to(wf/'diamond.json')
                 self.assertEqual(len(self.client.get('/workflows',params={'instance':'fixture'}).json()['workflows']),1)
+                def get_item():
+                    response=self.client.get('/workflows',params={'instance':'fixture'})
+                    self.assertEqual(response.status_code,200,response.text)
+                    self.assertNotIn('SYNTHETIC_PRIVATE_CONTENT',response.text)
+                    item,=response.json()['workflows']
+                    return item
+                def altered(fd,layout,remove=False):
+                    payload=json.loads(invoke(fd,layout))
+                    if remove: del payload['skill_identity']
+                    else: payload['skill_identity']['comparison']='drift'
+                    return json.dumps(payload).encode()
+                with patch.object(self.m,'workflow_status',side_effect=lambda fd,layout:altered(fd,layout,True)):
+                    older=self.client.get('/workflows',params={'instance':'fixture'}).json()
+                    self.assertEqual(len(older['workflows']),1); self.assertNotIn('skill_identity',older['workflows'][0])
+                with patch.object(self.m,'workflow_status',side_effect=altered):
+                    bad_result=self.client.get('/workflows',params={'instance':'fixture'}).json()
+                    self.assertTrue(bad_result['supported']); self.assertEqual(bad_result['workflows'],[]); self.assertFalse(bad_result['can_advance'])
+                with closing(sqlite3.connect(db)) as c:
+                    c.execute('UPDATE jobs SET meta=?',(json.dumps({'workflow_skill_manifest_sha256':'b'*64,'private':'SYNTHETIC_PRIVATE_CONTENT'}),)); c.commit()
+                before=db.read_bytes()
+                self.assertEqual(get_item()['skill_identity']['job_metadata']['foundation'],'mismatch')
+                self.assertEqual(db.read_bytes(),before)
+                with closing(sqlite3.connect(db)) as c:
+                    c.execute('UPDATE jobs SET meta=?',('{"workflow_skill_manifest_sha256":"'+pin+'","workflow_skill_manifest_sha256":"'+pin+'"}',)); c.commit()
+                before=db.read_bytes()
+                self.assertEqual(get_item()['skill_identity']['job_metadata']['foundation'],'unverifiable')
+                self.assertEqual(db.read_bytes(),before)
+                with closing(sqlite3.connect(db)) as c:
+                    c.execute('INSERT INTO jobs SELECT id || "-duplicate", project,title,goal,acceptance,harness,model,state,step,reason,idem_key,created_at,started_at,deadline,finished_at,base_branch,base_commit,candidate_commit,round,infra_retries,attempt_seq,current_attempt,session_id,phase_container,phase_started_at,phase_deadline,kill_reason,cancel_requested,notify,retry_of,image,failure_sig,publication,meta FROM jobs WHERE id=?',('synthetic-job',)); c.commit()
+                before=db.read_bytes(); ambiguous=get_item()
+                self.assertEqual(ambiguous['nodes'][0]['eligibility'],'ambiguous')
+                self.assertIsNone(ambiguous['nodes'][0]['job_id'])
+                self.assertEqual(ambiguous['skill_identity']['job_metadata']['foundation'],'unverifiable')
+                self.assertEqual(db.read_bytes(),before)
+                definition['skill_manifest_sha256']='b'*64
+                (wf/'diamond.json').write_text(json.dumps(definition))
+                drift=get_item()['skill_identity']
+                self.assertEqual(drift['comparison'],'drift'); self.assertEqual(drift['checkout']['manifest_sha256'],pin)
+                self.assertTrue(all(v=='not_submitted' for v in drift['job_metadata'].values()))
+                del definition['skill_manifest_sha256']
+                (wf/'diamond.json').write_text(json.dumps(definition))
+                unpinned=get_item()['skill_identity']
+                self.assertIsNone(unpinned['declared_sha256']); self.assertEqual(unpinned['comparison'],'unpinned')
+                self.assertTrue(all(v=='not_applicable' for v in unpinned['job_metadata'].values()))
+
+    def test_skill_identity_is_allowlisted_and_consistent(self):
+        import copy, hashlib, json, os, tempfile
+        pin='a'*64
+        definition={'project':'example','skill_manifest_sha256':pin,'nodes':[{'id':'first','role':'backend','depends_on':[]}]}
+        digest=hashlib.sha256(json.dumps(definition,sort_keys=True,separators=(',',':'),ensure_ascii=True).encode()).hexdigest()
+        data={'project':'example','definition_sha256':digest,'nodes':[{'id':'first','role':'backend','depends_on':[],'eligibility':'submitted','reason':None,'job':{'id':'job'}}],
+              'skill_identity':{'declared_sha256':pin,'checkout':{'version':'1.2.3','manifest_sha256':pin,'extra':'SYNTHETIC_PRIVATE_CONTENT'},'comparison':'match','job_metadata':{'first':'match'},'extra':'SYNTHETIC_PRIVATE_CONTENT'}}
+        with tempfile.TemporaryDirectory() as tmp:
+            path=Path(tmp)/'definition.json'; path.write_text(json.dumps(definition))
+            def inspect(payload):
+                fd=os.open(path,os.O_RDONLY)
+                try:
+                    with patch.object(self.m,'workflow_status',return_value=payload):
+                        return self.m.workflow_item('example','demo',fd,None)
+                finally: os.close(fd)
+            result=inspect(json.dumps(data).encode())
+            self.assertEqual(result['skill_identity'],{'declared_sha256':pin,'checkout':{'version':'1.2.3','manifest_sha256':pin},'comparison':'match','job_metadata':{'first':'match'}})
+            self.assertNotIn('SYNTHETIC_PRIVATE_CONTENT',json.dumps(result))
+            for comparison,checkout,status in [('drift',{'version':'2.3.4','manifest_sha256':'b'*64},'mismatch'),('unverifiable',None,'unverifiable')]:
+                good=copy.deepcopy(data); good['skill_identity'].update(comparison=comparison,checkout=checkout,job_metadata={'first':status})
+                self.assertEqual(inspect(json.dumps(good).encode())['skill_identity']['comparison'],comparison)
+            old=copy.deepcopy(data); del old['skill_identity']
+            self.assertNotIn('skill_identity',inspect(json.dumps(old).encode()))
+            cases=[]
+            def bad(change):
+                item=copy.deepcopy(data); change(item); cases.append(item)
+            bad(lambda x:x['skill_identity'].update(declared_sha256='b'*64))
+            bad(lambda x:x['skill_identity'].pop('declared_sha256'))
+            bad(lambda x:x.update(skill_identity=None))
+            bad(lambda x:x['skill_identity'].pop('checkout'))
+            bad(lambda x:x['skill_identity'].update(comparison='drift'))
+            bad(lambda x:x['skill_identity'].update(comparison='match',checkout=None))
+            bad(lambda x:x['skill_identity']['checkout'].update(version='1'*65+'.2.3'))
+            bad(lambda x:x['skill_identity']['checkout'].update(version='1.2.3/private'))
+            bad(lambda x:x['skill_identity']['checkout'].update(manifest_sha256='A'*64))
+            bad(lambda x:x['skill_identity']['job_metadata'].update(first='not_submitted'))
+            bad(lambda x:x['skill_identity']['job_metadata'].update(other='match'))
+            bad(lambda x:x['skill_identity']['job_metadata'].clear())
+            bad(lambda x:x['nodes'][0].update(id='other'))
+            bad(lambda x:x['nodes'][0].update(role='other'))
+            bad(lambda x:x['nodes'][0].update(depends_on=['other']))
+            bad(lambda x:x['nodes'][0].update(job=None))
+            bad(lambda x:x['nodes'][0].update(eligibility='ambiguous'))
+            bad(lambda x:x['nodes'][0].update(eligibility='blocked'))
+            for item in cases:
+                with self.subTest(item=item), self.assertRaises(ValueError): inspect(json.dumps(item).encode())
+            duplicate=json.dumps(data).replace('"comparison": "match"','"comparison": "match", "comparison": "drift"')
+            with self.assertRaises(ValueError): inspect(duplicate.encode())
 
     def test_untrusted_entries_and_oversized_definitions_are_rejected(self):
         import os, tempfile

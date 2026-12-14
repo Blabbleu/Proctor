@@ -13,7 +13,7 @@ import sqlite3
 import subprocess
 import time
 
-from proctor import common, disk_capacity, orch, sibling_scope, workflow, workflow_recovery
+from proctor import common, disk_capacity, orch, sibling_scope, skill_pin, workflow, workflow_recovery
 
 _GIT_ENV = {'PATH': '/usr/bin:/bin', 'GIT_CONFIG_NOSYSTEM': '1', 'GIT_CONFIG_GLOBAL': '/dev/null'}
 
@@ -36,6 +36,7 @@ def _source_identity(source):
 class PairProof:
     def __init__(self, definition, project, base, job_ids):
         self.definition = copy.deepcopy(definition)
+        self._definition_digest = workflow.definition_hash(self.definition)
         self.project = copy.deepcopy(project)
         self._project_pin = json.dumps(self.project, sort_keys=True, separators=(',', ':'))
         self._source_pin = _source_identity(self.project['source']['path'])
@@ -52,6 +53,9 @@ class PairProof:
 
     def verify_environment(self):
         try:
+            if workflow.definition_hash(self.definition) != self._definition_digest:
+                return False
+            skill_pin.verify(self.definition)
             fresh = common.load_project(self.project['id'])
             canonical = lambda p: json.dumps(p, sort_keys=True, separators=(',', ':'))
             if (canonical(fresh) != self._project_pin or canonical(self.project) != self._project_pin
@@ -132,7 +136,7 @@ class PairProof:
                 matches = conn.execute('SELECT id FROM jobs WHERE project=? AND idem_key=?', (self.project['id'], key)).fetchall()
                 if len(matches) != 1 or matches[0][0] != row['id']:
                     return False
-                if not workflow_recovery.verify_receipt(conn, self.project['id'], key, row, st, node['title'].strip()[:120], node['goal'].strip(), [x.strip() for x in node['accept'] if x.strip()], node['role'], now):
+                if not workflow_recovery.verify_receipt(conn, self.project['id'], key, row, st, node['title'].strip()[:120], node['goal'].strip(), [x.strip() for x in node['accept'] if x.strip()], node['role'], now, skill_pin=self.definition.get('skill_manifest_sha256')):
                     return False
                 receipt = conn.execute('SELECT ts,lane,nonce FROM workflow_accounting_receipts WHERE project=? AND key=?', (self.project['id'], key)).fetchone()
                 ts, lane, nonce = receipt

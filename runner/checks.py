@@ -11,6 +11,8 @@ spec = json.load(open(sys.argv[1]))
 out = sys.argv[2]
 commit = sys.argv[3]
 res = {"commit": commit, "prepare": [], "checks": []}
+if "PROCTOR_LAB_CHECK_LAUNCH" in os.environ:
+    res["lab_launch"] = json.loads(os.environ["PROCTOR_LAB_CHECK_LAUNCH"])
 
 
 def run(cmd, timeout, logf):

@@ -133,6 +133,8 @@ def inspect_ledger(path: Path, expected_schema: str, planner_states=None, settin
                 "pending_outbox": count("SELECT count(*) FROM outbox WHERE status NOT IN ('sent','skipped')"),
                 "unrevoked_tokens": count("SELECT count(*) FROM tokens WHERE revoked != 1"),
             }
+            skill_pins = {}
+            released = set()
             missing_receipts = 0
             has_receipts = 'workflow-accounting-v1' in supported
             for jid, key, raw in conn.execute('SELECT id,idem_key,meta FROM jobs'):
@@ -144,6 +146,11 @@ def inspect_ledger(path: Path, expected_schema: str, planner_states=None, settin
                     # Corrupt metadata may hide a workflow reservation.
                     missing_receipts += 1
                     continue
+                if 'workflow_skill_manifest_sha256' in meta:
+                    pin = meta['workflow_skill_manifest_sha256']
+                    if not isinstance(pin, str) or not re.fullmatch(r'[0-9a-f]{64}', pin):
+                        raise ValueError('invalid workflow skill identity')
+                    skill_pins[jid] = pin
                 if (isinstance(key, str) and key.startswith('workflow-')) or 'workflow_reservation' in meta:
                     if not has_receipts or not conn.execute(
                             'SELECT 1 FROM workflow_accounting_receipts WHERE job=?', (jid,)).fetchone():
@@ -188,6 +195,8 @@ def inspect_ledger(path: Path, expected_schema: str, planner_states=None, settin
                 released = capacity_release.validate_releases(conn) if 'workflow-release-v2' in supported else set()
                 busy['workflow_disk_claims'] = sum(job not in released for (job,) in claims)
             return {"schema_sha256": hashlib.sha256(encoded).hexdigest(), "busy": busy, "counts": counts,
-                    "optional": supported}
+                    "optional": supported,
+                    "skill_pins": sorted({pin for jid, pin in skill_pins.items() if jid not in released}),
+                    "historical_pins": sorted({pin for jid, pin in skill_pins.items() if jid in released})}
     except (sqlite3.Error, OSError, TypeError, UnicodeError) as exc:
         raise ValueError("invalid or unreadable ledger or expected schema") from exc
