@@ -68,7 +68,7 @@ async function main() {
     await local.evaluate(()=>{window.testConnection=null});
     await local.addScriptTag({content:built.outputFiles[0].text});
     await local.getByText('Connect to a gateway to view Proctor.').waitFor({timeout:3000});
-    assert.deepEqual(await local.evaluate(()=>window.testRegistration),{id:'proctor-office',version:'1.5.0',entries:[{id:'page',area:'route',path:'/proctor-office'},{id:'nav',area:'nav',path:'/proctor-office'},{id:'open',area:'palette',path:undefined}]});
+    assert.deepEqual(await local.evaluate(()=>window.testRegistration),{id:'proctor-office',version:'1.5.1',entries:[{id:'page',area:'route',path:'/proctor-office'},{id:'nav',area:'nav',path:'/proctor-office'},{id:'open',area:'palette',path:undefined}]});
     await local.locator('summary').filter({hasText:'Explore locally'}).click({timeout:2000});
     await local.getByRole('button',{name:'Local demo',exact:true}).click();
     await local.getByText('Synthetic demo · not live').waitFor();
@@ -157,7 +157,9 @@ async function main() {
     let submitted=0,cancelled=0,consoleDenied=false, decided=false, reads=0;
     let consoleGate=null, releaseConsole=null, consoleControls=true, requestPaths=[];
     let workflowMode='404', workflowPosts=[], workflowReads=0, storageMode='low', storageReads=0;
+    let workflowGate=null, releaseWorkflow=null;
     const workflow = {project:'app',id:'release',title:'Release workflow',definition_sha256:'a'.repeat(64),nodes:[{id:'build',role:'frontend',depends_on:[],eligibility:'eligible',reason:'',job_id:null},{id:'ship',role:'reviewer',depends_on:['build'],eligibility:'blocked',reason:'Waiting for build',job_id:null}]};
+    let identityFixture;
     await page.exposeFunction("read", async (p,o) => {
       reads++; requestPaths.push(p);
       if (online && p.startsWith('/storage?')) {
@@ -169,7 +171,7 @@ async function main() {
       if(consoleDenied && p==="/console") throw Error("HTTP 403 forbidden [private diagnostic detail]");
       if(online && p==="/console")return {instance:data.instance,ticket:consoleControls?"fixture-control":null,controls:consoleControls,states:{implementing:1},projects:[{id:"app",name:"Fixture project",roles:["frontend"],total:1,states:{implementing:1},registered:true,enabled:true,checks:["unit"],requests:1,cost_usd:0.125}]};
       if(online && p.startsWith('/approvals?')){const group=new URL(p,'https://t.invalid').searchParams.get('group');if(group==='other')return {counts:{other:1},rows:[{card_id:'unverified',project:'app',aid:'A8',digest:'b'.repeat(64),title:'Unverified fixture',body:'No receipt',state:'consumed',action:null,updated_at:1}],can_decide:false};return {counts:{pending:+!decided,approved:+decided},rows:(group===(decided?'approved':'pending'))?[{card_id:'c1',project:'app',aid:'A7',digest:'a'.repeat(64),title:'Owner fixture',body:'## A7 — Owner fixture\n- **What:** Accept **only this candidate** after `node --test`.\n- **Why:** The baseline failed; the candidate passed.\n- **Risk:** Keep the existing checks. Do not merge.\n- **Asked:** 2026-12-07T23:42:12Z',cands:JSON.stringify([['j1207-835cba','03d15e5b0a70ee24940a34c62e11192c9b9288ad']]),state:decided?'consumed':'open',action:decided?'approve':null,updated_at:1,...(preview||{})}]:[],can_decide:true,ticket:'owner-only'};}
-      if(online && p.startsWith('/workflows?')) {workflowReads++; assert.equal(new URL(p,'https://t.invalid').searchParams.get('instance'),'test-store'); if(workflowMode==='404') throw Error('HTTP 404 not found'); if(workflowMode==='unsupported') return {supported:false,reason:'Gateway too old',can_advance:false,workflows:[]}; return {supported:true,mode:'plan-only',reason:'Plan-only: legacy workflow admission is unsupported.',can_advance:workflowMode==='enabled',workflows:workflowMode==='empty'?[]:[{...workflow,nodes:workflow.nodes.map(n=>({...n,eligibility:'plan-only',reason:'Admission unsupported'}))}]}; }
+      if(online && p.startsWith('/workflows?')) {workflowReads++; const instance=new URL(p,'https://t.invalid').searchParams.get('instance'); assert.equal(instance,data.instance.key); if(workflowGate) await workflowGate; if(workflowMode==='404') throw Error('HTTP 404 not found'); if(workflowMode==='unsupported') return {supported:false,reason:'Gateway too old',can_advance:false,workflows:[]}; return {supported:true,mode:'plan-only',reason:'Plan-only: legacy workflow admission is unsupported.',can_advance:workflowMode==='enabled',workflows:workflowMode==='empty'?[]:workflowMode==='identity' && instance==='test-store'?[identityFixture]:[{...workflow,nodes:workflow.nodes.map(n=>({...n,eligibility:'plan-only',reason:'Admission unsupported'}))}]}; }
       if(online && p==='/workflows/advance') {workflowPosts.push(o.body); assert.equal(o.method,'POST'); if(workflowMode==='error') throw Error('HTTP 409 conflict'); return {ok:true};}
       if(online && p==='/approvals/decide'){assert.equal(o.method,'POST');assert.equal(o.body.ticket,'owner-only');assert.equal(o.body.card,'c1');assert.equal(o.body.decision,'approve');decided=true;return {recorded:true,card:'c1',decision:'approve'};}
       if(online && p.startsWith("/runs?")) return {rows:[{...fixtureJob,project:"app"}],next:null};
@@ -319,6 +321,73 @@ async function main() {
     assert.ok((await page.locator('main').innerText()).includes('plan-only'));
     assert.equal(await page.getByRole('button',{name:/^Advance/}).count(),0);
     assert.equal(workflowPosts.length,0);
+    const card=page.locator('.pc-workflow');
+    await card.getByText('Skill identity: unknown',{exact:true}).waitFor();
+    assert.equal(await card.getByText('Node pin metadata: unknown',{exact:true}).count(),2);
+    const pin='a'.repeat(64), other='b'.repeat(64), secret='SYNTHETIC_PRIVATE_CONTENT';
+    const makeIdentity=(declared,checkout,comparison,metadata)=>({declared_sha256:declared,checkout,comparison,job_metadata:metadata,extra:secret});
+    const setIdentity=async identity=>{
+      identityFixture={...workflow,skill_identity:identity,nodes:[{...workflow.nodes[0],eligibility:'submitted',job_id:'synthetic-job'},{...workflow.nodes[1],eligibility:'blocked'}]};
+      workflowMode='identity'; await page.getByRole('button',{name:'Refresh workflows'}).click();
+    };
+    await setIdentity(makeIdentity(pin,{version:'1.2.3',manifest_sha256:pin,extra:secret},'match',{build:'match',ship:'not_submitted'}));
+    await card.getByText('Skill identity: match',{exact:true}).waitFor();
+    assert.equal(await card.getByText('Node pin metadata: match',{exact:true}).count(),1);
+    assert.equal(await card.getByText('Node pin metadata: not submitted',{exact:true}).count(),1);
+    assert.ok((await card.innerText()).includes(pin));
+    assert.ok((await card.innerText()).includes('1.2.3'));
+    assert.ok(!(await card.innerText()).includes(secret));
+    data.instance={key:'archive',unit:'proctor-supervisor.service',status:'stored'};
+    await page.getByRole('button',{name:'Refresh console'}).click();
+    await page.locator('.pc-instance').getByText(/stored/i).waitFor();
+    await page.getByRole('tab',{name:'Workflows',exact:true}).click();
+    await card.getByText('Skill identity: unknown',{exact:true}).waitFor();
+    assert.ok(!(await card.innerText()).includes(pin),'instance switch must not reuse pin');
+    data.instance={key:'test-store',unit:'proctor-supervisor.service',status:'running'};
+    await page.getByRole('button',{name:'Refresh console'}).click();
+    await page.locator('.pc-instance').getByText(/running/i).waitFor();
+    await page.getByRole('tab',{name:'Workflows',exact:true}).click();
+    await card.getByText('Skill identity: match',{exact:true}).waitFor();
+    await page.locator('summary').filter({hasText:'Explore locally'}).click();
+    await page.getByRole('button',{name:'Local demo',exact:true}).click();
+    await page.getByText('Synthetic demo · not live').waitFor();
+    const demoWorkflowReads=workflowReads;
+    assert.ok(!(await page.locator('body').innerText()).includes(pin),'demo must not reveal connected pin');
+    await page.waitForTimeout(250);
+    assert.equal(workflowReads,demoWorkflowReads,'demo must not query workflows');
+    workflowGate=new Promise(resolve=>{releaseWorkflow=resolve});
+    consoleGate=new Promise(resolve=>{releaseConsole=resolve});
+    await page.getByRole('button',{name:'Connected experience',exact:true}).click();
+    assert.ok(!(await page.locator('body').innerText()).includes(pin),'unverified return must not reveal pin');
+    releaseConsole(); consoleGate=null;
+    await page.getByRole('tab',{name:'Workflows',exact:true}).click();
+    for(let i=0;i<40 && workflowReads===demoWorkflowReads;i++) await page.waitForTimeout(25);
+    assert.ok(workflowReads>demoWorkflowReads,'return must freshly query workflows');
+    assert.ok(!(await page.locator('body').innerText()).includes(pin),'pending workflow read must not show previous pin');
+    releaseWorkflow(); workflowGate=null;
+
+    await card.getByText('Skill identity: match',{exact:true}).waitFor();
+    await setIdentity(makeIdentity(pin,{version:'1.2.3',manifest_sha256:other},'drift',{build:'mismatch',ship:'not_submitted'}));
+    await card.getByText('Skill identity: drift',{exact:true}).waitFor();
+    await card.getByText('Node pin metadata: mismatch',{exact:true}).waitFor();
+    await setIdentity(makeIdentity(pin,{version:'1.2.3',manifest_sha256:pin},'match',{build:'match',ship:'match'}));
+    await card.getByText('Skill identity: unknown',{exact:true}).waitFor();
+    assert.equal(await card.getByText('Node pin metadata: unknown',{exact:true}).count(),2);
+    await setIdentity(makeIdentity(pin,null,'unverifiable',{build:'unverifiable',ship:'not_submitted'}));
+    await card.getByText('Skill identity: unavailable',{exact:true}).waitFor();
+    await card.getByText('Node pin metadata: unavailable',{exact:true}).waitFor();
+    await setIdentity(makeIdentity(null,null,'unpinned',{build:'not_applicable',ship:'not_applicable'}));
+    await card.getByText('Skill identity: unpinned',{exact:true}).waitFor();
+    assert.equal(await card.getByText('Node pin metadata: not applicable',{exact:true}).count(),2);
+    await setIdentity(makeIdentity(pin,{version:'1.2.3\n',manifest_sha256:pin},'match',{build:'match',ship:'not_submitted'}));
+    await card.getByText('Skill identity: unknown',{exact:true}).waitFor();
+    assert.equal(await card.getByText('Node pin metadata: unknown',{exact:true}).count(),2);
+    await setIdentity(makeIdentity(pin,{version:'1.2.3',manifest_sha256:other},'match',{build:'match',ship:'not_submitted'}));
+    await card.getByText('Skill identity: unknown',{exact:true}).waitFor();
+    assert.equal(await card.getByText('Node pin metadata: unknown',{exact:true}).count(),2);
+    await setIdentity(makeIdentity(pin,{version:secret,manifest_sha256:pin},'match',{build:secret,ship:'not_submitted'}));
+    await card.getByText('Skill identity: unknown',{exact:true}).waitFor();
+    assert.ok(!(await card.innerText()).includes(secret));
     await page.setViewportSize({width:390,height:844});
     assert.ok(await page.locator('.pc-content').evaluate(el=>el.scrollWidth<=el.clientWidth+1));
     await page.setViewportSize({width:930,height:790});

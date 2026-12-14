@@ -62,7 +62,7 @@ function LocalSnapshot({mode}) {
 export default {
   id: ID,
   name: "Proctor",
-  version: "1.5.0",
+  version: "1.5.1",
   register(ctx) {
     ctx.register({
       id: "page",
