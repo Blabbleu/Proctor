@@ -15,6 +15,42 @@ function Page({ ctx }) {
       : h(LocalSnapshot, {key:JSON.stringify([connection,profile,mode]), mode}));
 }
 
+// JSON.parse alone silently accepts duplicate keys. Scan the already-valid JSON
+// as a flat object, decoding each key before checking for duplicates. File size
+// is capped before this runs; nested values are never part of the receipt schema.
+function parseReceipt(text) {
+  const value = JSON.parse(text), keys = new Set();
+  let i = 0;
+  const whitespace = () => { while (/[\x20\t\r\n]/.test(text[i] || '\0')) i++; };
+  const string = () => {
+    if (text[i] !== '"') throw Error('Invalid receipt');
+    const start = i++;
+    while (i < text.length) {
+      if (text[i] === '\\') { i += 2; continue; }
+      if (text[i++] === '"') return text.slice(start, i);
+    }
+    throw Error('Invalid receipt');
+  };
+  whitespace();
+  if (text[i++] !== '{') throw Error('Invalid receipt');
+  whitespace();
+  while (text[i] !== '}') {
+    const key = JSON.parse(string());
+    if (keys.has(key)) throw Error('Duplicate receipt key');
+    keys.add(key); whitespace();
+    if (text[i++] !== ':') throw Error('Invalid receipt');
+    whitespace();
+    if (text[i] === '"') string();
+    else {
+      if (text[i] === '{' || text[i] === '[') throw Error('Invalid receipt');
+      while (i < text.length && text[i] !== ',' && text[i] !== '}') i++;
+    }
+    whitespace();
+    if (text[i] === ',') { i++; whitespace(); }
+    else if (text[i] !== '}') throw Error('Invalid receipt');
+  }
+  return value;
+}
 // A receipt is an inert, exact first-run snapshot, not a general API dump.
 function receiptSnapshot(value) {
   const exact = (v, keys) => v !== null && typeof v === 'object' && !Array.isArray(v) &&
@@ -38,7 +74,7 @@ function LocalSnapshot({mode}) {
     if (!file) return;
     try {
       if (file.size > 65536) throw Error('Too large');
-      const value = receiptSnapshot(JSON.parse(await file.text()));
+      const value = receiptSnapshot(parseReceipt(await file.text()));
       if (current === generation.current) setReceipt(value);
     } catch (_) { if (current === generation.current) setInvalid(true); }
   };
