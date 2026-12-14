@@ -109,8 +109,17 @@ def verify_untouched_job(conn, job):
             or row[9] != 0 or row[10] != 0 or row[16] != '' or row[17] != ''):
         raise PairQuotaError('job is not an untouched queued Codex job')
     _clean_metadata(row[24])
-    for table in ('attempts', 'tokens', 'checks', 'requests', 'usage'):
+    for table in ('attempts', 'tokens', 'checks', 'requests', 'usage', 'gateway_blocks', 'outbox'):
         if conn.execute('SELECT 1 FROM ' + table + ' WHERE job_id=? LIMIT 1', (job,)).fetchone():
+            raise PairQuotaError('job has prior activity')
+    events = conn.execute('SELECT kind,msg,data FROM events WHERE job_id=? LIMIT 2', (job,)).fetchall()
+    if events:
+        kind, msg, data = events[0]
+        prefix, suffix = 'submitted by ', ' via cli'
+        if (len(events) != 1 or kind != 'submit' or not isinstance(msg, str)
+                or not msg.startswith(prefix) or not msg.endswith(suffix)
+                or len(msg) <= len(prefix) + len(suffix)
+                or data != json.dumps({'harness': 'codex', 'model': 'gpt-6.1-terra'})):
             raise PairQuotaError('job has prior activity')
     return row
 
@@ -135,8 +144,8 @@ def _reserve(conn, run_id, binding, jobs, settings, now):
         for key in ('input', 'output', 'cache_read', 'cache_write'):
             _number(price[key], positive=True)
         q = conn.execute('SELECT ts,util_5h,util_7d,status,overage_status,source FROM quota WHERE id=2').fetchone()
-        if not q or not isinstance(q[5], str) or not q[5].strip():
-            raise PairQuotaError('missing OpenAI quota reading')
+        if not q or q[5] not in ('synthetic', 'gateway'):
+            raise PairQuotaError('missing or unsupported OpenAI quota source')
         qt = _number(q[0], positive=True)
         q5, q7 = (_number(q[i]) for i in (1, 2))
         if timestamp < qt or Fraction(timestamp) - Fraction(qt) > 600 or q5 >= max5 or q7 >= max7:

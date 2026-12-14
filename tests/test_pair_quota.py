@@ -283,6 +283,100 @@ class PairQuotaTests(unittest.TestCase):
             self.reserve()
         self.c.rollback()
 
+    def test_quota_provenance_and_completeness_initial_and_replay(self):
+        from proctor import broker
+        from types import SimpleNamespace
+        self.c.execute('BEGIN IMMEDIATE'); self.reserve(); self.c.commit()
+        for replay in (False, True):
+            for source, u5, u7 in [('gateway', None, .2), ('gateway', .1, None),
+                                   ('synthetic', None, 0), ('synthetic', 0, None),
+                                   ('hermes usage', 0, .2), ('derived', .1, .2),
+                                   ('unknown', .1, .2), ('Gateway', .1, .2),
+                                   (' gateway', .1, .2), ('', .1, .2), (None, .1, .2)]:
+                with self.subTest(replay=replay, source=source, u5=u5, u7=u7):
+                    self.c.execute('BEGIN IMMEDIATE')
+                    try:
+                        if not replay: self.c.execute('DELETE FROM pair_quota_reservations')
+                        self.c.execute('UPDATE quota SET source=?,util_5h=?,util_7d=?', (source,u5,u7))
+                        with self.assertRaises(self.pq.PairQuotaError): self.reserve()
+                        self.assertEqual(self.c.execute('SELECT count(*) FROM pair_quota_reservations').fetchone()[0], int(replay))
+                    finally: self.c.rollback()
+        for headers in [[('x-codex-primary-used-percent', '0')],
+                        [('x-codex-secondary-used-percent', '0')]]:
+            with mock.patch.object(broker, 'now', return_value=NOW):
+                broker.record_quota(self.c, headers, provider='openai-codex')
+            self.c.execute('BEGIN IMMEDIATE')
+            with self.assertRaises(self.pq.PairQuotaError): self.reserve()
+            self.c.rollback()
+        for windows in [[{'label':'session', 'used_percent':0}], [{'label':'weekly', 'used_percent':0}]]:
+            with mock.patch.object(broker.subprocess, 'run', return_value=SimpleNamespace(stdout=json.dumps({'windows':windows}))), mock.patch.object(broker, 'now', return_value=NOW):
+                broker.handle_quota(self.c, None, {'provider':'openai-codex'})
+            row = self.c.execute('SELECT util_5h,util_7d,source FROM quota WHERE id=2').fetchone()
+            self.assertEqual(tuple(row), (0, 0, 'hermes usage'))
+            self.c.execute('BEGIN IMMEDIATE')
+            with self.assertRaises(self.pq.PairQuotaError): self.reserve()
+            self.c.rollback()
+
+    def test_linked_activity_initial_and_replay(self):
+        self.c.execute('BEGIN IMMEDIATE'); self.reserve(); self.c.commit()
+        cases = ["INSERT INTO gateway_blocks(job_id,ts,kind,reason) VALUES ('j1',1,'quota','x')",
+                 "INSERT INTO outbox(job_id,created_at,body) VALUES ('j1',1,'x')",
+                 "INSERT INTO events(job_id,ts,kind,msg) VALUES ('j1',1,'start','x')",
+                 "INSERT INTO events(job_id,ts,kind,msg,data) VALUES ('j1',1,'submit','submitted by x via cli','{}')"]
+        for replay in (False, True):
+            for query in cases:
+                with self.subTest(replay=replay, query=query):
+                    self.c.execute('BEGIN IMMEDIATE')
+                    try:
+                        if not replay: self.c.execute('DELETE FROM pair_quota_reservations')
+                        self.c.execute(query)
+                        with self.assertRaises(self.pq.PairQuotaError): self.reserve()
+                        self.assertEqual(self.c.execute('SELECT count(*) FROM pair_quota_reservations').fetchone()[0], int(replay))
+                    finally: self.c.rollback()
+
+    def test_unrelated_and_second_job_activity(self):
+        self.c.execute('BEGIN IMMEDIATE')
+        try:
+            self.c.execute("INSERT INTO gateway_blocks(job_id,ts,kind,reason) VALUES ('other',1,'quota','x')")
+            self.c.execute("INSERT INTO outbox(job_id,created_at,body) VALUES ('other',1,'x')")
+            self.c.execute("INSERT INTO events(job_id,ts,kind,msg) VALUES ('other',1,'start','x')")
+            self.reserve()
+            for table, statement in [('gateway_blocks', "INSERT INTO gateway_blocks(job_id,ts,kind,reason) VALUES ('j2',1,'quota','x')"),
+                                     ('outbox', "INSERT INTO outbox(job_id,created_at,body) VALUES ('j2',1,'x')"),
+                                     ('events', "INSERT INTO events(job_id,ts,kind,msg) VALUES ('j2',1,'start','x')")]:
+                with self.subTest(second_job=table):
+                    self.c.execute('SAVEPOINT dirty'); self.c.execute(statement)
+                    with self.assertRaises(self.pq.PairQuotaError): self.reserve()
+                    self.c.execute('ROLLBACK TO dirty'); self.c.execute('RELEASE dirty')
+        finally: self.c.rollback()
+
+    def test_actual_cmd_submit_event_and_event_shape(self):
+        from proctor import commands
+        from types import SimpleNamespace
+        args = SimpleNamespace(project='example', role=None, model='gpt-6.1-terra', harness='codex',
+                               mock='good', accept=['A concrete acceptance'], goal='A sufficiently long fixture goal',
+                               title='fixture', key=None, quiet=True, retry_of=None, json=True)
+        with mock.patch.object(commands, 'load_settings', return_value=self.settings), mock.patch.object(commands, 'new_job_id', return_value='real-submit'), mock.patch.object(commands, 'out'):
+            commands.cmd_submit(args, self.c)
+        event = self.c.execute("SELECT kind,msg,data FROM events WHERE job_id='real-submit'").fetchone()
+        self.assertEqual(event['kind'], 'submit')
+        self.assertEqual(json.loads(event['data']), {'harness':'codex', 'model':'gpt-6.1-terra'})
+        self.c.execute('BEGIN IMMEDIATE')
+        first = self.reserve(('real-submit','j2'))
+        self.assertEqual(first, self.reserve(('real-submit','j2')))
+        for replay in (False, True):
+            for mutation in ["UPDATE events SET kind='start' WHERE job_id='real-submit'",
+                             "UPDATE events SET msg='submitted' WHERE job_id='real-submit'",
+                             "UPDATE events SET data='{}' WHERE job_id='real-submit'",
+                             "INSERT INTO events(job_id,ts,kind,msg,data) SELECT job_id,ts,kind,msg,data FROM events WHERE job_id='real-submit'"]:
+                with self.subTest(replay=replay, mutation=mutation):
+                    self.c.execute('SAVEPOINT dirty')
+                    if not replay: self.c.execute('DELETE FROM pair_quota_reservations')
+                    self.c.execute(mutation)
+                    with self.assertRaises(self.pq.PairQuotaError): self.reserve(('real-submit','j2'))
+                    self.c.execute('ROLLBACK TO dirty'); self.c.execute('RELEASE dirty')
+        self.c.rollback()
+
     def test_untouched_and_model_approval_required(self):
         self.c.execute("UPDATE jobs SET cancel_requested=1 WHERE id='j1'")
         self.c.execute('BEGIN IMMEDIATE')

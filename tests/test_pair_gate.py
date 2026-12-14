@@ -59,6 +59,28 @@ class PairGateTests(unittest.TestCase):
             self.assertEqual(first['run_id'], 'run-1')
             self.conn.commit()
 
+    def test_provenance_and_linked_activity_at_gate_initial_and_replay(self):
+        with self.store.locked() as state:
+            state['submitted'] = list(self.submitted)
+            self.conn.execute('BEGIN IMMEDIATE'); self.gate(state); self.conn.commit()
+            mutations = ["UPDATE quota SET source='hermes usage',util_5h=0,util_7d=0",
+                         "UPDATE quota SET source='unknown'",
+                         "UPDATE quota SET util_7d=NULL",
+                         "INSERT INTO gateway_blocks(job_id,ts,kind,reason) VALUES ('j0',1,'quota','x')",
+                         "INSERT INTO outbox(job_id,created_at,body) VALUES ('j0',1,'x')",
+                         "INSERT INTO events(job_id,ts,kind,msg) VALUES ('j0',1,'start','x')"]
+            for replay in (False, True):
+                for mutation in mutations:
+                    with self.subTest(replay=replay, mutation=mutation):
+                        self.conn.execute('BEGIN IMMEDIATE')
+                        try:
+                            if not replay: self.conn.execute('DELETE FROM pair_quota_reservations')
+                            self.conn.execute(mutation)
+                            with self.assertRaises(ValueError): self.gate(state)
+                            self.assertTrue(self.conn.in_transaction)
+                            self.assertEqual(self.conn.execute('SELECT count(*) FROM pair_quota_reservations').fetchone()[0], int(replay))
+                        finally: self.conn.rollback()
+
     def test_approval_precedes_quota_and_uses_verified_settings(self):
         with self.store.locked() as state:
             state['submitted'] = list(self.submitted)
