@@ -3,6 +3,7 @@ import copy
 import sqlite3
 import tempfile
 import unittest
+from decimal import ROUND_DOWN, localcontext
 from pathlib import Path
 from unittest import mock
 
@@ -42,6 +43,58 @@ class PairQuotaTests(unittest.TestCase):
 
     def reserve(self, jobs=('j1','j2'), run='run-1', binding=BINDING):
         return self.pq.reserve_pair(self.c, run_id=run, binding_sha256=binding, jobs=jobs, settings=self.settings, now=NOW)
+
+    def test_tiny_usage_over_exact_cap_denied_initial_and_replay(self):
+        import time
+        self.settings['budget']['per_day_usd'] = 10
+        day = time.strftime('%Y-%m-%d', time.localtime(NOW))
+        for precision in (28, 2):
+            for replay in (False, True):
+                with self.subTest(precision=precision, replay=replay), localcontext() as ctx:
+                    ctx.prec = precision
+                    ctx.rounding = ROUND_DOWN
+                    self.c.execute('BEGIN IMMEDIATE')
+                    try:
+                        if replay: self.reserve()
+                        self.c.execute("INSERT INTO usage(job_id,attempt_id,ts,day,cost_usd) VALUES ('other','a',?,?,?)", (NOW, day, 1e-30))
+                        with self.assertRaises(self.pq.PairQuotaError): self.reserve()
+                        table = self.c.execute("SELECT 1 FROM sqlite_master WHERE name='pair_quota_reservations'").fetchone()
+                        if replay:
+                            self.assertEqual(self.c.execute('SELECT count(*) FROM pair_quota_reservations').fetchone()[0], 1)
+                        else:
+                            self.assertFalse(table)
+                    finally:
+                        self.c.rollback()
+
+    def test_tiny_stored_reservation_exceeds_cap_on_replay(self):
+        self.settings['budget']['per_day_usd'] = 10
+        for precision in (28, 2):
+            with self.subTest(precision=precision), localcontext() as ctx:
+                ctx.prec = precision
+                ctx.rounding = ROUND_DOWN
+                self.c.execute('BEGIN IMMEDIATE')
+                try:
+                    self.reserve()
+                    self.c.execute('INSERT INTO pair_quota_reservations VALUES (?,?,?,?,?,?)', ('run-2','b'*64,'j3','j4','1e-30',NOW))
+                    with self.assertRaises(self.pq.PairQuotaError): self.reserve()
+                    self.assertEqual(self.c.execute('SELECT count(*) FROM pair_quota_reservations').fetchone()[0], 2)
+                    self.assertEqual(ctx.prec, precision)
+                    self.assertEqual(ctx.rounding, ROUND_DOWN)
+                finally:
+                    self.c.rollback()
+
+    def test_extreme_stored_amounts_fail_closed(self):
+        self.c.execute('BEGIN IMMEDIATE')
+        self.reserve()
+        for amount in ('1e999999', '1e-999999', '1e101', '1e-101'):
+            with self.subTest(amount=amount):
+                self.c.execute('SAVEPOINT altered')
+                try:
+                    self.c.execute('INSERT INTO pair_quota_reservations VALUES (?,?,?,?,?,?)', ('run-2','b'*64,'j3','j4',amount,NOW))
+                    with self.assertRaises(self.pq.PairQuotaError): self.reserve()
+                finally:
+                    self.c.execute('ROLLBACK TO altered'); self.c.execute('RELEASE altered')
+        self.c.rollback()
 
     def test_durable_reservation_replay_and_conflict(self):
         self.c.execute('BEGIN IMMEDIATE')

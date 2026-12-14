@@ -1,4 +1,5 @@
 import copy
+import hashlib
 import json
 import shutil
 import sqlite3
@@ -50,6 +51,66 @@ class PairAuthorityTests(unittest.TestCase):
     def authority(self):
         from proctor.pair_authority import PairAuthority
         return PairAuthority(self.definition, 'example', self.base, ('left','right'), run_id='run-1', nonce='nonce-1', issued_at=100, expires_at=200)
+
+    def overlapping_prices(self):
+        settings = self.etc / 'settings.toml'
+        broad = '"gpt-*" = { input = 1, output = 1, cache_read = 1, cache_write = 1 }'
+        narrow = '"gpt-6.*" = { input = 2, output = 2, cache_read = 2, cache_write = 2 }'
+        original = settings.read_text()
+        for old in ('"gpt-6.1-terra" = { input = 1, output = 1 }',
+                    '"gpt-6.1-terra" = { input = 1, output = 1, cache_read = 1, cache_write = 1 }'):
+            original = original.replace(old, broad + '\n' + narrow)
+        swapped = original.replace(broad + '\n' + narrow, narrow + '\n' + broad)
+        self.assertNotEqual(original, swapped)
+        settings.write_text(original)
+        return settings, original, swapped
+
+    def test_overlapping_price_order_binds_existing_and_rebuilt_authority(self):
+        from proctor.pair_authority import _canonical
+        settings, original, swapped = self.overlapping_prices()
+        before = common.load_settings()
+        authority = self.authority()
+        pin = authority.proposal_digest()
+        settings.write_text(swapped)
+        after = common.load_settings()
+        self.assertEqual(_canonical(before), _canonical(after))
+        self.assertNotEqual(common.price_for(before, 'gpt-6.1-terra'), common.price_for(after, 'gpt-6.1-terra'))
+        rebuilt = self.authority()
+        self.assertNotEqual(pin, rebuilt.proposal_digest())
+        with self.subTest(which='existing'), self.assertRaises(ValueError):
+            authority.verify_prequeue(self.conn, now=150, approved_binding_sha256=pin)
+        with self.subTest(which='rebuilt'), self.assertRaises(ValueError):
+            rebuilt.verify_prequeue(self.conn, now=150, approved_binding_sha256=pin)
+        settings.write_text(original)
+        self.assertEqual(authority.verify_prequeue(self.conn, now=150, approved_binding_sha256=pin), pin)
+        self.assertEqual(self.authority().verify_prequeue(self.conn, now=150, approved_binding_sha256=pin), pin)
+
+    def test_version_two_approval_is_invalidated(self):
+        from proctor.pair_authority import _canonical
+        authority = self.authority()
+        document = json.loads(authority._binding_document)
+        self.assertEqual(document['version'], 3)
+        document['version'] = 2
+        document['settings'] = document['settings']['values']
+        old_pin = hashlib.sha256(_canonical(document).encode()).hexdigest()
+        self.assertNotEqual(old_pin, authority.proposal_digest())
+        with self.assertRaises(ValueError):
+            authority.verify_prequeue(self.conn, now=150, approved_binding_sha256=old_pin)
+        with self.assertRaises(ValueError):
+            self.authority().verify_prequeue(self.conn, now=150, approved_binding_sha256=old_pin)
+
+    def test_price_reordering_during_snapshot_rejected(self):
+        settings, original, swapped = self.overlapping_prices()
+        load_project = common.load_project
+        def load_then_reorder(project_id):
+            project = load_project(project_id)
+            settings.write_text(swapped)
+            return project
+        try:
+            with mock.patch.object(common, 'load_project', side_effect=load_then_reorder):
+                with self.assertRaises(ValueError): self.authority()
+        finally:
+            settings.write_text(original)
 
     def test_prequeue_is_deterministic_and_rejects_drift(self):
         authority = self.authority()

@@ -123,6 +123,30 @@ class PairGateTests(unittest.TestCase):
                         settings.write_bytes(original_settings)
                         self.conn.rollback()
 
+    def test_price_rule_order_drift_after_reserve_rolls_back(self):
+        settings, original, swapped = self.fixture.overlapping_prices()
+        self.authority = self.fixture.authority()
+        self.pin = self.authority.proposal_digest()
+        original_reserve = pair_quota.reserve_pair
+        self.conn.execute('CREATE TABLE caller_marker (value TEXT)')
+        with self.store.locked() as state:
+            state['submitted'] = list(self.submitted)
+            self.conn.execute('BEGIN IMMEDIATE')
+            self.conn.execute("INSERT INTO caller_marker VALUES ('keep')")
+            def reserve_then_reorder(*args, **kwargs):
+                result = original_reserve(*args, **kwargs)
+                settings.write_text(swapped)
+                return result
+            try:
+                with mock.patch.object(pair_quota, 'reserve_pair', side_effect=reserve_then_reorder):
+                    with self.assertRaises(ValueError): self.gate(state)
+                self.assertTrue(self.conn.in_transaction)
+                self.assertEqual(self.conn.execute('SELECT count(*) FROM caller_marker').fetchone()[0], 1)
+                self.assertFalse(self.conn.execute("SELECT 1 FROM sqlite_master WHERE name='pair_quota_reservations'").fetchone())
+            finally:
+                settings.write_text(original)
+                self.conn.rollback()
+
     def test_unapproved_run_id_mutation_fails(self):
         with self.store.locked() as state:
             state['submitted'] = list(self.submitted)
@@ -239,7 +263,7 @@ class PairGateTests(unittest.TestCase):
             authority._verify_environment(150, self.pin)
 
     def test_coordinated_brief_or_settings_pin_drift_rejected(self):
-        from proctor.pair_authority import _canonical
+        from proctor.pair_authority import _canonical, _settings_binding
         authority = self.authority
         brief = self.fixture.etc / 'projects/example/orchestrator.md'
         original = brief.read_bytes()
@@ -257,13 +281,29 @@ class PairGateTests(unittest.TestCase):
         old_pin = authority._settings_pin
         try:
             settings.write_bytes(original + b'\n[other_fixture]\nvalue=1\n')
-            authority._settings_pin = _canonical(common.load_settings())
+            authority._settings_pin = _canonical(_settings_binding(common.load_settings()))
             with self.assertRaisesRegex(ValueError, 'live approval binding mismatch'):
                 authority._verify_environment(150, self.pin)
         finally:
             settings.write_bytes(original)
             authority._settings_pin = old_pin
         self.assertEqual(authority._verify_environment(150, self.pin)[0]['id'], 'example')
+
+    def test_coordinated_price_order_and_cached_pin_drift_rejected(self):
+        from proctor.pair_authority import _canonical, _settings_binding
+        settings, original, swapped = self.fixture.overlapping_prices()
+        authority = self.fixture.authority()
+        pin = authority.proposal_digest()
+        old_pin = authority._settings_pin
+        try:
+            settings.write_text(swapped)
+            authority._settings_pin = _canonical(_settings_binding(common.load_settings()))
+            with self.assertRaisesRegex(ValueError, 'live approval binding mismatch'):
+                authority._verify_environment(150, pin)
+        finally:
+            settings.write_text(original)
+            authority._settings_pin = old_pin
+        self.assertEqual(authority._verify_environment(150, pin)[0]['id'], 'example')
 
     def test_real_receipt_timestamp_order_and_research_lane(self):
         # Synthetic evidence follows the real workflow's hold-before-job and

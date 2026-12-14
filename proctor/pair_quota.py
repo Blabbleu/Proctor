@@ -9,6 +9,7 @@ import re
 import sqlite3
 import time
 from decimal import Decimal, InvalidOperation
+from fractions import Fraction
 
 from . import common, disk_capacity
 
@@ -17,13 +18,21 @@ class PairQuotaError(ValueError):
     """The pair cannot be safely reserved."""
 
 
+def _bounded_decimal(n, *, positive=False):
+    # Bound both scale and coefficient before converting to exact rationals.
+    # This also rejects hostile stored exponents without allocating huge ints.
+    if (not n.is_finite() or n < 0 or (positive and n <= 0)
+            or len(n.as_tuple().digits) > 64
+            or (n and not -100 <= n.adjusted() <= 100)
+            or not -164 <= n.as_tuple().exponent <= 100):
+        raise PairQuotaError('invalid numeric value')
+    return n
+
+
 def _number(value, *, positive=False):
     if type(value) not in (int, float) or not math.isfinite(value):
         raise PairQuotaError('invalid numeric value')
-    n = Decimal(str(value))
-    if n < 0 or (positive and n <= 0):
-        raise PairQuotaError('invalid numeric value')
-    return n
+    return _bounded_decimal(Decimal(str(value)), positive=positive)
 
 
 def reserve_pair(conn, *, run_id, binding_sha256, jobs, settings, now):
@@ -90,7 +99,7 @@ def _reserve(conn, run_id, binding, jobs, settings, now):
             raise PairQuotaError('missing OpenAI quota reading')
         qt = _number(q[0], positive=True)
         q5, q7 = (_number(q[i]) for i in (1, 2))
-        if timestamp < qt or timestamp - qt > 600 or q5 >= max5 or q7 >= max7:
+        if timestamp < qt or Fraction(timestamp) - Fraction(qt) > 600 or q5 >= max5 or q7 >= max7:
             raise PairQuotaError('stale or over-limit quota reading')
         if q[3] not in (None, 'allowed', 'allowed_warning') or q[4] not in (None, 'credits=false'):
             raise PairQuotaError('quota status blocks')
@@ -111,7 +120,7 @@ def _reserve(conn, run_id, binding, jobs, settings, now):
         conn.execute('CREATE TABLE IF NOT EXISTS pair_quota_reservations (run_id TEXT PRIMARY KEY, binding_sha256 TEXT NOT NULL, job1 TEXT NOT NULL, job2 TEXT NOT NULL, task_usd TEXT NOT NULL, created_at REAL NOT NULL)')
         rows = conn.execute('SELECT run_id,binding_sha256,job1,job2,task_usd,created_at FROM pair_quota_reservations').fetchall()
         seen_runs, seen_bindings, seen_jobs = set(), set(), set()
-        reserved, replay = Decimal(0), None
+        reserved, replay = Fraction(0), None
         for r in rows:
             rid, rbinding, job1, job2, amount, created = r
             pair = (job1, job2)
@@ -119,13 +128,13 @@ def _reserve(conn, run_id, binding, jobs, settings, now):
                 raise PairQuotaError('invalid or duplicate reservation identity')
             if not isinstance(amount, str) or len(amount) > 128:
                 raise PairQuotaError('invalid reservation amount')
-            value = Decimal(amount)
-            if not value.is_finite() or value <= 0 or _number(created, positive=True) > timestamp:
+            value = _bounded_decimal(Decimal(amount), positive=True)
+            if _number(created, positive=True) > timestamp:
                 raise PairQuotaError('invalid reservation amount or timestamp')
             seen_runs.add(rid)
             seen_bindings.add(rbinding)
             seen_jobs.update(pair)
-            reserved += value * 2
+            reserved += Fraction(value) * 2
             if rid == run_id:
                 if (rbinding, *pair) != (binding, *jobs) or value != task:
                     raise PairQuotaError('conflicting replay')
@@ -134,18 +143,18 @@ def _reserve(conn, run_id, binding, jobs, settings, now):
                 raise PairQuotaError('conflicting reservation')
         day = time.strftime('%Y-%m-%d', time.localtime(float(timestamp)))
         usage = conn.execute('SELECT day,cost_usd,reserved_usd FROM usage').fetchall()
-        daily = monthly = Decimal(0)
+        daily = monthly = Fraction(0)
         for date, cost, hold in usage:
             if (not isinstance(date, str) or not re.fullmatch(r'\d{4}-\d{2}-\d{2}', date)
                     or datetime.date.fromisoformat(date).isoformat() != date or date > day):
                 raise PairQuotaError('invalid or future usage date')
-            amount = _number(cost) + _number(hold)
+            amount = Fraction(_number(cost)) + Fraction(_number(hold))
             if date == day:
                 daily += amount
             if date[:7] == day[:7]:
                 monthly += amount
-        proposed = Decimal(0) if replay is not None else task * 2
-        if daily + reserved + proposed > daycap or monthly + reserved + proposed > monthcap:
+        proposed = Fraction(0) if replay is not None else Fraction(task) * 2
+        if daily + reserved + proposed > Fraction(daycap) or monthly + reserved + proposed > Fraction(monthcap):
             raise PairQuotaError('insufficient shared budget')
         if replay is not None:
             return {'run_id': run_id, 'binding_sha256': binding, 'jobs': jobs, 'task_usd': replay[4], 'created_at': replay[5]}

@@ -18,6 +18,15 @@ def _canonical(value):
     return json.dumps(value, sort_keys=True, separators=(',', ':'), ensure_ascii=True, allow_nan=False)
 
 
+def _settings_binding(settings):
+    # price_for uses exact-key precedence then insertion-order glob matching.
+    # Canonical JSON sorts object keys, so bind that order as a separate list.
+    prices = settings.get('prices', {})
+    if not isinstance(prices, dict):
+        raise ValueError('invalid prices')
+    return {'values': settings, 'price_rule_order': list(prices)}
+
+
 def _brief_bytes(path):
     # Open every path component without following links, and bound the final read.
     parts = os.path.abspath(path).split('/')[1:]
@@ -79,11 +88,11 @@ class PairAuthority:
         self._source = _source_identity(p['source']['path'])
         self._definition_pin = _canonical(self._definition)
         self._project_pin = _canonical(p)
-        self._settings_pin = _canonical(settings)
+        self._settings_pin = _canonical(_settings_binding(settings))
         self._briefs = self._brief_hashes(p)
         self._head(p)
-        self._binding_document = _canonical({'version': 2, 'definition': self._definition, 'project': p,
-            'settings': settings, 'source_identity': self._source, 'base': base,
+        self._binding_document = _canonical({'version': 3, 'definition': self._definition, 'project': p,
+            'settings': _settings_binding(settings), 'source_identity': self._source, 'base': base,
             'nodes': nodes, 'roles': self._roles, 'briefs': self._briefs,
             'run_id': run_id, 'nonce': nonce, 'issued_at': issued_at, 'expires_at': expires_at})
         self._binding = hashlib.sha256(self._binding_document.encode()).hexdigest()
@@ -91,7 +100,7 @@ class PairAuthority:
     def _snapshot(self):
         settings = common.load_settings()
         project = common.load_project(self._id)
-        if _canonical(settings) != _canonical(common.load_settings()):
+        if _canonical(_settings_binding(settings)) != _canonical(_settings_binding(common.load_settings())):
             raise ValueError('settings changed during project load')
         return project, settings
 
@@ -139,8 +148,8 @@ class PairAuthority:
         p, settings = self._snapshot()
         source = _source_identity(p['source']['path'])
         briefs = self._brief_hashes(p)
-        live = _canonical({'version': 2, 'definition': self._definition, 'project': p,
-            'settings': settings, 'source_identity': source, 'base': self._base,
+        live = _canonical({'version': 3, 'definition': self._definition, 'project': p,
+            'settings': _settings_binding(settings), 'source_identity': source, 'base': self._base,
             'nodes': self._nodes, 'roles': self._roles, 'briefs': briefs,
             'run_id': self._run_id, 'nonce': self._nonce,
             'issued_at': self._issued, 'expires_at': self._expires})
@@ -149,7 +158,7 @@ class PairAuthority:
                 or live != self._binding_document or p['id'] != self._id):
             raise ValueError('live approval binding mismatch')
         if (_canonical(self._definition) != self._definition_pin or _canonical(p) != self._project_pin
-                or _canonical(settings) != self._settings_pin or source != self._source
+                or _canonical(_settings_binding(settings)) != self._settings_pin or source != self._source
                 or briefs != self._briefs):
             raise ValueError('pinned environment drift')
         workflow.validate_definition(self._definition, self._id, p['roles'])
