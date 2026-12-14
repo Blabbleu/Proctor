@@ -271,7 +271,7 @@ def recheck_skills(current, other, approved, phase):
 
 
 def plan(current, candidate, etc, state, expected, backups=Path('/var/backups'), staged=False):
-    from .ledger_contract import inspect_ledger, strict_json
+    from .ledger_contract import inspect_ledger, parse_planner_state
     snapshot = []
     result = compare(current, candidate, etc, state, expected, snapshot)
     path = ledger_path(current, state)
@@ -286,9 +286,7 @@ def plan(current, candidate, etc, state, expected, backups=Path('/var/backups'),
         if saved.exists():
             check(not saved.is_symlink() and saved.is_file() and saved.stat().st_size <= 16_000_000,
                   'invalid planner state')
-            record = strict_json(saved.read_text())
-            check(isinstance(record, dict) and isinstance(record.get('handled', {}), dict)
-                  and isinstance(record.get('submitted', []), list), 'invalid planner record')
+            record = parse_planner_state(saved.read_bytes())
             planner_states[directory.name] = record
             if 'workflow_pending' in record:
                 busy['workflow_pending'] = busy.get('workflow_pending', 0) + 1

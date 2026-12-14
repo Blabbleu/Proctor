@@ -180,6 +180,32 @@ def failure_signature(failures):
 
 
 # --------------------------------------------------------------------------- supervisor
+def _typed_policy(value):
+    """Canonical, type-tagged representation of TOML and JSON policy values."""
+    if value is None:
+        return ['null']
+    if type(value) in (bool, int, float, str):
+        return [type(value).__name__, value]
+    if type(value) in (datetime.datetime, datetime.date, datetime.time):
+        return [type(value).__name__, value.isoformat()]
+    if type(value) is list:
+        return ['list', [_typed_policy(v) for v in value]]
+    if type(value) is dict and all(type(k) is str for k in value):
+        return ['dict', [[k, _typed_policy(value[k])] for k in sorted(value)]]
+    raise TypeError('unsupported policy value')
+
+
+def _policy_digest(project, settings):
+    raw = json.dumps(_typed_policy([project, settings]), separators=(',', ':'), allow_nan=False)
+    return hashlib.sha256(raw.encode()).hexdigest()
+
+
+def _same_intent(left, right):
+    # Python considers False == 0 and True == 1. Canonical JSON does not.
+    return json.dumps(left, sort_keys=True, separators=(',', ':'), allow_nan=False) == json.dumps(
+        right, sort_keys=True, separators=(',', ':'), allow_nan=False)
+
+
 class Supervisor:
     def __init__(self):
         self.conn = db.connect()
@@ -507,6 +533,83 @@ class Supervisor:
         return dst
 
     # ---------------------------------------------------------------- detached phase containers
+    def check_intent(self, job, project, stage):
+        """Bind a never-claimed check to its exact job and effective policy."""
+        return {"job": job["id"], "project": job["project"], "state": job["state"],
+                "next_seq": job["attempt_seq"] + 1, "previous": job["current_attempt"],
+                "stage": stage, "base": job["base_commit"], "candidate": job["candidate_commit"],
+                "round": job["round"], "image": job["image"], "deadline": job["deadline"],
+                "role": db.meta(job).get("role"), "data": db.meta(job).get("data"),
+                "policy": _policy_digest(project, self.settings)}
+
+    def check_preclaim_proof(self, job, project, stage):
+        if (stage not in ("baseline", f"validate-r{job['round']}")
+                or job['state'] != ('preparing' if stage == 'baseline' else 'validating')
+                or not job['deadline'] or not job['image'] or not job['base_commit']
+                or (stage != 'baseline' and not job['candidate_commit'])
+                or job['cancel_requested'] or job['phase_container'] is not None
+                or db.meta(job).get('finish_pending')):
+            return False
+        rows = self.conn.execute(
+            "SELECT id,seq,ended_at,status FROM attempts WHERE job_id=? ORDER BY seq", (job['id'],)).fetchall()
+        if (len(rows) != job['attempt_seq'] or
+                any(row['seq'] != i or row['ended_at'] is None or row['status'] not in ('ok', 'exit', 'oom', 'timeout', 'infra_exit', 'aborted', 'not_started', 'launch_discarded')
+                    for i, row in enumerate(rows, 1))):
+            return False
+        if any(row['id'] != f"{job['id']}-a{row['seq']}" for row in rows):
+            return False
+        # A create claim without its pinned ID is only resolved by explicit
+        # not-started retirement. A retirement fence has its own receipt.
+        unresolved = self.conn.execute(
+            "SELECT 1 FROM detached_launches d JOIN attempts a ON a.id=d.attempt_id "
+            "WHERE a.job_id=? AND ((d.container_id IS NULL AND a.status!='not_started') "
+            "OR (d.retiring!=0 AND a.status!='launch_discarded')) LIMIT 1", (job['id'],)).fetchone()
+        if unresolved:
+            return False
+        if rows and job['current_attempt'] != rows[-1]['id']:
+            return False
+        if not rows and job['current_attempt'] is not None:
+            return False
+        return True
+
+    def pending_check_valid(self, job, project, stage, *, ignore_policy=False):
+        try:
+            intent = db.meta(job).get('prelaunch_check')
+            expected = self.check_intent(job, project, stage)
+            if ignore_policy:
+                policy = intent.get('policy') if isinstance(intent, dict) else None
+                if not isinstance(policy, str) or not re.fullmatch(r'[0-9a-f]{64}', policy):
+                    return False
+                expected['policy'] = policy
+            return (job['step'] == 'await_' + stage.split('-')[0]
+                    and self.check_preclaim_proof(job, project, stage)
+                    and _same_intent(intent, expected))
+        except (TypeError, ValueError, KeyError):
+            return False
+
+    def prepare_check_intent(self, job, project, stage):
+        self.conn.execute('BEGIN IMMEDIATE')
+        try:
+            current = db.job(self.conn, job['id'])
+            if current['cancel_requested']:
+                self.conn.execute('ROLLBACK')
+                return None
+            if (any(current[k] != job[k] for k in ('state', 'step', 'project', 'attempt_seq', 'current_attempt',
+                    'round', 'base_commit', 'candidate_commit', 'image', 'deadline', 'meta'))
+                    or not self.check_preclaim_proof(current, project, stage)
+                    or db.meta(current).get('prelaunch_check') is not None
+                    or now() >= current['deadline']):
+                raise RuntimeError('check prelaunch identity or deadline unverified')
+            meta = db.meta(current)
+            meta['prelaunch_check'] = self.check_intent(current, project, stage)
+            self.upd(current['id'], step='await_' + stage.split('-')[0], meta=json.dumps(meta))
+            self.conn.execute('COMMIT')
+            return db.job(self.conn, job['id'])
+        except BaseException:
+            if self.conn.in_transaction:
+                self.conn.execute('ROLLBACK')
+            raise
+
     def launch(self, job, project, phase, mode, mounts, env, network="none", minutes=30, tmpfs_work=False, kind=None):
         jid = job["id"]
         seq = job["attempt_seq"] + 1
@@ -518,8 +621,23 @@ class Supervisor:
         args[0] = "create"
         args += ["bash", "/opt/proctor/run.sh", mode]
         deadline = min(job["deadline"] or now() + minutes * 60, now() + minutes * 60)
-        daemon_id = docker_daemon_id()
+        pending_check = job['step'] in ('await_baseline', 'await_validate') and mode == 'checks'
+        original_intent = db.meta(job).get('prelaunch_check') if pending_check else None
+        if pending_check and (not self.pending_check_valid(job, project, phase)
+                or not self.pending_check_valid(db.job(self.conn, jid), project, phase)
+                or not _same_intent(original_intent, db.meta(db.job(self.conn, jid)).get('prelaunch_check'))
+                or env.get('PROCTOR_COMMIT') != (job['base_commit'] if phase == 'baseline' else job['candidate_commit'])
+                or env.get('PROCTOR_BASE_COMMIT') != job['base_commit']):
+            return self.phase_hold(db.job(self.conn, jid), 'check prelaunch identity or policy changed')
+        try:
+            daemon_id = docker_daemon_id()
+        except subprocess.TimeoutExpired:
+            if not pending_check:
+                raise
+            return self.phase_hold(db.job(self.conn, jid), 'Docker daemon observation unavailable before check claim')
         if daemon_id is None:
+            if pending_check:
+                return self.phase_hold(db.job(self.conn, jid), 'Docker daemon observation unavailable before check claim')
             raise RuntimeError("could not identify Docker daemon before launch")
 
         # Build the entire command before opening an attempt. Commit the
@@ -534,6 +652,16 @@ class Supervisor:
             if (current["state"] not in ACTIVE or current["phase_container"] is not None
                     or current["attempt_seq"] != job["attempt_seq"] or db.meta(current).get("finish_pending")):
                 raise RuntimeError("detached launch no longer matches the current job")
+            if pending_check:
+                if (not self.pending_check_valid(current, project, phase) or now() >= current['deadline']
+                        or not _same_intent(original_intent, db.meta(current).get('prelaunch_check'))
+                        or _policy_digest(load_project(current['project']), load_settings())
+                           != original_intent['policy']):
+                    self.conn.execute('ROLLBACK')
+                    return self.phase_hold(db.job(self.conn, jid), 'check prelaunch identity, policy or deadline changed before claim')
+                meta = db.meta(current)
+                del meta['prelaunch_check']
+                self.upd(jid, step=phase.split('-')[0], meta=json.dumps(meta))
             self.new_attempt(current, kind or phase)
             self.conn.execute("UPDATE attempts SET container=? WHERE id=?", (name, aid))
             self.upd(jid, phase_container=name, phase_started_at=now(), phase_deadline=deadline, kill_reason=None)
@@ -631,13 +759,33 @@ class Supervisor:
     def launch_checks(self, job, project, stage, commit):
         if commit != (job["base_commit"] if stage == "baseline" else job["candidate_commit"]):
             raise Blocked("blocked_environment", "check launch commit mismatch")
+        # Lab overrides have additional side-ledger launch pins and retain the
+        # legacy path until their recovery protocol is independently qualified.
+        standard = type(self).launch_checks is Supervisor.launch_checks
+        if standard:
+            if job['step'] in ('await_baseline', 'await_validate'):
+                if not self.pending_check_valid(job, project, stage):
+                    return self.phase_hold(job, 'check prelaunch identity or policy changed')
+                if now() >= job['deadline']:
+                    raise Blocked('interrupted', 'check prelaunch deadline expired')
+            else:
+                job = self.prepare_check_intent(job, project, stage)
+                if job is None:
+                    return None
+        if standard:
+            # Do not discard existing check output while reconstructing a
+            # never-claimed launch, including evidence from an earlier attempt.
+            previous_out = self.jdir(job['id']) / 'out' / stage
+            if previous_out.exists() and any(p.is_file() for p in previous_out.rglob('*')):
+                return self.phase_hold(job, 'existing check output needs reconciliation')
         out = self.checks_spec(job, project, stage)
         jd = self.jdir(job["id"])
         stage_in = self.mkdir(jd / "in-stage" / stage)
         shutil.copy2(jd / "in" / f"checks-{stage}.json", stage_in / "checks.json")
         os.chmod(stage_in / "checks.json", 0o664)
         minutes = max(5, sum(c["timeout"] for c in project["checks"]) / 60 + 10)
-        self.upd(job["id"], step=stage.split("-")[0])
+        if not standard:
+            self.upd(job["id"], step=stage.split("-")[0])
         mounts = [(str(self.job_mirror(job)), "/mirror", "ro"), (str(stage_in), "/job/in", "ro"),
                   (str(out), "/job/out", "rw")]
         env = {"PROCTOR_COMMIT": commit, "PROCTOR_BASE_COMMIT": job["base_commit"], "PROCTOR_BRANCH": f"proctor/{job['id']}", "HOME": "/tmp"}
@@ -817,7 +965,7 @@ class Supervisor:
             expected_pin = {'role': role, 'role_checks': role_checks, 'stage': stage,
                             'commit': commit, 'round': job['round'], 'job': job['id'],
                             'attempt': job['current_attempt'], 'spec': spec}
-            if pin != expected_pin or job['current_attempt'] != f"{job['id']}-a{job['attempt_seq']}" or any(n not in [c['name'] for c in project['checks']] for n in role_checks):
+            if not check_evidence.same_json(pin, expected_pin) or job['current_attempt'] != f"{job['id']}-a{job['attempt_seq']}" or any(n not in [c['name'] for c in project['checks']] for n in role_checks):
                 raise ValueError('launch identity or role changed')
             attempt = self.conn.execute(
                 "SELECT job_id,seq,round,kind,status,exit_code,ended_at FROM attempts WHERE id=?",
@@ -912,6 +1060,17 @@ class Supervisor:
 
     def step_container(self, job, project):
         jid, phase_name = job["id"], job["phase_container"]
+        if job['step'] in ('await_baseline', 'await_validate'):
+            stage = 'baseline' if job['step'] == 'await_baseline' else f"validate-r{job['round']}"
+            # Policy drift may block a launch, but a fully proven unclaimed
+            # intent can still expire without consuming a retry.
+            if (self.pending_check_valid(job, project, stage, ignore_policy=True)
+                    and now() >= job['deadline']):
+                raise Blocked('interrupted', 'check prelaunch deadline expired')
+            if not self.pending_check_valid(job, project, stage):
+                return self.phase_hold(job, 'check prelaunch identity or policy changed')
+            commit = job['base_commit'] if stage == 'baseline' else job['candidate_commit']
+            return self.launch_checks(job, project, stage, commit)
         claim = self.detached_claim(job) if phase_name else None
         attempt = self.phase_attempt(job) if claim is not None else None
         if claim is not None and attempt is None:
@@ -1533,7 +1692,7 @@ class Supervisor:
             return self.step_sync(job, project)
         if job["step"] == "publish":
             return self.step_publish(job, project)
-        if job["phase_container"] or job["step"] in ("baseline", "worker", "validate"):
+        if job["phase_container"] or job["step"] in ("baseline", "worker", "validate", "await_baseline", "await_validate"):
             return self.step_container(job, project)
 
     def run(self):
