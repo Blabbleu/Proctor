@@ -1,0 +1,364 @@
+#!/usr/bin/env python3
+"""Run a fixed JobFill-shaped two-root offline lab; never use a real project."""
+import argparse
+import contextlib
+import hashlib
+import io
+import json
+import os
+from pathlib import Path
+import shutil
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import time
+from unittest import mock
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+from jobfill_lab_transport import LocalTransport, SKILL_SHA256
+
+BASE_FILES = {name: 'def normalize(value):\n    return value\n' for name in ('title', 'company')}
+OUTPUTS = {name: 'def normalize(value):\n    return " ".join(value.split())\n' for name in ('title', 'company')}
+POLICY = {'enabled': True, 'isolated_lab': True, 'worker_gib': 3, 'validation_gib': 2, 'integration_gib': 1}
+
+
+def require(condition, message):
+    if not condition:
+        raise RuntimeError(message)
+
+
+def command(*args, input=None, env=None):
+    return subprocess.run(args, input=input, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                          check=True, timeout=30).stdout
+
+
+def run(root, fail_joined=False, *, fault=False, _test_available_bytes=None):
+    if fault and fail_joined:
+        raise ValueError('fault and fail-joined are separate modes')
+    # Direct all module globals to this disposable private fixture before import.
+    # Git honors many redirection variables, including ones unknown to this lab.
+    for key in list(os.environ):
+        if key.startswith('GIT_'):
+            del os.environ[key]
+    for name in ('home', 'tmp', 'etc', 'state'):
+        (root / name).mkdir(mode=0o700)
+    os.environ.update(HOME=str(root / 'home'), TMPDIR=str(root / 'tmp'),
+                      PROCTOR_ETC=str(root / 'etc'), PROCTOR_STATE=str(root / 'state'))
+    tempfile.tempdir = str(root / 'tmp')
+    from proctor import commands, common, db, disk_capacity, lab_sync, orch, private_git_lab, workflow
+    from proctor.lab_supervisor import LabSupervisor
+    from proctor.pair_proof import PairProof
+    from proctor.running_pair import RunningPairSupervisor
+    from proctor.supervisor import Blocked
+
+    shutil.copytree(ROOT / 'config', root / 'etc', dirs_exist_ok=True)
+    state, source = root / 'state', root / 'source'
+    (state / 'db').mkdir(parents=True)
+    source.mkdir()
+    project_file = root / 'etc/projects/example/project.toml'
+    text = project_file.read_text().replace('/srv/projects/example', str(source)).replace('enabled = false', 'enabled = true')
+    text = 'prepare = ["true"]\n' + text
+    text += ('\nday_gap_hours = 0\n[roles.title]\nbrief = "orchestrator.md"\npaths = ["title.py"]\n'
+             '[roles.company]\nbrief = "orchestrator.md"\npaths = ["company.py"]\n'
+             '[[checks]]\nname = "registered"\ncommand = "git diff --quiet && git diff --cached --quiet && python3 -m py_compile title.py company.py && test ! -e $HOME/fail-check"\nrequired = true\n')
+    project_file.write_text(text)
+    def git_source(*args):
+        return command('git', '-C', str(source), *args).decode().strip()
+    git_source('init', '-q', '-b', 'main')
+    git_source('config', 'user.name', 'Offline Lab')
+    git_source('config', 'user.email', 'lab@localhost')
+    for name, content in BASE_FILES.items():
+        (source / (name + '.py')).write_text(content)
+    git_source('add', '.')
+    git_source('commit', '-qm', 'hand-authored fixture base')
+    base = git_source('rev-parse', 'HEAD')
+    project, settings = common.load_project('example'), common.load_settings()
+    settings['workflow_disk_capacity'] = POLICY
+    settings.setdefault('runner', {})['min_free_disk_gb'] = 0
+    settings['runner']['uid'] = os.getuid()
+    settings['harness'] = {'claude_binary': '/nonexistent/claude'}
+    definition = {'project': 'example', 'nodes': [
+        {'id': role, 'role': role, 'title': 'Normalize ' + role,
+         'goal': 'Normalize whitespace in the ' + role + ' field',
+         'accept': ['Collapse whitespace and trim ends'], 'depends_on': []}
+        for role in ('title', 'company')]}
+    conn = sqlite3.connect(state / 'db/proctor.db', isolation_level=None)
+    conn.row_factory = sqlite3.Row
+    db.init(conn)
+    side = sqlite3.connect(root / 'side.sqlite', isolation_level=None)
+    private_git_lab.init_ledger(side)
+    adapter = None
+    try:
+        st = source.stat()
+        pin = {'digest': workflow.definition_hash(definition), 'nodes': ['title', 'company'],
+               'source': str(source), 'source_identity': [st.st_dev, st.st_ino], 'base': base,
+               'project_sha256': hashlib.sha256(json.dumps(project, sort_keys=True, separators=(',', ':')).encode()).hexdigest()}
+        ids = []
+        measurements = []
+        # Internal unit-test seam only: main() never passes this argument.
+        real_available = disk_capacity.available_bytes if _test_available_bytes is None else _test_available_bytes
+        def measured_available():
+            value = real_available()
+            exists = conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='workflow_disk_claims'").fetchone()
+            held = sum(row[0] for row in conn.execute('SELECT bytes FROM workflow_disk_claims')) if exists else 0
+            measurements.append({'available_bytes': value, 'held_bytes': held,
+                                 'proposed_bytes': 6 * disk_capacity.GIB,
+                                 'projected_bytes': value - held - 6 * disk_capacity.GIB,
+                                 'time_ns': time.time_ns()})
+            return value
+        with mock.patch.object(orch, 'load_settings', return_value=settings), mock.patch.object(disk_capacity, 'available_bytes', side_effect=measured_available):
+            for node in definition['nodes']:
+                ns = argparse.Namespace(project='example', title=node['title'], goal=node['goal'], accept=node['accept'], role=node['role'], harness='mock', model=None, mock='good', force=False, json=True, workflow_definition=definition, workflow_node=node['id'], workflow_key=workflow.node_key(workflow.definition_hash(definition), node['id']))
+                out = io.StringIO()
+                with contextlib.redirect_stdout(out):
+                    orch.cmd_submit(ns, conn, **({'lab_pin': pin} if ids else {}))
+                ids.append(json.loads(out.getvalue())['id'])
+        require(len(set(ids)) == 2 and conn.execute('SELECT count(*) FROM jobs').fetchone()[0] == 2, 'admission failed')
+        claims = [dict(row) for row in conn.execute('SELECT job,bytes FROM workflow_disk_claims ORDER BY job')]
+        require(len(measurements) == 2 and len(claims) == 2, 'disk admission evidence missing')
+        identities = {jid: {'job': jid, 'project': 'example', 'source': str(source), 'base': base, 'branch': 'main'} for jid in ids}
+        store = root / 'private'
+        store.mkdir(mode=0o700)
+        xfer = root / 'xfer'
+        xfer.mkdir(mode=0o700)
+        gs = (source / '.git').stat()
+        source_identity = {'path': str(source), 'dev': st.st_dev, 'ino': st.st_ino, 'common_dir': str(source / '.git'), 'common_dev': gs.st_dev, 'common_ino': gs.st_ino, 'xfer': str(xfer)}
+        def make_gate(c, s):
+            obj = RunningPairSupervisor(c, s, store, identities, common.load_project, ids, PairProof(definition, project, base, ids))
+            obj.startup_inventory = lambda known: set()  # no Docker daemon exists in this lab
+            obj.settings = settings
+            require(obj.startup_reconcile(), 'startup inventory failed')
+            obj.enable_sibling_join_evidence(ids)
+            return obj
+        roles = dict(zip(ids, ('title', 'company')))
+        adapter = LocalTransport(root, roles, OUTPUTS)
+        with mock.patch('proctor.supervisor.load_settings', return_value=settings), mock.patch('grp.getgrnam', side_effect=KeyError('proctor')), mock.patch('proctor.supervisor.proctor_gid', return_value=12345), mock.patch('proctor.supervisor.docker', side_effect=adapter), mock.patch('proctor.supervisor.docker_daemon_id', return_value='offline-daemon'), mock.patch('proctor.supervisor.Supervisor.step_publish', side_effect=AssertionError('publication forbidden')):
+            gate = make_gate(conn, side)
+            gate.tick()
+            for jid in ids:
+                lab_sync.dispatch_sync(conn, jid, identities=identities, source_identity=source_identity, project_loader=common.load_project)
+            gate.tick()
+            require(len(adapter.starts) == 2, 'baseline launches missing')
+            for cid in adapter.starts:
+                child = adapter.children[cid]
+                require(child.wait(timeout=20) == 0, 'baseline process failed: ' + child.communicate()[1].decode(errors='replace'))
+            gate.tick()
+            workers = adapter.starts[2:]
+            require(len(workers) == 2, 'workers not launched')
+            deadline = time.monotonic() + 15
+            markers = [gate.jdir(jid) / 'out/worker-r0/ready' for jid in ids]
+            while not all(p.exists() for p in markers) and time.monotonic() < deadline:
+                require(all(adapter.children[c].poll() is None for c in workers), 'worker exited before barrier')
+                time.sleep(.02)
+            require(all(p.exists() for p in markers) and all(adapter.children[c].poll() is None for c in workers), 'overlap barrier failed')
+            barrier_observed_ns = time.time_ns()
+            barrier_observed_monotonic_ns = time.monotonic_ns()
+            pids = [adapter.children[c].pid for c in workers]
+            require(len(set(pids)) == 2, 'worker pids not distinct')
+            skill_evidence = [json.loads(p.read_text()) for p in markers]
+            require(all(record['sha256'] == SKILL_SHA256 and record['pid'] == pid
+                        and record['verified_ns'] <= barrier_observed_ns
+                        for record, pid in zip(skill_evidence, pids)), 'skill verification evidence mismatch')
+            works = [gate.jdir(jid) / 'work' for jid in ids]
+            require(works[0].stat().st_ino != works[1].stat().st_ino, 'worktrees not isolated')
+            for jid, work in zip(ids, works):
+                role = roles[jid]
+                diff = command('git', '-C', str(work), 'diff', '--name-only').decode().splitlines()
+                require(diff == [role + '.py'] and (work / (role + '.py')).read_text() == OUTPUTS[role], 'worker scope/output mismatch')
+            if fault:
+                def attempts():
+                    result = []
+                    for jid, cid in zip(ids, workers):
+                        row = db.job(conn, jid)
+                        attempt = conn.execute('SELECT id,job_id,seq,kind,status,container FROM attempts WHERE id=?', (row['current_attempt'],)).fetchone()
+                        require(attempt is not None and attempt['job_id'] == jid and attempt['status'] == 'running', 'original attempt not running')
+                        require(adapter.children[cid].poll() is None, 'original child not alive')
+                        result.append(dict(attempt))
+                    return result
+                original = attempts()
+                attempt_count = conn.execute('SELECT count(*) FROM attempts').fetchone()[0]
+                starts_before = list(adapter.starts)
+                creates_before = list(adapter.created)
+                conn.close(); side.close()
+                conn = sqlite3.connect(state / 'db/proctor.db', isolation_level=None); conn.row_factory = sqlite3.Row
+                side = sqlite3.connect(root / 'side.sqlite', isolation_level=None)
+                gate = make_gate(conn, side)
+                inspection_offset = len(adapter.inspections)
+                gate.tick()
+                reopened = attempts()
+                inspected = adapter.inspections[inspection_offset:]
+                require(reopened == original and adapter.starts == starts_before and list(adapter.created) == creates_before
+                        and all(cid in inspected for cid in workers), 'restart did not observe original attempts or duplicated starts')
+                sibling_before = dict(db.job(conn, ids[1]))
+                with contextlib.redirect_stdout(io.StringIO()):
+                    commands.cmd_cancel(argparse.Namespace(id=ids[0]), conn)
+                gate.tick()
+                cancelled = db.job(conn, ids[0])
+                sibling = db.job(conn, ids[1])
+                cancelled_attempt = conn.execute('SELECT status FROM attempts WHERE id=?', (original[0]['id'],)).fetchone()
+                sibling_attempt = conn.execute('SELECT id,job_id,seq,kind,status,container FROM attempts WHERE id=?', (original[1]['id'],)).fetchone()
+                require(cancelled['state'] == 'cancelled' and cancelled_attempt['status'] == 'aborted'
+                        and adapter.children[workers[0]].poll() is not None, 'cancellation not verified')
+                require(sibling['current_attempt'] == original[1]['id'] and sibling['cancel_requested'] == 0
+                        and dict(sibling) == sibling_before and sibling_attempt is not None
+                        and dict(sibling_attempt) == original[1] and adapter.children[workers[1]].poll() is None
+                        and conn.execute('SELECT count(*) FROM attempts').fetchone()[0] == attempt_count
+                        and adapter.starts == starts_before and list(adapter.created) == creates_before,
+                        'sibling changed after cancellation')
+                try:
+                    gate.verify_sibling_join_evidence(ids)
+                except Blocked as exc:
+                    refusal = str(exc)
+                    refusal_cause = str(exc.__cause__) if exc.__cause__ else None
+                else:
+                    raise RuntimeError('join evidence accepted cancelled incomplete pair')
+                return None, {'mode': 'fault', 'base': base, 'jobs': ids,
+                              'original_attempts': original, 'reopened_attempts': reopened,
+                              'worker_pids': pids, 'starts_before': starts_before, 'starts_after': list(adapter.starts),
+                              'reopened_inspections': inspected,
+                              'cancelled': {'job': ids[0], 'state': cancelled['state'], 'attempt_status': cancelled_attempt['status']},
+                              'sibling': {'job': ids[1], 'attempt': original[1], 'alive': True},
+                              'join_refused': True, 'join_refusal': refusal, 'join_refusal_cause': refusal_cause,
+                              'disk': {'measurement_source': 'statvfs' if _test_available_bytes is None else 'synthetic-unit-test',
+                                       'measurements': measurements, 'claims': claims}}
+            barrier_release_ns = time.time_ns()
+            barrier_release_monotonic_ns = time.monotonic_ns()
+            for cid in workers:
+                adapter.children[cid].stdin.write(b'release\n')
+                adapter.children[cid].stdin.flush()
+                require(adapter.children[cid].wait(timeout=15) == 0, 'worker failed')
+            gate.tick()
+            rows = [db.job(conn, jid) for jid in ids]
+            candidates = [r['candidate_commit'] for r in rows]
+            require(all(candidates) and len(set(candidates)) == 2 and len(adapter.starts) == 6, 'candidate freeze failed')
+            for cid in adapter.starts[4:6]:
+                require(adapter.children[cid].wait(timeout=20) == 0, 'validation process failed')
+            gate.tick()
+            for row in rows:
+                checks = [tuple(r) for r in conn.execute("SELECT commit_sha,exit_code,status,required FROM checks WHERE job_id=? AND stage='validate-r0'", (row['id'],))]
+                require(checks == [(row['candidate_commit'], 0, 'pass', 1)], 'sibling validation failed')
+                mirror = gate.job_mirror(row)
+                for name in ('title', 'company'):
+                    content = command('git', '--git-dir', str(mirror), 'show', row['candidate_commit'] + ':' + name + '.py').decode()
+                    require(content == (OUTPUTS[name] if roles[row['id']] == name else BASE_FILES[name]), 'frozen sibling content mismatch')
+                changed = command('git', '--git-dir', str(mirror), 'diff', '--name-only', base, row['candidate_commit']).decode().splitlines()
+                require(changed == [roles[row['id']] + '.py'], 'frozen sibling scope mismatch')
+            gate.verify_sibling_join_evidence(ids)
+            repo = root / 'join.git'
+            command('git', 'init', '--bare', '-q', str(repo))
+            repo.chmod(0o700)
+            def git(*args, input=None, env=None):
+                return command('git', '--git-dir', str(repo), *args, input=input, env=env).strip()
+            for role, row in zip(('title', 'company'), rows):
+                ref = 'refs/proctor/' + row['id'] + '/r0'
+                git('fetch', '-q', '--no-tags', str(gate.job_mirror(row)), ref + ':refs/heads/' + role)
+            git('update-ref', 'refs/heads/main', base)
+            joined_result = gate.join_verified_siblings(ids[0], ids[1], str(repo), 'refs/heads/title', 'refs/heads/company', 'refs/proctor/lab/combined')
+            joined = joined_result['commit']
+            require(joined_result['parents'] == candidates and joined_result['landing_allowed'] is False, 'join parent mismatch')
+            require(git('show', '-s', '--format=%P', joined).decode().split() == candidates, 'join parents mismatch')
+            env = dict(os.environ, GIT_INDEX_FILE=str(root / 'independent-index'))
+            git('read-tree', base, env=env)
+            for role in ('title', 'company'):
+                blob = git('hash-object', '-w', '--stdin', input=OUTPUTS[role].encode(), env=env).decode()
+                git('update-index', '--add', '--cacheinfo', '100644,' + blob + ',' + role + '.py', env=env)
+            require(git('write-tree', env=env).decode() == joined_result['tree'], 'independent tree mismatch')
+            jid = common.new_job_id()
+            identity = dict(identities[ids[0]], job=jid)
+            bundle = root / 'joined-base.bundle'
+            command('git', '-C', str(source), 'bundle', 'create', str(bundle), 'refs/heads/main')
+            mirror = private_git_lab.import_bundle(side, store, str(bundle), identity)
+            command('git', '--git-dir', str(mirror), 'fetch', '-q', '--no-tags', str(repo), 'refs/proctor/lab/combined:refs/proctor/lab/combined')
+            original = rows[0]
+            conn.execute("""INSERT INTO jobs (id,project,title,goal,acceptance,harness,model,state,step,created_at,deadline,base_branch,base_commit,candidate_commit,image) VALUES (?,?,?,?,?,'mock','mock','validating','validate',?,?,?,?,?,?)""", (jid, project['id'], 'joined validation', 'offline only', '[]', original['created_at'], original['deadline'], 'main', base, joined, original['image']))
+            validator = LabSupervisor(conn, side, store, {jid: identity}, common.load_project)
+            validator.settings = settings
+            validator.enable_joined_check_evidence(gate, jid, joined)
+            validator.mkdir(validator.jdir(jid) / 'in')
+            adapter.joined_job, adapter.fail_joined = jid, fail_joined
+            validator.launch_checks(db.job(conn, jid), project, 'validate-r0', joined)
+            cid = adapter.starts[-1]
+            pin = json.loads(side.execute('SELECT binding FROM lab_joined_launches WHERE job=?', (jid,)).fetchone()[0])
+            trusted = {key: pin[key] for key in ('job', 'attempt', 'stage', 'candidate', 'launch_id')}
+            require(adapter.children[cid].wait(timeout=20) == 0, 'joined check runner failed')
+            try:
+                validator.step_container(db.job(conn, jid), project)
+            except Exception as exc:
+                raise RuntimeError('joined check rejected: ' + str(exc)) from exc
+            checks = [tuple(r) for r in conn.execute("SELECT commit_sha,exit_code,status,required FROM checks WHERE job_id=? AND stage='validate-r0'", (jid,))]
+            require(checks == [(joined, 0, 'pass', 1)], 'joined check did not pass')
+            check_work = Path(next(v[3] for v in adapter.invocations if v[0] == 'validate-r0' and v[1] == jid))
+            require(command('git', '-C', str(check_work), 'rev-parse', 'HEAD').decode().strip() == joined, 'joined checkout mismatch')
+            for role in ('title', 'company'):
+                require((check_work / (role + '.py')).read_text() == OUTPUTS[role], 'joined expected blob mismatch')
+            # The expectations are controller-owned and never granted to workers.
+            script = "import runpy;\nfor name in ('title','company'):\n f=runpy.run_path(name+'.py')['normalize']; assert f('  Senior  Data\\tEngineer  ') == 'Senior Data Engineer'; assert f('\\n  ') == ''\n"
+            subprocess.run(['/usr/bin/python3', '-I', '-c', script], cwd=check_work, env={'PATH': '/usr/bin:/bin', 'HOME': str(root / 'home'), 'PYTHONDONTWRITEBYTECODE': '1'}, check=True, capture_output=True, timeout=20)
+            conn.close(); side.close()
+            conn = sqlite3.connect(state / 'db/proctor.db', isolation_level=None); conn.row_factory = sqlite3.Row
+            side = sqlite3.connect(root / 'side.sqlite', isolation_level=None)
+            gate = make_gate(conn, side)
+            validator = LabSupervisor(conn, side, store, {jid: identity}, common.load_project)
+            validator.settings = settings
+            require(validator.verify_joined_result(gate, trusted), 'reopened joined verification failed')
+            require(git_source('rev-parse', 'refs/heads/main') == base, 'source head moved')
+            receipt = {'schema': 1, 'project': 'example', 'job_id': jid, 'candidate_sha': joined, 'check': 'joined-registered-and-whitespace', 'passed': True}
+            evidence = {'base': base, 'source_head': git_source('rev-parse', 'refs/heads/main'), 'jobs': ids,
+                        'candidates': candidates, 'joined': joined, 'parents': joined_result['parents'],
+                        'tree': joined_result['tree'], 'worker_pids': pids, 'reopened_verified': True,
+                        'barrier': {'observed_ns': barrier_observed_ns, 'release_ns': barrier_release_ns,
+                                    'observed_monotonic_ns': barrier_observed_monotonic_ns,
+                                    'release_monotonic_ns': barrier_release_monotonic_ns},
+                        'disk': {'measurement_source': 'statvfs' if _test_available_bytes is None else 'synthetic-unit-test',
+                                 'policy': json.loads(disk_capacity.policy(settings)), 'measurements': measurements,
+                                 'claims': claims, 'filesystem_dev': state.stat().st_dev},
+                        'fixture_skill': {'trusted_sha256': SKILL_SHA256, 'workers': skill_evidence},
+                        'registered_check': checks, 'trusted_launch': trusted,
+                        'fixture_sha256': {name: hashlib.sha256(BASE_FILES[name].encode()).hexdigest() for name in BASE_FILES},
+                        'output_sha256': {name: hashlib.sha256(OUTPUTS[name].encode()).hexdigest() for name in OUTPUTS},
+                        'definition_sha256': workflow.definition_hash(definition), 'project_sha256': pin.get('project_sha256') if 'project_sha256' in pin else hashlib.sha256(json.dumps(project, sort_keys=True, separators=(',', ':')).encode()).hexdigest()}
+            return receipt, evidence
+    finally:
+        if adapter is not None:
+            adapter.close()
+        conn.close(); side.close()
+
+
+def write_new(path, value):
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(fd, 'w') as stream:
+        json.dump(value, stream, sort_keys=True)
+        stream.write('\n')
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--receipt', type=Path)
+    parser.add_argument('--evidence', type=Path)
+    parser.add_argument('--fail-joined', action='store_true', help='exercise actual failing registered joined check')
+    parser.add_argument('--fault', action='store_true', help='reopen live pair and cancel one; emit fault evidence only')
+    args = parser.parse_args()
+    if args.fault and (args.receipt is not None or args.fail_joined):
+        parser.error('--fault cannot be combined with --receipt or --fail-joined')
+    if not args.fault and args.receipt is None:
+        parser.error('--receipt is required outside fault mode')
+    if os.geteuid() == 0:
+        parser.error('run as an ordinary user')
+    for path in (args.receipt, args.evidence):
+        if path is not None and (path.exists() or path.is_symlink()):
+            parser.error('output already exists')
+    with tempfile.TemporaryDirectory(prefix='jobfill-pair-') as tmp:
+        receipt, evidence = run(Path(tmp), args.fail_joined, fault=args.fault)
+    if args.evidence:
+        write_new(args.evidence, evidence)
+    if args.fault:
+        print(json.dumps(evidence, sort_keys=True))
+    else:
+        write_new(args.receipt, receipt)
+        print(json.dumps(receipt, sort_keys=True))
+
+
+if __name__ == '__main__':
+    main()
