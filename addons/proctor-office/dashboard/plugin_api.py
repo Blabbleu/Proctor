@@ -602,9 +602,19 @@ def runs(instance:str,project:str=Query('',max_length=96),state:str=Query('',max
         if value: where.append(field+'=?');args.append(value)
     if q: where.append('(instr(lower(title),lower(?))>0 OR instr(id,?)>0)');args.extend([q,q])
     if before is not None:where.append('rowid<?');args.append(before)
-    sql='SELECT rowid cursor,id,project,substr(title,1,180) title,state,harness,model,created_at,cancel_requested FROM jobs'
+    # Do not return metadata wholesale or parse unbounded/invalid ledger JSON.
+    # Only a bounded string role is suitable for the runs table.
+    sql="""SELECT rowid cursor,id,project,substr(title,1,180) title,state,harness,model,created_at,cancel_requested,
+           CASE WHEN typeof(round)='integer' AND round BETWEEN 0 AND 2147483647 THEN round END round,
+           CASE WHEN typeof(meta)='text' AND length(CAST(meta AS BLOB))<=16384 THEN
+             CASE WHEN json_valid(meta) THEN
+               CASE WHEN json_type(meta,'$.role')='text' THEN substr(json_extract(meta,'$.role'),1,64) END
+             END
+           END role FROM jobs"""
     with ledger(path) as db:
         rows=[dict(r) for r in db.execute(sql+(' WHERE '+' AND '.join(where) if where else '')+' ORDER BY rowid DESC LIMIT 41',args)]
+    for row in rows:
+        if row['role'] is not None: row['role']=clean_message(row['role'])
     return dict(rows=rows[:40],next=rows[39]['cursor'] if len(rows)>40 else None)
 
 # Browser clients must have read the authenticated view before an action. Neither

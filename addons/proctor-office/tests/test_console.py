@@ -35,6 +35,40 @@ class Console(unittest.TestCase):
         self.assertEqual(len({r['id'] for r in first['rows']+more['rows']}),53)
         self.assertEqual(c.get('/runs',params={'instance':'fixture','q':'Task 50','state':'queued'}).json()['rows'][0]['title'],'Task 50')
 
+    def test_runs_projects_bounded_role_and_round_from_stored_ledger(self):
+        cases = [
+            ('{"role":"research","private":"do-not-return"}', 3, 'research'),
+            ('{}', 0, None),
+            ('{"role":', 1, None),
+            ('{"role":"research","padding":"' + 'x'*20000 + '"}', 2, None),
+            ('{"role":"' + 'a'*100 + '"}', 4, 'a'*64),
+            ('{"role":{"nested":"not a role"}}', 5, None),
+            ('{"role":["not a role"]}', 6, None),
+            ('{"role":42}', 7, None),
+            ('{"role":"token=secret"}', 8, '[Sensitive log message hidden]'),
+        ]
+        with closing(sqlite3.connect(self.path)) as db:
+            for n,(meta,round_no,_) in enumerate(cases):
+                db.execute('UPDATE jobs SET meta=?,round=? WHERE id=?',(meta,round_no,f'j1207-{n:06x}'))
+            db.execute('UPDATE jobs SET round=? WHERE id=?',(-1,'j1207-000009'))
+            db.execute('UPDATE jobs SET round=? WHERE id=?',(sqlite3.Binary(b'invalid'),'j1207-00000a'))
+            db.commit()
+        response=self.client.get('/runs',params={'instance':'fixture'})
+        self.assertEqual(response.status_code,200,response.text)
+        first=response.json(); self.assertEqual(len(first['rows']),40)
+        second=self.client.get('/runs',params={'instance':'fixture','before':first['next']}).json()
+        self.assertIsNone(second['next'])
+        rows={row['id']:row for row in first['rows']+second['rows']}
+        self.assertEqual(len(rows),54)
+        for n,(_,round_no,role) in enumerate(cases):
+            row=rows[f'j1207-{n:06x}']
+            self.assertEqual(row['round'],round_no)
+            self.assertEqual(row['role'],role)
+            self.assertNotIn('meta',row)
+        self.assertIsNone(rows['j1207-000009']['round'])
+        self.assertIsNone(rows['j1207-00000a']['round'])
+        self.assertNotIn('do-not-return',response.text+str(second))
+
     def test_controls_and_real_isolated_cli(self):
         from uuid import uuid4
         import os,subprocess,sys
