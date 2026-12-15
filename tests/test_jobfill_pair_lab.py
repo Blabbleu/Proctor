@@ -20,6 +20,47 @@ def enough_real_disk():
 
 
 class JobfillPairLabTests(unittest.TestCase):
+    def test_queue_snapshot_rejects_third_activity_and_changed_sibling_sets(self):
+        import sqlite3
+        from jobfill_pair_lab import queue_snapshot
+        conn = sqlite3.connect(':memory:')
+        conn.row_factory = sqlite3.Row
+        conn.executescript('''
+            CREATE TABLE jobs (id TEXT, state TEXT, current_attempt TEXT, attempt_seq INTEGER, phase_container TEXT);
+            CREATE TABLE attempts (job_id TEXT);
+            CREATE TABLE requests (job_id TEXT);
+            CREATE TABLE usage (job_id TEXT);
+            CREATE TABLE checks (job_id TEXT);
+            CREATE TABLE workflow_disk_claims (job TEXT);
+            CREATE TABLE workflow_accounting_receipts (job TEXT);
+            INSERT INTO jobs VALUES ('a','running',NULL,1,NULL), ('b','running',NULL,1,NULL), ('c','queued',NULL,0,NULL);
+            INSERT INTO workflow_disk_claims VALUES ('a'), ('b');
+            INSERT INTO workflow_accounting_receipts VALUES ('a'), ('b');
+        ''')
+        store = mock.Mock()
+        store.snapshot.return_value = {'submitted': [{'job': 'a'}, {'job': 'b'}]}
+        snapshot = queue_snapshot(conn, store, ['a', 'b'], 'c', 'barrier', 3)
+        self.assertEqual(snapshot['third']['state'], 'queued')
+        self.assertEqual(snapshot['claims'], ['a', 'b'])
+        for table in ('attempts', 'requests', 'usage', 'checks'):
+            conn.execute('INSERT INTO ' + table + ' VALUES (?)', ('c',))
+            with self.assertRaises(RuntimeError):
+                queue_snapshot(conn, store, ['a', 'b'], 'c', 'barrier', 3)
+            conn.execute('DELETE FROM ' + table)
+        conn.execute("UPDATE jobs SET attempt_seq=1 WHERE id='c'")
+        with self.assertRaises(RuntimeError):
+            queue_snapshot(conn, store, ['a', 'b'], 'c', 'barrier', 3)
+        conn.execute("UPDATE jobs SET attempt_seq=0 WHERE id='c'")
+        for table in ('workflow_disk_claims', 'workflow_accounting_receipts'):
+            conn.execute('UPDATE ' + table + " SET job='c' WHERE job='b'")
+            with self.assertRaises(RuntimeError):
+                queue_snapshot(conn, store, ['a', 'b'], 'c', 'barrier', 3)
+            conn.execute('UPDATE ' + table + " SET job='b' WHERE job='c'")
+        store.snapshot.return_value = {'submitted': [{'job': 'a'}, {'job': 'c'}]}
+        with self.assertRaises(RuntimeError):
+            queue_snapshot(conn, store, ['a', 'b'], 'c', 'barrier', 3)
+        conn.close()
+
     @unittest.skipUnless(enough_real_disk(), 'real CLI requires at least 25 GiB available; capacity is not bypassed')
     def test_failing_joined_check_never_writes_receipt(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -49,6 +90,25 @@ class JobfillPairLabTests(unittest.TestCase):
             self.assertEqual(saved['candidate_sha'], detail['joined'])
             self.assertEqual(len(set(detail['worker_pids'])), 2)
             self.assertEqual(detail['parents'], detail['candidates'])
+            self.assertEqual(detail['sibling_checks'], [
+                {'job': jid, 'commit_sha': sha, 'exit_code': 0, 'status': 'pass', 'required': 1}
+                for jid, sha in zip(detail['jobs'], detail['candidates'])])
+            queue = detail['serial_queue']
+            third = queue['first']['id']
+            self.assertEqual(queue['first']['state'], 'queued')
+            self.assertEqual(queue['repeat'], {'id': third, 'state': 'queued', 'duplicate': True})
+            self.assertNotIn(third, detail['jobs'])
+            self.assertEqual([s['stage'] for s in queue['snapshots']],
+                             ['before-tick', 'sync-requested', 'baseline-launched', 'barrier',
+                              'validation-launched', 'siblings-validated', 'reopened'])
+            for snap in queue['snapshots']:
+                self.assertEqual(snap['third'], {'id': third, 'state': 'queued', 'current_attempt': None,
+                                                  'attempt_seq': 0, 'phase_container': None})
+                self.assertEqual(snap['activity'], dict.fromkeys(('attempts', 'requests', 'usage', 'checks'), 0))
+                self.assertEqual(snap['claims'], sorted(detail['jobs']))
+                self.assertEqual(snap['receipts'], snap['claims'])
+                self.assertEqual(snap['debits'], snap['claims'])
+            self.assertEqual(sorted(c['job'] for c in detail['disk']['claims']), sorted(detail['jobs']))
             self.assertTrue(detail['reopened_verified'])
             self.assertEqual(detail['source_head'], detail['base'])
             self.assertEqual(len(detail['disk']['measurements']), 2)

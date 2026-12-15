@@ -34,6 +34,26 @@ def command(*args, input=None, env=None):
                           check=True, timeout=30).stdout
 
 
+def queue_snapshot(conn, store, siblings, third, stage, expected_count):
+    """Fail closed if the serial job or the exact admitted pair changes."""
+    rows = [dict(r) for r in conn.execute(
+        'SELECT id,state,current_attempt,attempt_seq,phase_container FROM jobs ORDER BY rowid')]
+    third_rows = [row for row in rows if row['id'] == third]
+    require(len(rows) == expected_count and third not in siblings and len(set(siblings)) == 2
+            and all(sum(row['id'] == jid for row in rows) == 1 for jid in siblings)
+            and third_rows == [{'id': third, 'state': 'queued', 'current_attempt': None,
+                                'attempt_seq': 0, 'phase_container': None}], 'queued job changed')
+    activity = {table: conn.execute('SELECT count(*) FROM ' + table + ' WHERE job_id=?', (third,)).fetchone()[0]
+                for table in ('attempts', 'requests', 'usage', 'checks')}
+    require(not any(activity.values()), 'queued job has activity')
+    claims = [r[0] for r in conn.execute('SELECT job FROM workflow_disk_claims ORDER BY job')]
+    receipts = [r[0] for r in conn.execute('SELECT job FROM workflow_accounting_receipts ORDER BY job')]
+    debits = sorted(item['job'] for item in store.snapshot(init=False)['submitted'])
+    require(claims == receipts == debits == sorted(siblings), 'pair accounting identity changed')
+    return {'stage': stage, 'third': third_rows[0], 'activity': activity,
+            'claims': claims, 'receipts': receipts, 'debits': debits}
+
+
 def run(root, fail_joined=False, *, fault=False, _test_available_bytes=None):
     if fault and fail_joined:
         raise ValueError('fault and fail-joined are separate modes')
@@ -134,12 +154,29 @@ def run(root, fail_joined=False, *, fault=False, _test_available_bytes=None):
             return obj
         roles = dict(zip(ids, ('title', 'company')))
         adapter = LocalTransport(root, roles, OUTPUTS)
+        snapshots = []
+        if not fault:
+            cli = [sys.executable, '-B', '-m', 'proctor.cli', '--json', 'submit', 'example',
+                   'Check whitespace on the synthetic title field', '-a', 'Whitespace normalization remains correct',
+                   '--role', 'title', '--harness', 'mock', '--mock', 'good', '--key', 'queue-observation', '--quiet']
+            first = json.loads(command(*cli))
+            repeat = json.loads(command(*cli))
+            require(first.get('state') == 'queued' and isinstance(first.get('id'), str)
+                    and repeat == {'id': first['id'], 'state': 'queued', 'duplicate': True}, 'serial submit idempotency failed')
+            third = first['id']
+            def observe(stage, count=3):
+                snapshots.append(queue_snapshot(conn, orch.Store('example'), ids, third, stage, count))
+            observe('before-tick')
         with mock.patch('proctor.supervisor.load_settings', return_value=settings), mock.patch('grp.getgrnam', side_effect=KeyError('proctor')), mock.patch('proctor.supervisor.proctor_gid', return_value=12345), mock.patch('proctor.supervisor.docker', side_effect=adapter), mock.patch('proctor.supervisor.docker_daemon_id', return_value='offline-daemon'), mock.patch('proctor.supervisor.Supervisor.step_publish', side_effect=AssertionError('publication forbidden')):
             gate = make_gate(conn, side)
             gate.tick()
+            if not fault:
+                observe('sync-requested')
             for jid in ids:
                 lab_sync.dispatch_sync(conn, jid, identities=identities, source_identity=source_identity, project_loader=common.load_project)
             gate.tick()
+            if not fault:
+                observe('baseline-launched')
             require(len(adapter.starts) == 2, 'baseline launches missing')
             for cid in adapter.starts:
                 child = adapter.children[cid]
@@ -157,6 +194,8 @@ def run(root, fail_joined=False, *, fault=False, _test_available_bytes=None):
             barrier_observed_monotonic_ns = time.monotonic_ns()
             pids = [adapter.children[c].pid for c in workers]
             require(len(set(pids)) == 2, 'worker pids not distinct')
+            if not fault:
+                observe('barrier')
             skill_evidence = [json.loads(p.read_text()) for p in markers]
             require(all(record['sha256'] == SKILL_SHA256 and record['pid'] == pid
                         and record['verified_ns'] <= barrier_observed_ns
@@ -230,15 +269,20 @@ def run(root, fail_joined=False, *, fault=False, _test_available_bytes=None):
                 adapter.children[cid].stdin.flush()
                 require(adapter.children[cid].wait(timeout=15) == 0, 'worker failed')
             gate.tick()
+            observe('validation-launched')
             rows = [db.job(conn, jid) for jid in ids]
             candidates = [r['candidate_commit'] for r in rows]
             require(all(candidates) and len(set(candidates)) == 2 and len(adapter.starts) == 6, 'candidate freeze failed')
             for cid in adapter.starts[4:6]:
                 require(adapter.children[cid].wait(timeout=20) == 0, 'validation process failed')
             gate.tick()
+            observe('siblings-validated')
+            sibling_checks = []
             for row in rows:
                 checks = [tuple(r) for r in conn.execute("SELECT commit_sha,exit_code,status,required FROM checks WHERE job_id=? AND stage='validate-r0'", (row['id'],))]
                 require(checks == [(row['candidate_commit'], 0, 'pass', 1)], 'sibling validation failed')
+                sibling_checks.append({'job': row['id'], 'commit_sha': checks[0][0], 'exit_code': checks[0][1],
+                                       'status': checks[0][2], 'required': checks[0][3]})
                 mirror = gate.job_mirror(row)
                 for name in ('title', 'company'):
                     content = command('git', '--git-dir', str(mirror), 'show', row['candidate_commit'] + ':' + name + '.py').decode()
@@ -303,6 +347,12 @@ def run(root, fail_joined=False, *, fault=False, _test_available_bytes=None):
             validator = LabSupervisor(conn, side, store, {jid: identity}, common.load_project)
             validator.settings = settings
             require(validator.verify_joined_result(gate, trusted), 'reopened joined verification failed')
+            observe('reopened', 4)
+            for item in sibling_checks:
+                persisted = [tuple(r) for r in conn.execute("SELECT commit_sha,exit_code,status,required FROM checks WHERE job_id=? AND stage='validate-r0'", (item['job'],))]
+                require(persisted == [(item['commit_sha'], item['exit_code'], item['status'], item['required'])]
+                        and db.job(conn, item['job'])['candidate_commit'] == item['commit_sha'],
+                        'reopened sibling validation mismatch')
             require(git_source('rev-parse', 'refs/heads/main') == base, 'source head moved')
             receipt = {'schema': 1, 'project': 'example', 'job_id': jid, 'candidate_sha': joined, 'check': 'joined-registered-and-whitespace', 'passed': True}
             evidence = {'base': base, 'source_head': git_source('rev-parse', 'refs/heads/main'), 'jobs': ids,
@@ -315,7 +365,8 @@ def run(root, fail_joined=False, *, fault=False, _test_available_bytes=None):
                                  'policy': json.loads(disk_capacity.policy(settings)), 'measurements': measurements,
                                  'claims': claims, 'filesystem_dev': state.stat().st_dev},
                         'fixture_skill': {'trusted_sha256': SKILL_SHA256, 'workers': skill_evidence},
-                        'registered_check': checks, 'trusted_launch': trusted,
+                        'registered_check': checks, 'sibling_checks': sibling_checks,
+                        'serial_queue': {'first': first, 'repeat': repeat, 'snapshots': snapshots}, 'trusted_launch': trusted,
                         'fixture_sha256': {name: hashlib.sha256(BASE_FILES[name].encode()).hexdigest() for name in BASE_FILES},
                         'output_sha256': {name: hashlib.sha256(OUTPUTS[name].encode()).hexdigest() for name in OUTPUTS},
                         'definition_sha256': workflow.definition_hash(definition), 'project_sha256': pin.get('project_sha256') if 'project_sha256' in pin else hashlib.sha256(json.dumps(project, sort_keys=True, separators=(',', ':')).encode()).hexdigest()}
