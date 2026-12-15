@@ -12,7 +12,7 @@ import sqlite3
 from pathlib import Path
 import time
 
-from proctor import db, disk_capacity, lab_sync, supervisor, workflow, workflow_recovery
+from proctor import db, disk_capacity, lab_sync, mock_handoff, supervisor, workflow, workflow_recovery
 from proctor.pair_proof import PairProof
 from proctor.paired_lab import PairedLabSupervisor
 
@@ -21,7 +21,7 @@ log = logging.getLogger(__name__)
 
 class RunningPairSupervisor(PairedLabSupervisor):
     def __init__(self, conn, side_ledger, root, identities, project_loader,
-                 run_declaration, verify_pair, *, mock_skill_worker=False):
+                 run_declaration, verify_pair, *, mock_skill_worker=False, handoff_digest=None):
         if type(mock_skill_worker) is not bool:
             raise ValueError('mock worker flag must be boolean')
         if mock_skill_worker and (type(verify_pair) is not PairProof or
@@ -30,6 +30,7 @@ class RunningPairSupervisor(PairedLabSupervisor):
         super().__init__(conn, side_ledger, root, identities, project_loader,
                          run_declaration, verify_pair)
         self.mock_skill_worker = mock_skill_worker
+        self.handoff_digest = handoff_digest
 
     def launch(self, job, project, phase, mode, mounts, env, network='none',
                minutes=30, tmpfs_work=False, kind=None):
@@ -81,6 +82,7 @@ class RunningPairSupervisor(PairedLabSupervisor):
 
     def _binding(self, proof):
         return json.dumps({'version': 1, 'jobs': list(self.pair),
+                           **({'handoff': self.handoff_digest} if self.handoff_digest is not None else {}),
                            'definition': proof.definition,
                            'project_sha256': hashlib.sha256(proof._project_pin.encode()).hexdigest(),
                            'source': proof._source_pin, 'base': proof.base,
@@ -128,6 +130,7 @@ class RunningPairSupervisor(PairedLabSupervisor):
                 self._identity(row, project, allow_unset=True)
             if PairProof.__call__(proof, self.conn, self.settings, rows) is not True:
                 raise ValueError('pair proof failed')
+            mock_handoff.verify(self.conn, self.handoff_digest, proof, self.settings, consumed=False)
             for row in rows:
                 if not PairProof.verify_environment(proof) or supervisor.Supervisor.start_job(self, row) is not True or not PairProof.verify_environment(proof):
                     raise ValueError('pair start failed')
@@ -150,6 +153,7 @@ class RunningPairSupervisor(PairedLabSupervisor):
 
     def _same_run(self, record, proof):
         try:
+            mock_handoff.verify(self.conn, self.handoff_digest, proof, self.settings, consumed=True)
             return record[0] == self._binding(proof) and disk_capacity.policy(self.settings) is not None and PairProof.matches_identities(proof, self.identities, self.pair) and PairProof.verify_environment(proof)
         except Exception:
             return False

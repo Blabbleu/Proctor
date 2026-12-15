@@ -70,6 +70,7 @@ def run(root, fail_joined=False, *, fault=False, _test_available_bytes=None):
     from proctor import broker, commands, common, db, disk_capacity, lab_sync, orch, portable_skills, private_git_lab, workflow
     from proctor.lab_supervisor import LabSupervisor
     from proctor.pair_proof import PairProof
+    from proctor.mock_handoff import stage, reopen
     from proctor.running_pair import RunningPairSupervisor
     from proctor.supervisor import Blocked
 
@@ -140,6 +141,13 @@ def run(root, fail_joined=False, *, fault=False, _test_available_bytes=None):
         require(len(set(ids)) == 2 and conn.execute('SELECT count(*) FROM jobs').fetchone()[0] == 2, 'admission failed')
         claims = [dict(row) for row in conn.execute('SELECT job,bytes FROM workflow_disk_claims ORDER BY job')]
         require(len(measurements) == 2 and len(claims) == 2, 'disk admission evidence missing')
+        admitted_ids = tuple(ids)
+        digest = stage(conn, PairProof(definition, project, base, ids), settings)
+        conn.close()
+        conn = sqlite3.connect(state / 'db/proctor.db', isolation_level=None)
+        conn.row_factory = sqlite3.Row
+        ids = list(reopen(conn, digest, definition, project, base, settings))
+        require(tuple(ids) == admitted_ids, 'handoff changed admitted job identities')
         identities = {jid: {'job': jid, 'project': 'example', 'source': str(source), 'base': base, 'branch': 'main'} for jid in ids}
         store = root / 'private'
         store.mkdir(mode=0o700)
@@ -148,7 +156,7 @@ def run(root, fail_joined=False, *, fault=False, _test_available_bytes=None):
         gs = (source / '.git').stat()
         source_identity = {'path': str(source), 'dev': st.st_dev, 'ino': st.st_ino, 'common_dir': str(source / '.git'), 'common_dev': gs.st_dev, 'common_ino': gs.st_ino, 'xfer': str(xfer)}
         def make_gate(c, s):
-            obj = RunningPairSupervisor(c, s, store, identities, common.load_project, ids, PairProof(definition, project, base, ids), mock_skill_worker=True)
+            obj = RunningPairSupervisor(c, s, store, identities, common.load_project, ids, PairProof(definition, project, base, ids), mock_skill_worker=True, handoff_digest=digest)
             obj.startup_inventory = lambda known: set()  # no Docker daemon exists in this lab
             obj.settings = settings
             require(obj.startup_reconcile(), 'startup inventory failed')
@@ -172,6 +180,12 @@ def run(root, fail_joined=False, *, fault=False, _test_available_bytes=None):
         with mock.patch('proctor.supervisor.load_settings', return_value=settings), mock.patch('grp.getgrnam', side_effect=KeyError('proctor')), mock.patch('proctor.supervisor.proctor_gid', return_value=12345), mock.patch('proctor.supervisor.docker', side_effect=adapter), mock.patch('proctor.supervisor.docker_daemon_id', return_value='offline-daemon'), mock.patch('proctor.supervisor.Supervisor.step_publish', side_effect=AssertionError('publication forbidden')):
             gate = make_gate(conn, side)
             gate.tick()
+            def handoff_evidence():
+                rows = conn.execute('SELECT digest FROM mock_pair_consumed WHERE id=1').fetchall()
+                require(len(rows) == 1 and rows[0][0] == digest, 'handoff consumption mismatch')
+                return {'digest': digest, 'jobs': list(ids), 'scope': 'mock-only',
+                        'authority': 'none', 'consumed_digest': rows[0][0]}
+            handoff = handoff_evidence()
             if not fault:
                 observe('sync-requested')
             request_ids = tuple(db.meta(db.job(conn, jid))['sync_req'] for jid in ids)
@@ -265,6 +279,7 @@ def run(root, fail_joined=False, *, fault=False, _test_available_bytes=None):
                 gate = make_gate(conn, side)
                 inspection_offset = len(adapter.inspections)
                 gate.tick()
+                require(handoff_evidence() == handoff, 'reopened handoff consumption changed')
                 public_skill = recheck_public_skill()
                 reopened = attempts()
                 inspected = adapter.inspections[inspection_offset:]
@@ -293,7 +308,7 @@ def run(root, fail_joined=False, *, fault=False, _test_available_bytes=None):
                     refusal_cause = str(exc.__cause__) if exc.__cause__ else None
                 else:
                     raise RuntimeError('join evidence accepted cancelled incomplete pair')
-                return None, {'mode': 'fault', 'base': base, 'jobs': ids,
+                return None, {'mode': 'fault', 'base': base, 'jobs': ids, 'handoff': handoff,
                               'original_attempts': original, 'reopened_attempts': reopened, 'broker_sync': broker_sync,
                               'worker_pids': pids, 'starts_before': starts_before, 'starts_after': list(adapter.starts),
                               'reopened_inspections': inspected,
@@ -386,6 +401,7 @@ def run(root, fail_joined=False, *, fault=False, _test_available_bytes=None):
             conn = sqlite3.connect(state / 'db/proctor.db', isolation_level=None); conn.row_factory = sqlite3.Row
             side = sqlite3.connect(root / 'side.sqlite', isolation_level=None)
             gate = make_gate(conn, side)
+            require(handoff_evidence() == handoff, 'reopened handoff consumption changed')
             validator = LabSupervisor(conn, side, store, {jid: identity}, common.load_project)
             validator.settings = settings
             require(validator.verify_joined_result(gate, trusted), 'reopened joined verification failed')
@@ -398,7 +414,7 @@ def run(root, fail_joined=False, *, fault=False, _test_available_bytes=None):
                         'reopened sibling validation mismatch')
             require(git_source('rev-parse', 'refs/heads/main') == base, 'source head moved')
             receipt = {'schema': 1, 'project': 'example', 'job_id': jid, 'candidate_sha': joined, 'check': 'joined-registered-and-whitespace', 'passed': True}
-            evidence = {'base': base, 'source_head': git_source('rev-parse', 'refs/heads/main'), 'jobs': ids, 'broker_sync': broker_sync,
+            evidence = {'base': base, 'source_head': git_source('rev-parse', 'refs/heads/main'), 'jobs': ids, 'handoff': handoff, 'broker_sync': broker_sync,
                         'candidates': candidates, 'joined': joined, 'parents': joined_result['parents'],
                         'tree': joined_result['tree'], 'worker_pids': pids, 'reopened_verified': True,
                         'barrier': {'observed_ns': barrier_observed_ns, 'release_ns': barrier_release_ns,

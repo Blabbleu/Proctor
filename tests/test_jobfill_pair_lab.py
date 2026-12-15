@@ -21,6 +21,14 @@ def enough_real_disk():
 
 
 class JobfillPairLabTests(unittest.TestCase):
+    def assert_handoff(self, handoff, jobs):
+        self.assertEqual(set(handoff), {'digest', 'jobs', 'scope', 'authority', 'consumed_digest'})
+        self.assertRegex(handoff['digest'], r'^[0-9a-f]{64}$')
+        self.assertEqual(handoff['jobs'], jobs)
+        self.assertEqual(handoff['scope'], 'mock-only')
+        self.assertEqual(handoff['authority'], 'none')
+        self.assertEqual(handoff['consumed_digest'], handoff['digest'])
+
     def test_queue_snapshot_rejects_third_activity_and_changed_sibling_sets(self):
         import sqlite3
         from jobfill_pair_lab import queue_snapshot
@@ -87,6 +95,7 @@ class JobfillPairLabTests(unittest.TestCase):
             self.assertEqual(saved['schema'], 1)
             self.assertIs(saved['passed'], True)
             detail = json.loads(evidence.read_text())
+            self.assert_handoff(detail['handoff'], detail['jobs'])
             self.assertEqual([r['job'] for r in detail['broker_sync']], detail['jobs'])
             self.assertEqual(len({r['request'] for r in detail['broker_sync']}), 2)
             for transfer in detail['broker_sync']:
@@ -141,6 +150,7 @@ class JobfillPairLabTests(unittest.TestCase):
         self.assertIsNone(result['receipt'])
         e = result['evidence']
         self.assertEqual(e['mode'], 'fault')
+        self.assert_handoff(e['handoff'], e['jobs'])
         self.assertEqual(e['disk']['measurement_source'], 'synthetic-unit-test')
         self.assertEqual(len(e['original_attempts']), 2)
         self.assertEqual(e['original_attempts'], e['reopened_attempts'])
@@ -167,13 +177,53 @@ class JobfillPairLabTests(unittest.TestCase):
             self.assertIn('--fault cannot be combined', proc.stderr)
             self.assertFalse(receipt.exists())
 
+    def test_intake_closes_sqlite_before_first_running_pair_controller(self):
+        # Observe the real submit-to-controller transition, not a later restart.
+        script = '''
+import contextlib, sqlite3, sys, tempfile
+from pathlib import Path
+from unittest import mock
+sys.path.insert(0, sys.argv[1])
+import jobfill_pair_lab as lab
+original_connect = sqlite3.connect
+connections = []
+def connect(*args, **kwargs):
+    conn = original_connect(*args, **kwargs)
+    if str(args[0]).endswith('/state/db/proctor.db'):
+        connections.append(conn)
+        if len(connections) == 1:
+            from proctor.running_pair import RunningPairSupervisor
+            global original_init
+            original_init = RunningPairSupervisor.__init__
+            stack.enter_context(mock.patch.object(RunningPairSupervisor, '__init__', checked_init))
+    return conn
+def checked_init(self, conn, *args, **kwargs):
+    if len(connections) < 2 or conn is connections[0]:
+        raise AssertionError('intake connection was not reopened before controller')
+    try:
+        connections[0].execute('SELECT 1')
+    except sqlite3.ProgrammingError:
+        pass
+    else:
+        raise AssertionError('intake connection remains open before controller')
+    return original_init(self, conn, *args, **kwargs)
+with tempfile.TemporaryDirectory() as tmp:
+    with contextlib.ExitStack() as stack:
+        stack.enter_context(mock.patch.object(sqlite3, 'connect', connect))
+        receipt, evidence = lab.run(Path(tmp), _test_available_bytes=lambda: 100*1024**3)
+        assert receipt['passed'] and evidence['reopened_verified']
+'''
+        proc = subprocess.run([sys.executable, '-B', '-c', script, str(ROOT / 'examples')],
+                              capture_output=True, text=True, timeout=300, env=os.environ.copy())
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+
     def test_controlled_synthetic_capacity_pair_without_rsync(self):
         # Only the in-process test API accepts injection, never the CLI.
         script = ("import json,sys,tempfile; from pathlib import Path; "
                   "sys.path.insert(0,sys.argv[1]); from jobfill_pair_lab import run; "
                   "t=tempfile.TemporaryDirectory(); "
                   "receipt,evidence=run(Path(t.name), _test_available_bytes=lambda: 100*1024**3); "
-                  "print(json.dumps({'receipt':receipt,'disk':evidence['disk'],'public':evidence['public_skill'],'queue':evidence['serial_queue'],'jobs':evidence['jobs'],'pids':evidence['worker_pids']})); t.cleanup()")
+                  "print(json.dumps({'receipt':receipt,'disk':evidence['disk'],'public':evidence['public_skill'],'queue':evidence['serial_queue'],'jobs':evidence['jobs'],'handoff':evidence['handoff'],'pids':evidence['worker_pids']})); t.cleanup()")
         env = os.environ.copy()
         env.pop('PROCTOR_PAIR_TEST_RSYNC', None)
         proc = subprocess.run([sys.executable, '-B', '-c', script, str(ROOT / 'examples')],
@@ -181,6 +231,7 @@ class JobfillPairLabTests(unittest.TestCase):
         self.assertEqual(proc.returncode, 0, proc.stderr)
         result = json.loads(proc.stdout)
         self.assertTrue(result['receipt']['passed'])
+        self.assert_handoff(result['handoff'], result['jobs'])
         self.assertEqual(result['disk']['measurement_source'], 'synthetic-unit-test')
         self.assertEqual(len(result['disk']['claims']), 2)
         public = result['public']
