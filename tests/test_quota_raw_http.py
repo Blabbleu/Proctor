@@ -1,5 +1,6 @@
 """Raw provider usage tests; transports and bearer values are synthetic."""
 import json
+import datetime
 import sqlite3
 import sys
 import types
@@ -17,6 +18,7 @@ class RawQuotaTests(unittest.TestCase):
     def setUp(self):
         self.payload = None
         self.status = 200
+        self.response_headers = {}
         self.reads = []
         self.settings = {'quota': {'enabled': True, 'require_fresh': True}}
         self.headers = {'authorization': 'Bearer offline', 'chatgpt-account-id': 'offline-account'}
@@ -41,7 +43,7 @@ class RawQuotaTests(unittest.TestCase):
         self.reads.append((url, headers))
         self.assertEqual(headers['Authorization'], 'Bearer offline')
         raw = self.payload if isinstance(self.payload, str) else json.dumps(self.payload)
-        return httpx.Response(self.status, content=raw, request=httpx.Request('GET', url))
+        return httpx.Response(self.status, content=raw, headers=self.response_headers, request=httpx.Request('GET', url))
 
     def authorize(self, provider, model):
         return broker.authorize_subscription_send(provider, 'offline', self.settings,
@@ -81,6 +83,54 @@ class RawQuotaTests(unittest.TestCase):
             self.status = status
             with self.subTest(status=status), self.assertRaisesRegex(RuntimeError, 'quota'):
                 self.authorize('openai-codex', 'gpt-6.1-terra')
+
+    def test_supplied_deadlines_and_http_age(self):
+        t = 1800000000
+        iso = lambda n: datetime.datetime.fromtimestamp(n, datetime.timezone.utc).isoformat()
+        with mock.patch.object(broker, 'now', return_value=t):
+            for provider, model in [('openai-codex', 'gpt-test'), ('anthropic', 'claude-sonnet-4-6')]:
+                for value, allowed in [(t+100, True), (t, False), (t-1, False), (None, False),
+                                       ('bad', False), (True, False)]:
+                    self.payload = self.codex() if provider == 'openai-codex' else self.claude()
+                    window = (self.payload['rate_limit']['primary_window'] if provider == 'openai-codex'
+                              else self.payload['five_hour'])
+                    window['reset_at' if provider == 'openai-codex' else 'resets_at'] = (
+                        iso(value) if provider == 'anthropic' and type(value) is int else value)
+                    with self.subTest(provider=provider, value=value):
+                        if allowed:
+                            self.authorize(provider, model)
+                        else:
+                            with self.assertRaises(RuntimeError):
+                                self.authorize(provider, model)
+                self.payload = self.codex() if provider == 'openai-codex' else self.claude()
+                for age, allowed in [('0', True), ('600', True), ('601', False), ('-1', False), ('bad', False)]:
+                    self.response_headers = {'Age': age}
+                    with self.subTest(provider=provider, age=age):
+                        if allowed:
+                            self.authorize(provider, model)
+                        else:
+                            with self.assertRaises(RuntimeError):
+                                self.authorize(provider, model)
+                self.response_headers = {}
+
+    def test_all_supplied_window_resets_are_checked(self):
+        t = 1800000000
+        iso = lambda n: datetime.datetime.fromtimestamp(n, datetime.timezone.utc).isoformat()
+        with mock.patch.object(broker, 'now', return_value=t):
+            for provider, model, names in [('openai-codex', 'gpt-test', ('primary_window', 'secondary_window')),
+                                           ('anthropic', 'claude-sonnet-test', ('five_hour', 'seven_day', 'seven_day_opus', 'seven_day_sonnet'))]:
+                for name in names:
+                    with self.subTest(provider=provider, window=name):
+                        self.payload = self.codex() if provider == 'openai-codex' else self.claude()
+                        if name.startswith('seven_day_'):
+                            self.payload[name] = {'utilization': 2}
+                        window = self.payload['rate_limit'][name] if provider == 'openai-codex' else self.payload[name]
+                        field = 'reset_at' if provider == 'openai-codex' else 'resets_at'
+                        window[field] = t + 10 if provider == 'openai-codex' else iso(t + 10)
+                        self.authorize(provider, model)
+                        window[field] = 'invalid'
+                        with self.assertRaises(RuntimeError):
+                            self.authorize(provider, model)
 
     def test_anthropic_non_oauth_credential_stops_before_read(self):
         with self.assertRaisesRegex(RuntimeError, 'quota'):

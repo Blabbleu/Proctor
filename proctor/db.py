@@ -133,7 +133,8 @@ CREATE TABLE IF NOT EXISTS quota (
   util_7d REAL,
   status TEXT,
   overage_status TEXT,
-  source TEXT
+  source TEXT,
+  reset_deadline REAL                -- earliest supplied window reset, if any
 );
 CREATE TABLE IF NOT EXISTS outbox (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -214,6 +215,19 @@ INSERT INTO quota SELECT * FROM quota_v1;
 DROP TABLE quota_v1;
 COMMIT;
 """)
+    # Old observations did not preserve reset metadata. Invalidate them rather
+    # than interpreting lost metadata as evidence that no reset was supplied.
+    # Serialize initialization so concurrent starters cannot race the ALTER.
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        columns = {r[1] for r in conn.execute("PRAGMA table_info(quota)")}
+        if 'reset_deadline' not in columns:
+            conn.execute("ALTER TABLE quota ADD COLUMN reset_deadline REAL")
+            conn.execute("UPDATE quota SET status='invalid quota windows'")
+        conn.execute("COMMIT")
+    except BaseException:
+        conn.execute("ROLLBACK")
+        raise
 
 
 def event(conn, job_id, kind, msg, **data):

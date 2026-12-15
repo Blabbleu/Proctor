@@ -8,8 +8,9 @@ class Request:
 
 
 class Response:
-    def __init__(self, status_code, *, content=None, json=None, request=None):
+    def __init__(self, status_code, *, content=None, json=None, request=None, headers=None):
         self.status_code, self.request = status_code, request
+        self.headers = {k.lower(): v for k, v in (headers or {}).items()}
         self.content = (json_module.dumps(json).encode() if json is not None else
                         content.encode() if isinstance(content, str) else content)
 

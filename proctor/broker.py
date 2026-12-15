@@ -158,6 +158,34 @@ def _quota_number(value, low, high):
         return False
 
 
+def _quota_timestamp(value):
+    if not isinstance(value, str):
+        raise ValueError('timestamp must be a string')
+    parsed = datetime.datetime.fromisoformat(value)
+    if parsed.tzinfo is None or parsed.utcoffset() is None:
+        raise ValueError('timestamp requires timezone')
+    return parsed.timestamp()
+
+
+def _quota_reset(window, field, current, numeric=False):
+    if field not in window:
+        return None
+    value = window[field]
+    deadline = value if numeric else _quota_timestamp(value)
+    if not _quota_number(deadline, 0, float('inf')) or deadline <= current:
+        raise ValueError('invalid or expired quota reset')
+    return deadline
+
+
+def _quota_deadline_valid(q, current):
+    try:
+        deadline = q['reset_deadline']
+    except (KeyError, IndexError):
+        # A pre-migration ledger cannot prove which reset metadata was lost.
+        return False
+    return deadline is None or (_quota_number(deadline, 0, float('inf')) and deadline > current)
+
+
 def _quota_reading_complete(q, max_age=QUOTA_MAX_AGE):
     if q is None:
         return False
@@ -165,6 +193,7 @@ def _quota_reading_complete(q, max_age=QUOTA_MAX_AGE):
     return (_quota_number(t, 0, float('inf'))
             and _quota_number(q['ts'], 0, t)
             and t - q['ts'] <= max_age
+            and _quota_deadline_valid(q, t)
             and q['source'] != 'ambiguous-codex-windows'
             and _quota_number(q['util_5h'], 0, 1)
             and _quota_number(q['util_7d'], 0, 1))
@@ -183,6 +212,8 @@ def quota_block_reason(conn, settings, provider="anthropic"):
     if q is None:
         return None if not g.get("require_fresh", False) else QuotaUnknown("no quota reading yet")
     lbl = PROVIDER_LABEL[provider]
+    if not _quota_deadline_valid(q, now()):
+        return QuotaUnknown(f'{lbl} quota reset expired or invalid')
     if provider == 'openai-codex' and q['util_5h'] is None and q['util_7d'] is not None:
         return QuotaUnknown(f'{lbl} weekly-only quota is missing the session window')
     if g.get("require_fresh", False):
@@ -274,9 +305,17 @@ def authorize_subscription_send(provider, token, settings, headers=None, *, mode
             response.raise_for_status()
             if response.status_code != 200:
                 raise ValueError('unexpected usage response')
+            age_values = (response.headers.get_list('age') if hasattr(response.headers, 'get_list')
+                          else [response.headers['age']] if 'age' in response.headers else [])
+            if len(age_values) > 1 or (age_values and
+                    (not re.fullmatch(r'[0-9]{1,10}', age_values[0]) or int(age_values[0]) > QUOTA_MAX_AGE)):
+                raise ValueError('invalid or stale usage response age')
             payload = json.loads(response.content, object_pairs_hook=unique_object, parse_constant=invalid_constant)
         if not isinstance(payload, dict):
             raise ValueError('invalid usage response')
+        current = now()
+        if not _quota_number(current, 0, float('inf')):
+            raise ValueError('invalid current time')
         if provider == 'openai-codex':
             limits = payload['rate_limit']
             if not isinstance(limits, dict):
@@ -292,6 +331,7 @@ def authorize_subscription_send(provider, token, settings, headers=None, *, mode
                 seconds, value = window['limit_window_seconds'], window['used_percent']
                 if type(seconds) is not int or seconds not in (18000, 604800) or seconds in durations or not _quota_number(value, 0, 100):
                     raise ValueError('unverified Codex windows')
+                _quota_reset(window, 'reset_at', current, numeric=True)
                 durations[seconds] = value
             if set(durations) != {18000, 604800}:
                 raise ValueError('incomplete Codex windows')
@@ -301,6 +341,7 @@ def authorize_subscription_send(provider, token, settings, headers=None, *, mode
                 window = payload[key]
                 if not isinstance(window, dict):
                     raise ValueError('invalid Anthropic window')
+                _quota_reset(window, 'resets_at', current)
                 value = window['utilization']
                 # Hermes accepts either fraction or percent without a unit marker.
                 # Values in (0,1] are ambiguous: do not mistake 100% for 1%.
@@ -325,7 +366,7 @@ def authorize_subscription_send(provider, token, settings, headers=None, *, mode
         raise RuntimeError('subscription quota unavailable, incomplete or blocked') from None
 
 
-def record_quota(conn, headers, source="gateway", provider="anthropic", observed_at=None):
+def record_quota(conn, headers, source="gateway", provider="anthropic", observed_at=None, reset_deadline=None):
     # Header names are case insensitive. Any repeated quota field is ambiguous,
     # even if the two spellings or values happen to agree.
     h, duplicate = {}, False
@@ -375,10 +416,10 @@ def record_quota(conn, headers, source="gateway", provider="anthropic", observed
             u5 = u7 = None
     # Always replace an old row, including when a response contains no usable
     # quota fields. Otherwise a bad new reading silently retains old approval.
-    conn.execute("INSERT INTO quota(id,ts,util_5h,util_7d,status,overage_status,source) VALUES (?,?,?,?,?,?,?) "
+    conn.execute("INSERT INTO quota(id,ts,util_5h,util_7d,status,overage_status,source,reset_deadline) VALUES (?,?,?,?,?,?,?,?) "
                  "ON CONFLICT(id) DO UPDATE SET ts=excluded.ts, util_5h=excluded.util_5h, util_7d=excluded.util_7d, "
-                 "status=excluded.status, overage_status=excluded.overage_status, source=excluded.source",
-                 (QUOTA_ROW[provider], now() if observed_at is None else observed_at, u5, u7, st, ov, source))
+                 "status=excluded.status, overage_status=excluded.overage_status, source=excluded.source, reset_deadline=excluded.reset_deadline",
+                 (QUOTA_ROW[provider], now() if observed_at is None else observed_at, u5, u7, st, ov, source, reset_deadline))
     return u5, u7, ov
 
 
@@ -1268,7 +1309,7 @@ def refresh_quota_if_stale(conn, provider, max_age=QUOTA_MAX_AGE, require_fresh=
     if require_fresh:
         if _quota_reading_complete(q, max_age):
             return False
-    elif q is not None and now() - q["ts"] <= max_age:
+    elif q is not None and now() - q["ts"] <= max_age and _quota_deadline_valid(q, now()):
         return False
     try:
         handle_quota(conn, None, {"provider": provider})
@@ -1426,10 +1467,7 @@ def handle_quota(conn, req, payload):
         if not isinstance(fetched, str):
             raise RuntimeError("invalid usage timestamp")
         try:
-            parsed = datetime.datetime.fromisoformat(fetched)
-            if parsed.tzinfo is None or parsed.utcoffset() is None:
-                raise ValueError("timestamp requires timezone")
-            observed_at = parsed.timestamp()
+            observed_at = _quota_timestamp(fetched)
         except (ValueError, OverflowError, OSError) as exc:
             raise RuntimeError("invalid usage timestamp") from exc
         current = now()
@@ -1441,6 +1479,7 @@ def handle_quota(conn, req, payload):
         labels = {'openai-codex': {'Session': '5h', 'Weekly': '7d'},
                   'anthropic': {'Current session': '5h', 'Current week': '7d', 'Opus week': 'opus', 'Sonnet week': 'sonnet'}}.get(provider, {})
         buckets = {}
+        deadlines = []
         for window in windows:
             if not isinstance(window, dict) or not isinstance(window.get('label'), str):
                 raise RuntimeError("invalid usage window label")
@@ -1450,6 +1489,12 @@ def handle_quota(conn, req, payload):
             value = window.get('used_percent')
             if not _quota_number(value, 0, 100):
                 raise RuntimeError("invalid usage window")
+            try:
+                deadline = _quota_reset(window, 'resets_at', current)
+            except (ValueError, OverflowError, OSError) as exc:
+                raise RuntimeError('invalid or expired usage reset') from exc
+            if deadline is not None:
+                deadlines.append(deadline)
             buckets[label] = value
         u5, u7 = buckets.get('5h'), buckets.get('7d')
         if u5 is None and u7 is None:
@@ -1472,7 +1517,8 @@ def handle_quota(conn, req, payload):
         # perform only their final upsert, without an invalid intermediate row.
         record_quota(conn, [], source="hermes usage", provider=provider)
         raise
-    record_quota(conn, hdr, source="hermes usage", provider=provider, observed_at=observed_at)
+    record_quota(conn, hdr, source="hermes usage", provider=provider, observed_at=observed_at,
+                 reset_deadline=min(deadlines) if deadlines else None)
     return {"provider": provider, "util_5h": u5 / 100 if u5 is not None else None,
             "util_7d": u7 / 100 if u7 is not None else None}
 

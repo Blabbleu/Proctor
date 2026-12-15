@@ -130,6 +130,17 @@ class PairQuotaTests(unittest.TestCase):
             self.reserve()
         self.c.rollback()
 
+    def test_expired_supplied_reset_blocks_lab_pair_and_replay(self):
+        self.c.execute('BEGIN IMMEDIATE')
+        self.c.execute('UPDATE quota SET reset_deadline=? WHERE id=2', (NOW+1,))
+        self.reserve()
+        for deadline in (NOW, NOW-1, 'invalid'):
+            with self.subTest(deadline=deadline):
+                self.c.execute('UPDATE quota SET reset_deadline=? WHERE id=2', (deadline,))
+                with self.assertRaises(self.pq.PairQuotaError):
+                    self.reserve()
+        self.c.rollback()
+
     def test_shared_budget_and_real_lock_contention(self):
         self.c.execute('BEGIN IMMEDIATE')
         self.reserve()

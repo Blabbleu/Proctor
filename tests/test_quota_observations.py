@@ -7,7 +7,7 @@ from types import SimpleNamespace
 from unittest.mock import patch, Mock
 import io
 
-from proctor import broker, db
+from proctor import broker, common, db
 
 T = 1800000000.0
 A = 'anthropic-ratelimit-unified-'
@@ -57,6 +57,77 @@ class ObservationTests(unittest.TestCase):
                     with self.assertRaises((ValueError, RuntimeError)):
                         self.refresh(provider, {**doc, **change})
                     self.assertIsNotNone(broker.quota_block_reason(self.conn, STRICT, provider))
+
+    def test_supplied_reset_expiration_and_selection(self):
+        iso = lambda n: datetime.datetime.fromtimestamp(n, datetime.timezone.utc).isoformat()
+        for provider, labels in [('openai-codex', ['Session', 'Weekly']),
+                                 ('anthropic', ['Current session', 'Current week'])]:
+            for deadline in [iso(T-1), iso(T), None, '', 'invalid', '2030-01-01T00:00:00', 12]:
+                doc = self.document(provider, labels)
+                doc['windows'][1]['resets_at'] = deadline
+                self.refresh(provider, self.document(provider, labels))
+                with self.subTest(provider=provider, deadline=deadline):
+                    with self.assertRaises(RuntimeError):
+                        self.refresh(provider, doc)
+                    self.assertIsNotNone(broker.quota_selection_reason(self.conn, STRICT, provider))
+            doc = self.document(provider, labels)
+            doc['windows'][1]['resets_at'] = iso(T+10)
+            self.refresh(provider, doc)
+            self.assertIsNone(broker.quota_selection_reason(self.conn, STRICT, provider))
+            with patch.object(broker, 'now', return_value=T+10):
+                self.assertIsNotNone(broker.quota_selection_reason(self.conn, STRICT, provider))
+                self.assertIsNotNone(broker.quota_block_reason(self.conn, {'quota': {'enabled': True}}, provider))
+                with patch.object(broker, 'handle_quota', side_effect=RuntimeError('offline')) as refresh:
+                    self.assertFalse(broker.refresh_quota_if_stale(self.conn, provider))
+                    refresh.assert_called_once()
+
+    def test_reset_expiry_holds_role_and_reviewer_without_fallback(self):
+        iso = lambda n: datetime.datetime.fromtimestamp(n, datetime.timezone.utc).isoformat()
+        cases = [('openai-codex', ['Session', 'Weekly'], 'gpt-test', 'claude-test', 'for_anthropic', 'claude-test'),
+                 ('anthropic', ['Current session', 'Current week'], 'claude-test', 'gpt-test', 'for_openai-codex', 'gpt-test')]
+        for provider, labels, primary, fallback, review_key, author in cases:
+            with self.subTest(provider=provider):
+                doc = self.document(provider, labels)
+                doc['windows'][0]['resets_at'] = iso(T+10)
+                self.refresh(provider, doc)
+                project = {'id': 'offline', 'roles': {'dev': {'model': primary, 'fallback_model': fallback}}}
+                settings = {'quota': STRICT['quota'], 'review': {review_key: [primary, fallback]}}
+                route = lambda p: broker.quota_selection_reason(self.conn, settings, p)
+                job = {'harness': 'test', 'model': author}
+                with patch.object(broker, 'model_allowed', return_value=True), \
+                     patch.object(broker, 'handle_quota', side_effect=RuntimeError('offline')):
+                    self.assertEqual(common.role_model(project, 'dev', route), primary)
+                    self.assertEqual(broker.pick_reviewer(self.conn, settings, project, job)[0], primary)
+                    with patch.object(broker, 'now', return_value=T+10):
+                        with self.assertRaises(common.ProjectError):
+                            common.role_model(project, 'dev', route)
+                        selected, skipped = broker.pick_reviewer(self.conn, settings, project, job)
+                        self.assertIsNone(selected)
+                        self.assertEqual(len(skipped), 1)
+
+    def test_quota_schema_upgrade_preserves_existing_rows(self):
+        from proctor.ledger_contract import _normalize
+        reference = sqlite3.connect(':memory:', isolation_level=None)
+        self.addCleanup(reference.close)
+        db.init(reference)
+        fresh_schema = _normalize(reference.execute("SELECT sql FROM sqlite_schema WHERE name='quota'").fetchone()[0])
+        for legacy in (False, True):
+            with self.subTest(legacy=legacy):
+                conn = sqlite3.connect(':memory:', isolation_level=None)
+                self.addCleanup(conn.close)
+                conn.row_factory = sqlite3.Row
+                constraint = ' CHECK (id = 1)' if legacy else ''
+                conn.execute('CREATE TABLE quota (id INTEGER PRIMARY KEY' + constraint + ', ts REAL NOT NULL, '
+                             'util_5h REAL, util_7d REAL, status TEXT, overage_status TEXT, source TEXT)')
+                conn.execute('INSERT INTO quota VALUES (1, ?, .1, .2, NULL, NULL, ?)', (T, 'synthetic'))
+                db.init(conn)
+                db.init(conn)
+                self.assertEqual(_normalize(conn.execute("SELECT sql FROM sqlite_schema WHERE name='quota'").fetchone()[0]), fresh_schema)
+                row = conn.execute('SELECT * FROM quota').fetchone()
+                self.assertEqual((row['ts'], row['util_5h'], row['util_7d'], row['reset_deadline']), (T, .1, .2, None))
+                self.assertIsNotNone(broker.quota_selection_reason(conn, STRICT, 'anthropic'))
+                broker.record_quota(conn, [(A+'5h-utilization', '.1'), (A+'7d-utilization', '.2')])
+                self.assertIsNone(broker.quota_selection_reason(conn, STRICT, 'anthropic'))
 
     def test_strict_labels_bounds_duplicates_and_weekly_only(self):
         provider = 'openai-codex'

@@ -158,6 +158,40 @@ class TransportQuotaTests(unittest.TestCase):
                 self.assertEqual(self.checked, [(provider, 'a', True), (provider, 'b', True)])
                 self.assertEqual([p[1] for p in self.posts], ['Bearer a', 'Bearer b'])
 
+    def test_401_rotated_credential_rejects_expired_or_cached_usage(self):
+        t = 1800000000
+        for provider, kind in [('anthropic', 'gateway'), ('anthropic', 'count'), ('anthropic', 'review'),
+                               ('openai-codex', 'gateway'), ('openai-codex', 'review')]:
+            for fault in ('expired', 'cached', 'fresh'):
+                with self.subTest(provider=provider, kind=kind, fault=fault):
+                    self.readings, self.responses, self.checked, self.posts = [[2, 3], [2, 3]], [401, 200], [], []
+                    def fetch(client, url, headers, **kwargs):
+                        response = self.fetch(url, headers, **kwargs)
+                        payload = json.loads(response.content)
+                        age = '0'
+                        if headers['Authorization'] == 'Bearer b':
+                            if fault == 'cached':
+                                age = '601'
+                            if fault == 'expired':
+                                if provider == 'openai-codex':
+                                    payload['rate_limit']['secondary_window']['reset_at'] = t - 1
+                                else:
+                                    payload['seven_day']['resets_at'] = datetime.datetime.fromtimestamp(t-1, datetime.timezone.utc).isoformat()
+                        return httpx.Response(200, content=json.dumps(payload), headers={'Age': age}, request=httpx.Request('GET', url))
+                    with mock.patch.object(broker, 'now', return_value=t), mock.patch.object(httpx.Client, 'get', fetch):
+                        if kind == 'review':
+                            if fault == 'fresh':
+                                self.review(provider)
+                            else:
+                                with self.assertRaisesRegex(RuntimeError, 'quota'):
+                                    self.review(provider)
+                        else:
+                            gw = self.gateway(provider, kind == 'count')
+                            if fault != 'fresh':
+                                self.assertEqual(gw._block.call_args.args[3], 'quota')
+                    self.assertEqual(self.checked, [(provider, 'a', True), (provider, 'b', True)])
+                    self.assertEqual([p[1] for p in self.posts], ['Bearer a', 'Bearer b'] if fault == 'fresh' else ['Bearer a'])
+
     def test_account_mismatch_and_unverified_duration_hold(self):
         self.readings = [[2, 3]]
         with self.assertRaisesRegex(RuntimeError, 'quota'):
