@@ -3,8 +3,10 @@ import datetime
 import json
 import sqlite3
 import subprocess
+import tempfile
 import time
 import unittest
+from pathlib import Path
 from unittest import mock
 
 from proctor import broker, db, supervisor
@@ -22,7 +24,9 @@ class SerialQuotaFairness(unittest.TestCase):
         self.settings = {'quota': {'enabled': True, 'require_fresh': True},
                          'runner': {'min_free_disk_gb': 0}}
         self.project = {'id': 'fixture', 'base_branch': 'main', 'limits': {'task_minutes': 60}}
-        for name, value in [('load_settings', lambda: self.settings),
+        state = self.enterContext(tempfile.TemporaryDirectory())
+        for name, value in [('STATE', Path(state)),
+                            ('load_settings', lambda: self.settings),
                             ('load_project', lambda _: self.project),
                             ('docker', mock.Mock(side_effect=AssertionError('docker forbidden'))),
                             ('remaining_allowance', lambda *args: (1, {}))]:
