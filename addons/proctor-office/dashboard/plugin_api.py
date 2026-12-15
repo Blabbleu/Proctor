@@ -31,6 +31,34 @@ router = APIRouter()
 ACTIVE = ('implementing', 'repairing', 'preparing', 'validating', 'publishing')
 WAITING = ('queued', 'waiting_quota')
 
+# Only bounded raw metadata crosses the SQLite boundary.  Parsing in Python
+# avoids SQLite's JSON extraction producing invalid UTF-8 for escaped surrogates.
+ROLE_META_SQL = "CASE WHEN typeof(meta)='text' AND length(CAST(meta AS BLOB))<=16384 THEN CAST(meta AS BLOB) END AS role_meta"
+ROLE = re.compile(r'[a-z][a-z0-9_-]{0,30}', re.ASCII)
+
+def projected_role(meta):
+    if meta is None:
+        return None
+    def unique_pairs(pairs):
+        result = {}
+        for key, value in pairs:
+            if key in result:
+                raise ValueError('duplicate metadata key')
+            result[key] = value
+        return result
+    def reject_constant(_value):
+        raise ValueError('invalid JSON constant')
+    try:
+        data = json.loads(meta.decode('utf-8'), object_pairs_hook=unique_pairs, parse_constant=reject_constant)
+        role = data.get('role') if isinstance(data, dict) else None
+        return role if isinstance(role, str) and ROLE.fullmatch(role) and not _SENSITIVE.search(role) else None
+    except (ValueError, UnicodeError, RecursionError):
+        return None
+
+def project_role(row):
+    row['role'] = projected_role(row.pop('role_meta'))
+    return row
+
 UNITS = [('proctor-supervisor.service', Path('/var/lib/proctor/db/proctor.db')),
          ('swe-supervisor.service', Path('/var/lib/swe-pilot/db/swe.db'))]
 
@@ -96,14 +124,14 @@ def snapshot(path):
             marks = ','.join('?' for _ in states)
             sql = f"""SELECT id, project, substr(title,1,200) title, state, substr(step,1,80) step,
                        substr(model,1,100) model, harness, round, created_at,
-                       CASE WHEN json_valid(meta) THEN substr(json_extract(meta,'$.role'),1,64) END AS role
+                       {ROLE_META_SQL}
                        FROM jobs WHERE state {'NOT IN' if invert else 'IN'} ({marks})
                        ORDER BY coalesce(finished_at,started_at,created_at) DESC,id LIMIT ?"""
             rows = list(db.execute(sql, (*states,limit+1)))
             groups[group+'_more'] = len(rows)>limit
             desks = []
             for row in rows[:limit]:
-                desk = dict(row)
+                desk = project_role(dict(row))
                 desk['role'] = desk['role'] or ''
                 desk['department'] = department(desk['state'],desk['role'])
                 desk['events'] = [dict(e) for e in db.execute('SELECT ts,substr(kind,1,48) kind FROM events WHERE job_id=? ORDER BY id DESC LIMIT 6',(desk['id'],))]
@@ -140,10 +168,10 @@ def job_detail(job_id: str, instance: str | None = None, before: int | None = Qu
         with closing(sqlite3.connect(path.absolute().as_uri()+'?mode=ro',uri=True,timeout=1)) as db:
             db.row_factory=sqlite3.Row
             db.execute('PRAGMA query_only=ON'); db.execute('PRAGMA trusted_schema=OFF'); db.execute('BEGIN')
-            row=db.execute("""SELECT id,project,substr(title,1,180) title,substr(goal,1,1001) goal,substr(acceptance,1,8000) acceptance,
+            row=db.execute(f"""SELECT id,project,substr(title,1,180) title,substr(goal,1,1001) goal,substr(acceptance,1,8000) acceptance,
                    state,substr(step,1,80) step,substr(reason,1,1001) reason,substr(model,1,100) model,harness,round,
                    base_branch,base_commit,candidate_commit,cancel_requested,started_at,finished_at,created_at,
-                   CASE WHEN json_valid(meta) THEN substr(json_extract(meta,'$.role'),1,64) END role FROM jobs WHERE id=?""",(job_id,)).fetchone()
+                   {ROLE_META_SQL} FROM jobs WHERE id=?""",(job_id,)).fetchone()
             if row is None: raise HTTPException(404,'Unknown job')
             sums='count(*) requests, sum(cost_usd) cost_usd, sum(input) input, sum(output) output, sum(cache_read) cache_read, sum(cache_write) cache_write'
             usage=dict(db.execute(f'SELECT {sums} FROM usage WHERE job_id=?',(job_id,)).fetchone())
@@ -155,7 +183,7 @@ def job_detail(job_id: str, instance: str | None = None, before: int | None = Qu
             older=events[49]['id'] if len(events)>50 else None
             events=events[:50]
             for e in events:e['message']=clean_message(e['message'])
-            job=dict(row)
+            job=project_role(dict(row))
             for k in ('goal','reason','title'):job[k]=clean_message(job[k] or '')
             try:criteria=json.loads(job['acceptance'] or '[]')
             except ValueError:criteria=[]
@@ -602,19 +630,11 @@ def runs(instance:str,project:str=Query('',max_length=96),state:str=Query('',max
         if value: where.append(field+'=?');args.append(value)
     if q: where.append('(instr(lower(title),lower(?))>0 OR instr(id,?)>0)');args.extend([q,q])
     if before is not None:where.append('rowid<?');args.append(before)
-    # Do not return metadata wholesale or parse unbounded/invalid ledger JSON.
-    # Only a bounded string role is suitable for the runs table.
-    sql="""SELECT rowid cursor,id,project,substr(title,1,180) title,state,harness,model,created_at,cancel_requested,
+    sql=f"""SELECT rowid cursor,id,project,substr(title,1,180) title,state,harness,model,created_at,cancel_requested,
            CASE WHEN typeof(round)='integer' AND round BETWEEN 0 AND 2147483647 THEN round END round,
-           CASE WHEN typeof(meta)='text' AND length(CAST(meta AS BLOB))<=16384 THEN
-             CASE WHEN json_valid(meta) THEN
-               CASE WHEN json_type(meta,'$.role')='text' THEN substr(json_extract(meta,'$.role'),1,64) END
-             END
-           END role FROM jobs"""
+           {ROLE_META_SQL} FROM jobs"""
     with ledger(path) as db:
-        rows=[dict(r) for r in db.execute(sql+(' WHERE '+' AND '.join(where) if where else '')+' ORDER BY rowid DESC LIMIT 41',args)]
-    for row in rows:
-        if row['role'] is not None: row['role']=clean_message(row['role'])
+        rows=[project_role(dict(r)) for r in db.execute(sql+(' WHERE '+' AND '.join(where) if where else '')+' ORDER BY rowid DESC LIMIT 41',args)]
     return dict(rows=rows[:40],next=rows[39]['cursor'] if len(rows)>40 else None)
 
 # Browser clients must have read the authenticated view before an action. Neither
