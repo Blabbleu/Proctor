@@ -9,6 +9,10 @@ import types
 import unittest
 from unittest import mock
 
+try:
+    import httpx
+except ImportError:
+    import quota_http_stub as httpx
 from proctor import broker, common, db
 
 
@@ -25,14 +29,16 @@ class TransportQuotaTests(unittest.TestCase):
         self.responses = []
         agent = types.ModuleType('agent')
         agent.__path__ = []
-        usage = types.ModuleType('agent.account_usage')
-        usage.fetch_account_usage = self.fetch
         headers = types.ModuleType('agent.codex_headers')
         headers.codex_account_headers = lambda token: {'chatgpt-account-id': 'account-' + token}
-        self.mods = mock.patch.dict(sys.modules, {'agent': agent, 'agent.account_usage': usage, 'agent.codex_headers': headers})
+        credentials = types.ModuleType('agent.anthropic_credentials')
+        credentials._is_oauth_token = lambda token: token in ('a', 'b')
+        self.mods = mock.patch.dict(sys.modules, {'agent': agent, 'agent.codex_headers': headers,
+                                                 'agent.anthropic_credentials': credentials, 'httpx': httpx})
         self.mods.start()
         self.addCleanup(self.mods.stop)
-        self.stack = [mock.patch.object(broker, 'load_settings', return_value=self.settings),
+        self.stack = [mock.patch.object(httpx.Client, 'get', self.fetch),
+                      mock.patch.object(broker, 'load_settings', return_value=self.settings),
                       mock.patch.object(broker.http.client, 'HTTPSConnection', side_effect=self.connection),
                       mock.patch.object(broker.ssl, 'create_default_context', return_value=None)]
         for p in self.stack:
@@ -46,18 +52,21 @@ class TransportQuotaTests(unittest.TestCase):
             p.start()
             self.addCleanup(p.stop)
 
-    def fetch(self, provider, *, api_key, read_only):
-        self.checked.append((provider, api_key, read_only))
+    def fetch(self, url, headers, **kwargs):
+        provider = 'openai-codex' if 'chatgpt.com' in url else 'anthropic'
+        api_key = headers['Authorization'].removeprefix('Bearer ')
+        self.checked.append((provider, api_key, True))
         reading = self.readings.pop(0)
-        labels = ('Session', 'Weekly') if provider == 'openai-codex' else ('Current session', 'Current week')
-        windows = [types.SimpleNamespace(label=label, used_percent=value, scope='account')
-                   for label, value in zip(labels, reading)]
-        raw = {'rate_limit': {'allowed': True,
-                'primary_window': {'limit_window_seconds': 18000, 'used_percent': reading[0]},
-                'secondary_window': {'limit_window_seconds': 604800, 'used_percent': reading[1] if len(reading) > 1 else 0}}}
-        return types.SimpleNamespace(provider=provider, unavailable_reason=None,
-                fetched_at=datetime.datetime.now(datetime.timezone.utc), windows=windows, raw=raw,
-                source='usage_api' if provider == 'openai-codex' else 'oauth_usage_api')
+        if provider == 'openai-codex':
+            raw = {'rate_limit': {'allowed': True,
+                   'primary_window': {'limit_window_seconds': 18000, 'used_percent': reading[0]}}}
+            if len(reading) > 1:
+                raw['rate_limit']['secondary_window'] = {'limit_window_seconds': 604800, 'used_percent': reading[1]}
+        else:
+            raw = {'five_hour': {'utilization': reading[0]}}
+            if len(reading) > 1:
+                raw['seven_day'] = {'utilization': reading[1]}
+        return httpx.Response(200, content=json.dumps(raw), request=httpx.Request('GET', url))
 
     def connection(self, *args, **kwargs):
         outer = self
@@ -98,7 +107,7 @@ class TransportQuotaTests(unittest.TestCase):
         for provider, kind in [('anthropic', 'gateway'), ('anthropic', 'count'), ('anthropic', 'review'),
                                ('openai-codex', 'gateway'), ('openai-codex', 'review')]:
             with self.subTest(provider=provider, kind=kind):
-                self.readings, self.responses, self.checked, self.posts = [[1, 2]], [200], [], []
+                self.readings, self.responses, self.checked, self.posts = [[2, 3]], [200], [], []
                 if kind == 'review':
                     self.review(provider)
                 else:
@@ -130,7 +139,7 @@ class TransportQuotaTests(unittest.TestCase):
         for provider, kind in [('anthropic', 'gateway'), ('anthropic', 'count'), ('anthropic', 'review'),
                                ('openai-codex', 'gateway'), ('openai-codex', 'review')]:
             with self.subTest(provider=provider, kind=kind):
-                self.readings, self.responses, self.checked, self.posts = [[1, 2], [99, 2]], [401], [], []
+                self.readings, self.responses, self.checked, self.posts = [[2, 3], [99, 2]], [401], [], []
                 if kind == 'review':
                     with self.assertRaisesRegex(RuntimeError, 'quota'):
                         self.review(provider)
@@ -144,22 +153,21 @@ class TransportQuotaTests(unittest.TestCase):
     def test_401_retry_permits_only_a_new_complete_low_reading(self):
         for provider in ('anthropic', 'openai-codex'):
             with self.subTest(provider=provider):
-                self.readings, self.responses, self.checked, self.posts = [[1, 2], [3, 4]], [401, 200], [], []
+                self.readings, self.responses, self.checked, self.posts = [[2, 3], [3, 4]], [401, 200], [], []
                 self.gateway(provider)
                 self.assertEqual(self.checked, [(provider, 'a', True), (provider, 'b', True)])
                 self.assertEqual([p[1] for p in self.posts], ['Bearer a', 'Bearer b'])
 
     def test_account_mismatch_and_unverified_duration_hold(self):
-        self.readings = [[1, 2]]
+        self.readings = [[2, 3]]
         with self.assertRaisesRegex(RuntimeError, 'quota'):
             broker.authorize_subscription_send('openai-codex', 'a', self.settings, {'authorization': 'Bearer a', 'chatgpt-account-id': 'other'})
         self.assertEqual(self.checked, [])
-        original = self.fetch
-        def bad(*args, **kwargs):
-            snap = original(*args, **kwargs)
-            snap.raw['rate_limit']['primary_window'].pop('limit_window_seconds')
-            return snap
-        with mock.patch.dict(sys.modules, {'agent.account_usage': types.SimpleNamespace(fetch_account_usage=bad)}):
+        def bad(url, headers, **kwargs):
+            raw = {'rate_limit': {'primary_window': {'used_percent': 2},
+                   'secondary_window': {'limit_window_seconds': 604800, 'used_percent': 3}}}
+            return httpx.Response(200, json=raw, request=httpx.Request('GET', url))
+        with mock.patch.object(httpx.Client, 'get', bad):
             with self.assertRaisesRegex(RuntimeError, 'quota'):
                 broker.authorize_subscription_send('openai-codex', 'a', self.settings, {'authorization': 'Bearer a', 'chatgpt-account-id': 'account-a'})
 

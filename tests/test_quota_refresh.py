@@ -83,12 +83,12 @@ def t_fresh_reading_is_trusted_without_a_usage_call():
 
 
 def t_fresh_high_reading_still_blocks():
-    # A recent over-limit reading is real: no refresh, Sonnet skipped, next reviewer used.
+    # An unbound over-limit reading holds the route; it cannot select the next reviewer.
     e = Env()
     try:
         e.set_row(0.95, 0.50, age=60)
         model, skipped = broker.pick_reviewer(e.conn, SETTINGS, PROJECT, JOB)
-        assert model == "gpt-5.6-terra" and e.calls == [], (model, e.calls)
+        assert model is None and e.calls == [], (model, e.calls)
         assert any("5h subscription window" in s for s in skipped), skipped
     finally:
         e.close()
@@ -100,7 +100,7 @@ def t_stale_low_reading_that_is_now_high_blocks():
     try:
         e.set_row(0.05, 0.05, age=3600)
         model, skipped = broker.pick_reviewer(e.conn, SETTINGS, PROJECT, JOB)
-        assert model == "gpt-5.6-terra", (model, skipped)
+        assert model is None, (model, skipped)
         assert e.calls == ["anthropic"], e.calls
     finally:
         e.close()

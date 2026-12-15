@@ -183,6 +183,8 @@ def quota_block_reason(conn, settings, provider="anthropic"):
     if q is None:
         return None if not g.get("require_fresh", False) else QuotaUnknown("no quota reading yet")
     lbl = PROVIDER_LABEL[provider]
+    if provider == 'openai-codex' and q['util_5h'] is None and q['util_7d'] is not None:
+        return QuotaUnknown(f'{lbl} weekly-only quota is missing the session window')
     if g.get("require_fresh", False):
         for name, default in (("max_5h", 0.85), ("max_7d", 0.90)):
             if not _quota_number(g.get(name, default), 0, 1):
@@ -209,14 +211,15 @@ def quota_selection_reason(conn, settings, provider):
         row = conn.execute('SELECT * FROM quota WHERE id=?', (QUOTA_ROW[provider],)).fetchone()
         if not _quota_reading_complete(row) or row['status'] in ('invalid quota headers', 'invalid quota windows'):
             return QuotaUnknown(f'{PROVIDER_LABEL[provider]} quota unknown; refusing fallback')
-    return quota_block_reason(conn, settings, provider)
+    reason = quota_block_reason(conn, settings, provider)
+    # A provider-wide row is not bound to the credential that would be used.
+    # A high cached reading can hold the route, but cannot justify another one.
+    return QuotaUnknown(f'{reason}; refusing fallback on unbound quota') if reason else None
 
 
-def authorize_subscription_send(provider, token, settings, headers=None):
-    """Fetch a new, explicit-bearer usage snapshot for this send; never use DB/cache.
+def authorize_subscription_send(provider, token, settings, headers=None, *, model=None):
+    """Read strict provider-native JSON for the exact send credential, without caching.
 
-    Hermes' read_only contract prevents credential rotation on a usage 401. Codex's
-    normalized labels may be positional, so require published raw window durations.
     This is a point-in-time check, not a reservation against concurrent consumers.
     """
     if provider not in QUOTA_ROW or not isinstance(token, str) or not token:
@@ -226,7 +229,7 @@ def authorize_subscription_send(provider, token, settings, headers=None):
     if not all(_quota_number(x, 0, 1) for x in caps):
         raise RuntimeError('subscription quota limits invalid')
     try:
-        from agent.account_usage import fetch_account_usage
+        import httpx
         actual = {}
         for key, value in (headers or {}).items():
             key = key.lower()
@@ -235,35 +238,49 @@ def authorize_subscription_send(provider, token, settings, headers=None):
             actual[key] = value
         if actual.get('authorization') != 'Bearer ' + token:
             raise ValueError('bearer mismatch')
+        if provider == 'anthropic':
+            from agent.anthropic_credentials import _is_oauth_token
+            if not _is_oauth_token(token):
+                raise ValueError('not an Anthropic OAuth credential')
         if provider == 'openai-codex':
             from agent.codex_headers import codex_account_headers
-            expected = {k.lower(): v for k, v in codex_account_headers(token).items()}
+            account_headers = codex_account_headers(token)
+            expected = {k.lower(): v for k, v in account_headers.items()}
             if any(actual.get(k) != v for k, v in expected.items()) or any(
                     k in actual and k not in expected for k in ('chatgpt-account-id', 'openai-organization', 'openai-project')):
                 raise ValueError('account selection mismatch')
-        started = now()
-        snap = fetch_account_usage(provider, api_key=token, read_only=True)
-        finished = now()
-        if snap is None:
-            raise ValueError('no usage snapshot')
-        stamp = snap.fetched_at
-        if (snap.provider != provider or snap.unavailable_reason or stamp.tzinfo is None
-                or stamp.utcoffset() is None or not started <= stamp.timestamp() <= finished
-                or snap.source != ('usage_api' if provider == 'openai-codex' else 'oauth_usage_api')):
-            raise ValueError('unverified usage snapshot')
-        labels = ('Session', 'Weekly') if provider == 'openai-codex' else ('Current session', 'Current week')
-        found = {}
-        for window in snap.windows:
-            if window.label in labels:
-                if window.label in found or window.scope != 'account' or not _quota_number(window.used_percent, 0, 100):
-                    raise ValueError('invalid usage window')
-                found[window.label] = window.used_percent
-        if set(found) != set(labels):
-            raise ValueError('incomplete usage windows')
+        def unique_object(pairs):
+            result = {}
+            for key, value in pairs:
+                if key in result:
+                    raise ValueError('duplicate usage JSON key')
+                result[key] = value
+            return result
+
+        def invalid_constant(value):
+            raise ValueError('invalid JSON number')
+
+        usage_headers = {'Authorization': 'Bearer ' + token, 'Accept': 'application/json'}
         if provider == 'openai-codex':
-            if not isinstance(snap.raw, dict):
-                raise ValueError('missing raw usage')
-            limits = snap.raw['rate_limit']
+            usage_headers.update(account_headers)
+            url = 'https://chatgpt.com/backend-api/wham/usage'
+            usage_headers['User-Agent'] = 'codex-cli'
+        else:
+            url = 'https://api.anthropic.com/api/oauth/usage'
+            usage_headers.update({'Content-Type': 'application/json', 'anthropic-beta': 'oauth-2025-04-20',
+                                  'User-Agent': 'claude-code/2.1.0'})
+        with httpx.Client(timeout=15.0, follow_redirects=False) as client:
+            response = client.get(url, headers=usage_headers)
+            response.raise_for_status()
+            if response.status_code != 200:
+                raise ValueError('unexpected usage response')
+            payload = json.loads(response.content, object_pairs_hook=unique_object, parse_constant=invalid_constant)
+        if not isinstance(payload, dict):
+            raise ValueError('invalid usage response')
+        if provider == 'openai-codex':
+            limits = payload['rate_limit']
+            if not isinstance(limits, dict):
+                raise ValueError('invalid quota status')
             for key in ('allowed', 'limit_reached'):
                 if key in limits and type(limits[key]) is not bool:
                     raise ValueError('invalid provider quota status')
@@ -276,9 +293,32 @@ def authorize_subscription_send(provider, token, settings, headers=None):
                 if type(seconds) is not int or seconds not in (18000, 604800) or seconds in durations or not _quota_number(value, 0, 100):
                     raise ValueError('unverified Codex windows')
                 durations[seconds] = value
-            if durations != {18000: found['Session'], 604800: found['Weekly']}:
-                raise ValueError('Codex window mismatch')
-        if any(found[label] / 100 >= cap for label, cap in zip(labels, caps)):
+            if set(durations) != {18000, 604800}:
+                raise ValueError('incomplete Codex windows')
+            values = (durations[18000], durations[604800])
+        else:
+            def anth_value(key):
+                window = payload[key]
+                if not isinstance(window, dict):
+                    raise ValueError('invalid Anthropic window')
+                value = window['utilization']
+                # Hermes accepts either fraction or percent without a unit marker.
+                # Values in (0,1] are ambiguous: do not mistake 100% for 1%.
+                if not _quota_number(value, 0, 100) or 0 < value <= 1:
+                    raise ValueError('invalid or ambiguous Anthropic utilization')
+                return value
+            values = (anth_value('five_hour'), anth_value('seven_day'))
+            name = model.lower() if isinstance(model, str) else ''
+            families = [item for item in ('opus', 'sonnet')
+                        if re.search(r'(^|[-_.])' + item + r'([-_.]|$)', name)]
+            family = families[0] if len(families) == 1 else None
+            for family_name in ('opus', 'sonnet'):
+                key = 'seven_day_' + family_name
+                if key in payload and payload[key] is not None:
+                    scoped = anth_value(key)
+                    if (family is None or family == family_name) and scoped / 100 >= caps[1]:
+                        raise ValueError('model subscription quota limit reached')
+        if any(value / 100 >= cap for value, cap in zip(values, caps)):
             raise ValueError('subscription quota limit reached')
     except Exception:
         # Do not log an exception from a credential-aware integration.
@@ -484,7 +524,7 @@ class Gateway(http.server.BaseHTTPRequestHandler):
                 return self._block(conn, job["id"], tok["attempt_id"], "auth", "no subscription credential available", code=400)
             hdrs["authorization"] = "Bearer " + tokv
             try:
-                authorize_subscription_send('anthropic', tokv, load_settings(), hdrs)
+                authorize_subscription_send('anthropic', tokv, load_settings(), hdrs, model=model)
             except RuntimeError as exc:
                 return self._block(conn, job["id"], tok["attempt_id"], "quota", str(exc))
             c = http.client.HTTPSConnection("api.anthropic.com", timeout=600, context=ssl.create_default_context())
@@ -568,7 +608,7 @@ class Gateway(http.server.BaseHTTPRequestHandler):
                 return self._block(conn, job["id"], tok["attempt_id"], "auth", "no ChatGPT subscription credential available")
             hdrs = {**passthrough, **CODEX.headers(tokv), "accept-encoding": "identity"}
             try:
-                authorize_subscription_send('openai-codex', tokv, load_settings(), hdrs)
+                authorize_subscription_send('openai-codex', tokv, load_settings(), hdrs, model=model)
             except RuntimeError as exc:
                 return self._block(conn, job["id"], tok["attempt_id"], "quota", str(exc))
             c = http.client.HTTPSConnection("chatgpt.com", timeout=600, context=ssl.create_default_context())
@@ -1116,7 +1156,7 @@ def call_anthropic(model, system, user, max_tokens):
         h = {"authorization": "Bearer " + tokv, "content-type": "application/json", "accept-encoding": "identity",
              "anthropic-version": "2023-06-01", "anthropic-beta": "claude-code-20250219,oauth-2025-04-20",
              "user-agent": "claude-code/2.1.285 (external, cli)", "x-app": "cli"}
-        authorize_subscription_send('anthropic', tokv, load_settings(), h)
+        authorize_subscription_send('anthropic', tokv, load_settings(), h, model=model)
         c = http.client.HTTPSConnection("api.anthropic.com", timeout=600, context=ssl.create_default_context())
         try:
             c.request("POST", "/v1/messages", body=body, headers=h)
@@ -1147,7 +1187,7 @@ def call_codex(model, system, user, max_tokens):
         if not tokv:
             raise RuntimeError("no ChatGPT subscription credential available")
         h = {**CODEX.headers(tokv), "content-type": "application/json", "accept": "text/event-stream", "accept-encoding": "identity"}
-        authorize_subscription_send('openai-codex', tokv, load_settings(), h)
+        authorize_subscription_send('openai-codex', tokv, load_settings(), h, model=model)
         c = http.client.HTTPSConnection("chatgpt.com", timeout=600, context=ssl.create_default_context())
         try:
             c.request("POST", "/backend-api/codex/responses", body=body, headers=h)
@@ -1399,7 +1439,7 @@ def handle_quota(conn, req, payload):
         if not isinstance(windows, list):
             raise RuntimeError("invalid usage windows")
         labels = {'openai-codex': {'Session': '5h', 'Weekly': '7d'},
-                  'anthropic': {'Current session': '5h', 'Current week': '7d', 'Opus week': 'opus'}}.get(provider, {})
+                  'anthropic': {'Current session': '5h', 'Current week': '7d', 'Opus week': 'opus', 'Sonnet week': 'sonnet'}}.get(provider, {})
         buckets = {}
         for window in windows:
             if not isinstance(window, dict) or not isinstance(window.get('label'), str):

@@ -64,6 +64,7 @@ class ObservationTests(unittest.TestCase):
         row = self.conn.execute('SELECT * FROM quota WHERE id=2').fetchone()
         self.assertIsNone(row['util_5h'])
         self.assertIsNotNone(broker.quota_block_reason(self.conn, STRICT, provider))
+        self.assertIsInstance(broker.quota_block_reason(self.conn, {'quota': {'enabled': True}}, provider), broker.QuotaUnknown)
         for labels in (['Session', 'Weekly', 'Session'], ['5h', 'Weekly'], ['Current session', 'Weekly']):
             with self.subTest(labels=labels), self.assertRaises((ValueError, RuntimeError)):
                 self.refresh(provider, self.document(provider, labels))
