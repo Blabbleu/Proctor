@@ -201,18 +201,17 @@ def quota_block_reason(conn, settings, provider="anthropic"):
     if not g.get("enabled", True):
         return None
     if q is None:
-        return None if not g.get("require_fresh", False) else QuotaUnknown("no quota reading yet")
+        return QuotaUnknown("no quota reading yet")
     lbl = PROVIDER_LABEL[provider]
     if q['source'] in ('gateway', 'hermes usage'):
         return QuotaUnknown(f'{lbl} quota observation predates freshness validation')
     if provider == 'openai-codex' and q['util_5h'] is None and q['util_7d'] is not None:
         return QuotaUnknown(f'{lbl} weekly-only quota is missing the session window')
-    if g.get("require_fresh", False):
-        for name, default in (("max_5h", 0.85), ("max_7d", 0.90)):
-            if not _quota_number(g.get(name, default), 0, 1):
-                return QuotaUnknown(f"{lbl} invalid quota limit {name}")
-        if not _quota_reading_complete(q, QUOTA_MAX_AGE):
-            return QuotaUnknown(f"{lbl} quota reading missing, stale, future or invalid")
+    for name, default in (("max_5h", 0.85), ("max_7d", 0.90)):
+        if not _quota_number(g.get(name, default), 0, 1):
+            return QuotaUnknown(f"{lbl} invalid quota limit {name}")
+    if not _quota_reading_complete(q, QUOTA_MAX_AGE):
+        return QuotaUnknown(f"{lbl} quota reading missing, stale, future or invalid")
     if q["status"] in ('invalid quota headers', 'invalid quota windows'):
         return QuotaUnknown(f"{lbl} invalid quota observation")
     if q["status"] and q["status"] not in ("allowed", "allowed_warning"):
@@ -428,7 +427,7 @@ def record_quota(conn, headers, source="gateway", provider="anthropic", observed
         elif durations == ('10080', '300'):
             u5, u7 = secondary, primary
         elif durations == (None, None):
-            # Legacy positional readings remain advisory in non-strict mode.
+            # Preserve legacy positional values for display, not enabled admission.
             u5, u7 = primary, secondary
             source = 'ambiguous-codex-windows'
         else:
@@ -1334,7 +1333,7 @@ def refresh_quota_if_stale(conn, provider, max_age=QUOTA_MAX_AGE, require_fresh=
     When nothing ran since a window reset, a stale high reading kept blocking that provider: cross-model
     review silently fell back to a same-family reviewer for two days while Claude was actually at 4%.
     A stale low reading is just as wrong (it could let a review spend past the guard), so refresh either
-    way. On failure the old row stays; require_fresh callers reject invalid old rows."""
+    way. On failure the old row stays; the enabled cached guard rejects invalid old rows."""
     q = conn.execute("SELECT * FROM quota WHERE id=?", (QUOTA_ROW[provider],)).fetchone()
     if (_quota_reading_complete(q, max_age)
             and q['status'] not in ('invalid quota headers', 'invalid quota windows')):

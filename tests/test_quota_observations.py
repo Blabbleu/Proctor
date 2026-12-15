@@ -215,12 +215,12 @@ class ObservationTests(unittest.TestCase):
                 self.record('anthropic', bad)
                 self.assertIsNotNone(broker.quota_block_reason(self.conn, STRICT))
 
-    def test_valid_codex_and_legacy_nonstrict(self):
+    def test_valid_codex_and_ambiguous_enabled(self):
         good = [(C+'primary-used-percent', '0'), (C+'secondary-used-percent', '10')]
         self.record('openai-codex', good + [(C+'primary-window-minutes', '300'), (C+'secondary-window-minutes', '10080')])
         self.assertIsNone(broker.quota_block_reason(self.conn, STRICT, 'openai-codex'))
         self.record('openai-codex', good)
-        self.assertIsNone(broker.quota_block_reason(self.conn, {'quota': {'enabled': True}}, 'openai-codex'))
+        self.assertIsInstance(broker.quota_block_reason(self.conn, {'quota': {'enabled': True}}, 'openai-codex'), broker.QuotaUnknown)
         self.assertIsNotNone(broker.quota_block_reason(self.conn, STRICT, 'openai-codex'))
 
     def test_hermes_usage_partial_and_complete(self):
