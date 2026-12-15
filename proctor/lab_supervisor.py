@@ -16,7 +16,7 @@ import sqlite3
 from types import MappingProxyType
 
 from proctor import db, private_git_lab
-from proctor.common import now, read_regular_bytes
+from proctor.common import JOB_ID_RE, now, read_regular_bytes
 from proctor.supervisor import Blocked, Supervisor
 
 
@@ -457,7 +457,12 @@ class LabSupervisor(Supervisor):
             if len(jobs) != 2 or len(set(jobs)) != 2:
                 raise ValueError('exact pair required')
             key = self._join_json({'project': gate.verify_pair.project['id'], 'jobs': sorted(jobs)})
-            return 'j-join-' + hashlib.sha256(key.encode()).hexdigest()
+            # Match CLI and Office IDs without consulting today's clock on replay.
+            # Non-calendar fixture IDs use a reserved date. The full binding,
+            # not this short display ID, must match before reusing a reservation.
+            first = min(jobs)
+            prefix = first[:6] if JOB_ID_RE.fullmatch(first) else 'j0000-'
+            return prefix + hashlib.sha256(key.encode()).hexdigest()[:6]
         except (AttributeError, KeyError, TypeError, ValueError, sqlite3.Error) as exc:
             raise Blocked('blocked_environment', 'joined admission identity invalid') from exc
 
@@ -520,6 +525,13 @@ class LabSupervisor(Supervisor):
             self._ensure_join_schema()
             binding = self._joined_admission_binding(gate, commit)
             jid, fields = binding['job'], binding['fields']
+            identity = dict(self.identities[jid])
+            if (identity != {'job': jid, 'project': fields['project'],
+                             'source': gate.verify_pair.project['source']['path'],
+                             'base': fields['base_commit'], 'branch': fields['base_branch']}):
+                raise ValueError('joined private identity changed')
+            mirror = private_git_lab.resolve(self.side_ledger, self.root, identity)
+            self._joined_object(None, binding['join'], mirror)
             rows = self.side_ledger.execute('SELECT binding FROM lab_joined_admissions WHERE job=?', (jid,)).fetchall()
             if rows:
                 self._check_joined_admission(gate, commit)
@@ -534,13 +546,6 @@ class LabSupervisor(Supervisor):
                     or any(self.side_ledger.execute('SELECT 1 FROM ' + table + ' WHERE job=? LIMIT 1', (jid,)).fetchone()
                            for table in ('lab_joined_checks', 'lab_joined_launches', 'lab_joined_results'))):
                 raise ValueError('orphan joined job')
-            identity = dict(self.identities[jid])
-            if (identity != {'job': jid, 'project': fields['project'],
-                             'source': gate.verify_pair.project['source']['path'],
-                             'base': fields['base_commit'], 'branch': fields['base_branch']}):
-                raise ValueError('joined private identity changed')
-            mirror = private_git_lab.resolve(self.side_ledger, self.root, identity)
-            self._joined_object(None, binding['join'], mirror)
             self.side_ledger.execute('INSERT INTO lab_joined_admissions VALUES (?,?)', (jid, self._join_json(binding)))
             keys = list(fields)
             self.conn.execute('INSERT INTO jobs (' + ','.join(keys) + ',state,step) VALUES (' +

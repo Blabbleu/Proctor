@@ -159,44 +159,52 @@ class PairCandidateExecutionTests(unittest.TestCase):
             with mock.patch.object(common, "STATE", state):
                 yield trial
 
-    def joined_same_sha_replay(self, runner, adapter, jid, project, stage, commit):
-        # A copied ledger with a deleted pin must not launch a second attempt.
-        alt = Path(self.tmp.name) / "joined-replay"
+    def joined_same_sha_replay(self, runner, jid, project, stage, commit, *, pristine):
+        # Launch once on a disposable pre-launch fork. It has the same visible
+        # attempt ID but a different controller nonce. A post-launch copy with
+        # a deleted pin must not launch another attempt at all.
+        alt = Path(self.tmp.name) / ('joined-replay' if pristine else 'joined-interrupted')
         alt.mkdir(mode=0o700)
         shutil.copytree(runner.jdir(jid), alt / jid)
         transport = CandidateDocker(alt, {jid: "left"})
         self.addCleanup(transport.close)
-        with self.copied_state("joined-replay-state") as trial, closing(sqlite3.connect(":memory:", isolation_level=None)) as side:
+        with self.copied_state(alt.name + '-state') as trial, closing(sqlite3.connect(":memory:", isolation_level=None)) as side:
             self.side.backup(side)
-            for name, in side.execute("SELECT name FROM sqlite_master WHERE type=? AND tbl_name=?", ("trigger", "lab_joined_launches")).fetchall():
-                side.execute("DROP TRIGGER " + name)
-            side.execute("DELETE FROM lab_joined_launches WHERE job=?", (jid,))
-            trial.execute("UPDATE jobs SET phase_container=NULL WHERE id=?", (jid,))
+            if not pristine:
+                for name, in side.execute("SELECT name FROM sqlite_master WHERE type=? AND tbl_name=?", ("trigger", "lab_joined_launches")).fetchall():
+                    side.execute("DROP TRIGGER " + name)
+                side.execute("DELETE FROM lab_joined_launches WHERE job=?", (jid,))
+                trial.execute("UPDATE jobs SET phase_container=NULL WHERE id=?", (jid,))
             gate = copy.copy(runner._joined_gate)
             gate.conn, gate.side_ledger = trial, side
             shadow = copy.copy(runner)
             shadow.conn, shadow.side_ledger, shadow._joined_gate = trial, side, gate
             shadow.jdir = lambda name: alt / name
             with mock.patch("proctor.supervisor.docker", side_effect=transport):
+                if pristine:
+                    shadow.launch_checks(db.job(trial, jid), project, stage, commit)
+                    self.assertEqual(transport.children[transport.starts[0]].wait(timeout=10), 0)
+                    raw = (shadow.jdir(jid) / 'out' / stage / 'checks.json').read_bytes()
+                    shadow.step_container(db.job(trial, jid), project)
+                    self.assertEqual(trial.execute('SELECT count(*) FROM checks WHERE job_id=? AND stage=?', (jid, stage)).fetchone()[0], 1)
+                    return raw
                 with self.assertRaises(Blocked):
                     shadow.launch_checks(db.job(trial, jid), project, stage, commit)
                 self.assertEqual(transport.starts, [])
-        report = json.loads((runner.jdir(jid) / 'out' / stage / 'checks.json').read_bytes())
-        report['lab_launch']['attempt'] += '-stale'
-        report['lab_launch']['launch_id'] = '0' * 64
-        return json.dumps(report).encode()
 
     def probe_joined_collection(self, runner, job, stage, commit, replay):
         path = runner.jdir(job["id"]) / "out" / stage / "checks.json"
         raw = path.read_bytes()
         report, stale = json.loads(raw), json.loads(replay)
         self.assertEqual(stale["commit"], report["commit"])
-        self.assertNotEqual(stale["lab_launch"]["attempt"], report["lab_launch"]["attempt"])
+        self.assertEqual(stale["lab_launch"]["attempt"], report["lab_launch"]["attempt"])
         self.assertNotEqual(stale["lab_launch"]["launch_id"], report["lab_launch"]["launch_id"])
+        wrong_attempt = copy.deepcopy(report)
+        wrong_attempt['lab_launch']['attempt'] += '-stale'
         failed = copy.deepcopy(report)
         failed["checks"][0].update(status="fail", exit=1)
         try:
-            for variant in (replay, json.dumps(failed).encode()):
+            for variant in (replay, json.dumps(wrong_attempt).encode(), json.dumps(failed).encode()):
                 path.write_bytes(variant)
                 with self.assertRaises(Blocked):
                     runner.collect_checks(job, stage, commit)
@@ -362,6 +370,7 @@ class PairCandidateExecutionTests(unittest.TestCase):
         if fail:
             adapter.fail_phases.add(stage)
         else:
+            replay = self.joined_same_sha_replay(runner, jid, project, stage, joined, pristine=True)
             adapter.hold_phases.add(stage)
         starts_before = len(adapter.starts)
         try:
@@ -433,7 +442,7 @@ class PairCandidateExecutionTests(unittest.TestCase):
                 self.assertEqual(before, (self.conn.total_changes, self.side.total_changes, len(adapter.starts)))
                 self.assertNotEqual(db.job(self.conn, jid)['step'], 'publish')
             else:
-                replay = self.joined_same_sha_replay(runner, adapter, jid, project, stage, joined)
+                self.joined_same_sha_replay(runner, jid, project, stage, joined, pristine=False)
                 collect = runner.collect_checks
                 def probe(job, phase, commit):
                     with mock.patch.object(runner, "collect_checks", side_effect=collect):

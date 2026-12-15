@@ -4,7 +4,7 @@ import types
 import unittest
 from unittest import mock
 
-from proctor import db
+from proctor import common, db
 from proctor.lab_supervisor import LabSupervisor
 from proctor.supervisor import Blocked
 
@@ -36,6 +36,7 @@ class JoinedAdmissionTests(unittest.TestCase):
 
     def test_replay_and_partial_reservation_fail_closed(self):
         jid = self.admit()
+        self.assertIsNotNone(common.JOB_ID_RE.fullmatch(jid))
         self.assertEqual(self.admit(), jid)
         self.assertEqual(self.conn.execute("SELECT count(*) FROM jobs WHERE id=?", (jid,)).fetchone()[0], 1)
         self.conn.execute('DELETE FROM jobs WHERE id=?', (jid,))
@@ -54,6 +55,14 @@ class JoinedAdmissionTests(unittest.TestCase):
         self.conn.execute('UPDATE jobs SET cancel_requested=1 WHERE id=?', (jid,))
         with self.assertRaises(Blocked): self.admit()
 
+    def test_replay_requires_same_private_identity_and_object(self):
+        jid = self.admit()
+        changed = dict(self.controller.identities[jid], base='f'*40)
+        with mock.patch.object(self.controller, 'identities', {jid: changed}):
+            with self.assertRaises(Blocked): self.admit()
+        with mock.patch.object(self.controller, '_joined_object', side_effect=ValueError('changed mirror')):
+            with self.assertRaises(Blocked): self.admit()
+
     def test_changed_join_policy_and_pair_are_refused(self):
         self.admit()
         self.project['checks'][0]['command'] = 'false'
@@ -64,7 +73,7 @@ class JoinedAdmissionTests(unittest.TestCase):
 
     def test_interrupted_insert_and_orphan_activity_stay_held(self):
         jid = self.controller.joined_validation_id(self.gate, 'd'*40)
-        self.conn.execute("CREATE TRIGGER fail_join BEFORE INSERT ON jobs WHEN NEW.id LIKE 'j-join-%' BEGIN SELECT RAISE(ABORT,'interrupt'); END")
+        self.conn.execute("CREATE TRIGGER fail_join BEFORE INSERT ON jobs WHEN NEW.idem_key LIKE 'joined:%' BEGIN SELECT RAISE(ABORT,'interrupt'); END")
         with self.assertRaises(Blocked): self.admit()
         self.assertEqual(self.side.execute('SELECT count(*) FROM lab_joined_admissions').fetchone()[0], 1)
         self.assertIsNone(db.job(self.conn, jid))
