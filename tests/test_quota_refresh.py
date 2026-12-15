@@ -116,21 +116,21 @@ def t_missing_row_is_read():
         e.close()
 
 
-def t_refresh_failure_keeps_old_row_and_old_verdict():
+def t_refresh_failure_keeps_old_row_but_refuses_fallback():
     e = Env(fail=True)
     try:
         e.set_row(0.08, 0.90, age=2 * 86400)
         assert broker.refresh_quota_if_stale(e.conn, "anthropic") is False
         model, skipped = broker.pick_reviewer(e.conn, SETTINGS, PROJECT, JOB)
-        assert model == "gpt-5.6-terra", (model, skipped)
-        assert any("7d subscription window" in s for s in skipped), skipped
+        assert model is None, (model, skipped)
+        assert any("quota unknown" in s for s in skipped), skipped
     finally:
         e.close()
 
 
 TESTS = [t_stale_high_reading_is_refreshed_and_sonnet_reviews, t_fresh_reading_is_trusted_without_a_usage_call,
          t_fresh_high_reading_still_blocks, t_stale_low_reading_that_is_now_high_blocks, t_missing_row_is_read,
-         t_refresh_failure_keeps_old_row_and_old_verdict]
+         t_refresh_failure_keeps_old_row_but_refuses_fallback]
 
 
 class QuotaRefreshTests(unittest.TestCase):

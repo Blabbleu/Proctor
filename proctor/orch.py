@@ -31,7 +31,7 @@ from zoneinfo import ZoneInfo
 from proctor import common, db
 from proctor.common import (ACTIVE, JOB_ID_RE, PROVIDER_LABEL, QUOTA_ROW, TERMINAL, ProjectError, list_projects,
                               load_project, load_settings, path_protected, provider_for, read_small, review_enabled)
-from proctor.broker import quota_block_reason, remaining_allowance
+from proctor.broker import quota_block_reason, quota_selection_reason, remaining_allowance
 from proctor.ledger_contract import parse_planner_state, validate_planner_state
 
 ACTIVE_STATES = tuple(ACTIVE) + ("queued", "waiting_quota")
@@ -769,7 +769,7 @@ def analyze(conn, settings, pid, p, st) -> dict:
     model = resolve_model(p)
     cap = capacity(conn, settings, pid, p, st, view, model)
     rrole = p["orchestrator"]["research_role"]
-    rmodel = resolve_model(p, (common.role_model(p, rrole, lambda prov: quota_block_reason(conn, settings, prov))
+    rmodel = resolve_model(p, (common.role_model(p, rrole, lambda prov: quota_selection_reason(conn, settings, prov))
                                if rrole in p["roles"] else None) or None)
     rcap = capacity(conn, settings, pid, p, st, view, rmodel, lane="research") \
         if p["orchestrator"]["research_tasks_per_night"] > 0 and rrole in p["roles"] else None
@@ -1063,7 +1063,7 @@ def cmd_submit(a, conn, *, lab_pin=None):
     if role and role not in p["roles"]:
         raise OrchError(f"unknown role {role!r} for {a.project} (defined: {', '.join(sorted(p['roles'])) or 'none'})")
     # model precedence: --model, then the role's default model, then [orchestrator].task_model
-    req_model = a.model or ((common.role_model(p, role, lambda prov: quota_block_reason(conn, load_settings(), prov)) or None)
+    req_model = a.model or ((common.role_model(p, role, lambda prov: quota_selection_reason(conn, load_settings(), prov)) or None)
                             if role else None)
     model = resolve_model(p, req_model, hname)
     store = Store(a.project)
