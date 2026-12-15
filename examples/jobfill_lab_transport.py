@@ -9,6 +9,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shlex
 import stat
 import subprocess
 import sys
@@ -179,7 +180,32 @@ class LocalTransport:
                           "if not sys.stdin.readline(): raise SystemExit(1)\n"
                           "pathlib.Path(out,'worker.jsonl').write_text(json.dumps({'type':'result','subtype':'mock'}))\n"
                           "pathlib.Path(out,'report.json').write_text(json.dumps({'status':'done'}))\n")
-                child = subprocess.Popen(['/usr/bin/python3', '-B', '-c', script, out, role, self.outputs[role], str(self.skill), SKILL_SHA256],
+                argv = ['/usr/bin/python3', '-B', '-c', script, out, role, self.outputs[role], str(self.skill), SKILL_SHA256]
+                if '/opt/proctor/mock/mock.sh' in mounts:
+                    spec = self.created[cid]
+                    for dest in ('/job/in', '/opt/proctor/mock/mock.sh', '/opt/proctor/mock/original.sh', '/opt/proctor/mock/skill-verifier.py'):
+                        if dest not in mounts or mounts[dest] + ':' + dest + ':ro' not in spec:
+                            raise ValueError('missing read-only mock skill mount')
+                    if (Path(mounts['/opt/proctor/mock/skill-verifier.py']).resolve() != ROOT / 'proctor/mock_skill_worker.py'
+                            or Path(mounts['/opt/proctor/mock/original.sh']).resolve() != ROOT / 'runner/mock/mock.sh'):
+                        raise ValueError('unexpected mock skill executable')
+                    wrapper = Path(mounts['/opt/proctor/mock/mock.sh']).read_text()
+                    match = re.fullmatch(r'#!/bin/bash\npython3 /opt/proctor/mock/skill-verifier.py ([0-9a-f]{64}) < /job/in/skill-payload.json > /job/out/skill-evidence.json \|\| exit 78\nexec bash /opt/proctor/mock/original.sh\n', wrapper)
+                    if not match:
+                        raise ValueError('unexpected mock skill wrapper')
+                    # Execute the actual mounted verifier and bound pin before
+                    # the fixed fixture worker; translate only mount paths.
+                    translated = self.root / ('worker-wrapper-' + cid + '.sh')
+                    verify = wrapper.removesuffix('exec bash /opt/proctor/mock/original.sh\n')
+                    verify = verify.replace('/opt/proctor/mock/skill-verifier.py',
+                                            shlex.quote(mounts['/opt/proctor/mock/skill-verifier.py']))
+                    verify = verify.replace('/job/in/skill-payload.json',
+                                            shlex.quote(str(Path(mounts['/job/in']) / 'skill-payload.json')))
+                    verify = verify.replace('/job/out/skill-evidence.json',
+                                            shlex.quote(str(Path(out) / 'skill-evidence.json')))
+                    translated.write_text(verify + 'exec "$@"\n')
+                    argv = ['/bin/bash', str(translated), *argv]
+                child = subprocess.Popen(argv,
                                          cwd=mounts['/work'], env={'PATH': '/usr/bin:/bin'}, stdin=subprocess.PIPE,
                                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             else:

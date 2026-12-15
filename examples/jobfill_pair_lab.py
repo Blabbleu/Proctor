@@ -67,7 +67,7 @@ def run(root, fail_joined=False, *, fault=False, _test_available_bytes=None):
     os.environ.update(HOME=str(root / 'home'), TMPDIR=str(root / 'tmp'),
                       PROCTOR_ETC=str(root / 'etc'), PROCTOR_STATE=str(root / 'state'))
     tempfile.tempdir = str(root / 'tmp')
-    from proctor import commands, common, db, disk_capacity, lab_sync, orch, private_git_lab, workflow
+    from proctor import commands, common, db, disk_capacity, lab_sync, orch, portable_skills, private_git_lab, workflow
     from proctor.lab_supervisor import LabSupervisor
     from proctor.pair_proof import PairProof
     from proctor.running_pair import RunningPairSupervisor
@@ -99,7 +99,9 @@ def run(root, fail_joined=False, *, fault=False, _test_available_bytes=None):
     settings.setdefault('runner', {})['min_free_disk_gb'] = 0
     settings['runner']['uid'] = os.getuid()
     settings['harness'] = {'claude_binary': '/nonexistent/claude'}
-    definition = {'project': 'example', 'nodes': [
+    manifest, manifest_raw = portable_skills.verify_bundle(ROOT / 'skills')
+    manifest_pin = portable_skills.digest(manifest_raw)
+    definition = {'project': 'example', 'skill_manifest_sha256': manifest_pin, 'nodes': [
         {'id': role, 'role': role, 'title': 'Normalize ' + role,
          'goal': 'Normalize whitespace in the ' + role + ' field',
          'accept': ['Collapse whitespace and trim ends'], 'depends_on': []}
@@ -146,7 +148,7 @@ def run(root, fail_joined=False, *, fault=False, _test_available_bytes=None):
         gs = (source / '.git').stat()
         source_identity = {'path': str(source), 'dev': st.st_dev, 'ino': st.st_ino, 'common_dir': str(source / '.git'), 'common_dev': gs.st_dev, 'common_ino': gs.st_ino, 'xfer': str(xfer)}
         def make_gate(c, s):
-            obj = RunningPairSupervisor(c, s, store, identities, common.load_project, ids, PairProof(definition, project, base, ids))
+            obj = RunningPairSupervisor(c, s, store, identities, common.load_project, ids, PairProof(definition, project, base, ids), mock_skill_worker=True)
             obj.startup_inventory = lambda known: set()  # no Docker daemon exists in this lab
             obj.settings = settings
             require(obj.startup_reconcile(), 'startup inventory failed')
@@ -200,6 +202,30 @@ def run(root, fail_joined=False, *, fault=False, _test_available_bytes=None):
             require(all(record['sha256'] == SKILL_SHA256 and record['pid'] == pid
                         and record['verified_ns'] <= barrier_observed_ns
                         for record, pid in zip(skill_evidence, pids)), 'skill verification evidence mismatch')
+            def public_skill_records():
+                records = []
+                for jid in ids:
+                    inp = gate.jdir(jid) / 'in-worker/r0'
+                    out = gate.jdir(jid) / 'out/worker-r0'
+                    payload = (inp / 'skill-payload.json').read_bytes()
+                    evidence = json.loads((out / 'skill-evidence.json').read_bytes())
+                    require((inp / 'skill-pin').read_text() == manifest_pin
+                            and set(evidence) == {'manifest', 'files', 'input_sha256', 'pid'}
+                            and evidence['manifest'] == manifest_pin and evidence['files'] == manifest['files']
+                            and evidence['input_sha256'] == hashlib.sha256(payload).hexdigest()
+                            and type(evidence['pid']) is int and evidence['pid'] > 0,
+                            'public skill evidence mismatch')
+                    records.append({'job': jid, 'payload_sha256': evidence['input_sha256'], 'evidence': evidence})
+                require(len({r['evidence']['pid'] for r in records}) == 2, 'verifier pids not distinct')
+                return records
+            public_workers = public_skill_records()
+            def recheck_public_skill():
+                binding = json.loads(conn.execute('SELECT binding FROM running_pair_binding').fetchone()[0])
+                require(binding.get('mock_skill_worker') is True and binding['jobs'] == ids
+                        and binding['definition']['skill_manifest_sha256'] == manifest_pin
+                        and all(db.meta(db.job(conn, jid)).get('workflow_skill_manifest_sha256') == manifest_pin for jid in ids)
+                        and public_skill_records() == public_workers, 'reopened public skill evidence mismatch')
+                return {'manifest_sha256': manifest_pin, 'workers': public_workers, 'reopened_verified': True}
             works = [gate.jdir(jid) / 'work' for jid in ids]
             require(works[0].stat().st_ino != works[1].stat().st_ino, 'worktrees not isolated')
             for jid, work in zip(ids, works):
@@ -226,6 +252,7 @@ def run(root, fail_joined=False, *, fault=False, _test_available_bytes=None):
                 gate = make_gate(conn, side)
                 inspection_offset = len(adapter.inspections)
                 gate.tick()
+                public_skill = recheck_public_skill()
                 reopened = attempts()
                 inspected = adapter.inspections[inspection_offset:]
                 require(reopened == original and adapter.starts == starts_before and list(adapter.created) == creates_before
@@ -260,6 +287,8 @@ def run(root, fail_joined=False, *, fault=False, _test_available_bytes=None):
                               'cancelled': {'job': ids[0], 'state': cancelled['state'], 'attempt_status': cancelled_attempt['status']},
                               'sibling': {'job': ids[1], 'attempt': original[1], 'alive': True},
                               'join_refused': True, 'join_refusal': refusal, 'join_refusal_cause': refusal_cause,
+                              'fixture_skill': {'trusted_sha256': SKILL_SHA256, 'workers': skill_evidence},
+                              'public_skill': public_skill,
                               'disk': {'measurement_source': 'statvfs' if _test_available_bytes is None else 'synthetic-unit-test',
                                        'measurements': measurements, 'claims': claims}}
             barrier_release_ns = time.time_ns()
@@ -347,6 +376,7 @@ def run(root, fail_joined=False, *, fault=False, _test_available_bytes=None):
             validator = LabSupervisor(conn, side, store, {jid: identity}, common.load_project)
             validator.settings = settings
             require(validator.verify_joined_result(gate, trusted), 'reopened joined verification failed')
+            public_skill = recheck_public_skill()
             observe('reopened', 4)
             for item in sibling_checks:
                 persisted = [tuple(r) for r in conn.execute("SELECT commit_sha,exit_code,status,required FROM checks WHERE job_id=? AND stage='validate-r0'", (item['job'],))]
@@ -365,6 +395,7 @@ def run(root, fail_joined=False, *, fault=False, _test_available_bytes=None):
                                  'policy': json.loads(disk_capacity.policy(settings)), 'measurements': measurements,
                                  'claims': claims, 'filesystem_dev': state.stat().st_dev},
                         'fixture_skill': {'trusted_sha256': SKILL_SHA256, 'workers': skill_evidence},
+                        'public_skill': public_skill,
                         'registered_check': checks, 'sibling_checks': sibling_checks,
                         'serial_queue': {'first': first, 'repeat': repeat, 'snapshots': snapshots}, 'trusted_launch': trusted,
                         'fixture_sha256': {name: hashlib.sha256(BASE_FILES[name].encode()).hexdigest() for name in BASE_FILES},

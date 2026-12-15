@@ -1,4 +1,5 @@
 """Focused black-box acceptance for the offline JobFill-shaped pair lab."""
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -147,6 +148,9 @@ class JobfillPairLabTests(unittest.TestCase):
         self.assertTrue(e['join_refused'])
         self.assertTrue(e['join_refusal'])
         self.assertEqual(e['join_refusal_cause'], 'incomplete pair launches')
+        self.assertTrue(e['public_skill']['reopened_verified'])
+        self.assertEqual(len(e['public_skill']['workers']), 2)
+        self.assertEqual([w['job'] for w in e['public_skill']['workers']], e['jobs'])
         self.assertNotIn('passed', e)
         # Fault mode must reject a receipt destination before executing a lab.
         with tempfile.TemporaryDirectory() as tmp:
@@ -163,7 +167,7 @@ class JobfillPairLabTests(unittest.TestCase):
                   "sys.path.insert(0,sys.argv[1]); from jobfill_pair_lab import run; "
                   "t=tempfile.TemporaryDirectory(); "
                   "receipt,evidence=run(Path(t.name), _test_available_bytes=lambda: 100*1024**3); "
-                  "print(json.dumps({'receipt':receipt,'disk':evidence['disk']})); t.cleanup()")
+                  "print(json.dumps({'receipt':receipt,'disk':evidence['disk'],'public':evidence['public_skill'],'queue':evidence['serial_queue'],'jobs':evidence['jobs'],'pids':evidence['worker_pids']})); t.cleanup()")
         env = os.environ.copy()
         env.pop('PROCTOR_PAIR_TEST_RSYNC', None)
         proc = subprocess.run([sys.executable, '-B', '-c', script, str(ROOT / 'examples')],
@@ -173,6 +177,166 @@ class JobfillPairLabTests(unittest.TestCase):
         self.assertTrue(result['receipt']['passed'])
         self.assertEqual(result['disk']['measurement_source'], 'synthetic-unit-test')
         self.assertEqual(len(result['disk']['claims']), 2)
+        public = result['public']
+        manifest = json.loads((ROOT / 'skills/manifest.json').read_bytes())
+        self.assertEqual(public['manifest_sha256'], hashlib.sha256((ROOT / 'skills/manifest.json').read_bytes()).hexdigest())
+        self.assertEqual(len(public['workers']), 2)
+        self.assertEqual(len({w['evidence']['pid'] for w in public['workers']}), 2)
+        self.assertEqual([w['job'] for w in public['workers']], result['jobs'])
+        self.assertTrue({w['evidence']['pid'] for w in public['workers']}.isdisjoint(result['pids']))
+        for worker in public['workers']:
+            self.assertEqual(worker['evidence']['manifest'], public['manifest_sha256'])
+            self.assertEqual(worker['evidence']['files'], manifest['files'])
+            self.assertEqual(worker['evidence']['input_sha256'], worker['payload_sha256'])
+        self.assertTrue(public['reopened_verified'])
+        self.assertEqual([s['stage'] for s in result['queue']['snapshots']],
+                         ['before-tick', 'sync-requested', 'baseline-launched', 'barrier',
+                          'validation-launched', 'siblings-validated', 'reopened'])
+
+    def test_public_payload_and_reopened_evidence_tampering_never_create_receipt(self):
+        # Inject only inside this subprocess test. The CLI itself has no tamper
+        # switch or synthetic-capacity option.
+        script = '''
+import json, os, subprocess, sys, tempfile
+from pathlib import Path
+from unittest import mock
+sys.path.insert(0, sys.argv[1])
+import jobfill_pair_lab as lab
+mode = sys.argv[2]
+base = lab.LocalTransport
+checks = []
+class Tamper(base):
+    def __call__(self, *args, **kwargs):
+        if args[0] == 'start' and mode == 'payload':
+            mounts, _, labels = self.options(self.created[args[1]])
+            if labels['proctor.phase'] == 'worker-r0' and not checks:
+                payload = Path(mounts['/job/in']) / 'skill-payload.json'
+                data = json.loads(payload.read_bytes())
+                data['files'][next(iter(data['files']))] = 'AA=='
+                payload.write_text(json.dumps(data))
+                checks.append((args[1], Path(mounts['/work']), Path(mounts['/job/out'])))
+        return super().__call__(*args, **kwargs)
+    def close(self):
+        try:
+            if mode == 'payload':
+                cid, work, out = checks[0]
+                assert self.children[cid].wait(timeout=10) == 78
+                assert not (out / 'ready').exists()
+                assert subprocess.check_output(['git', '-C', str(work), 'status', '--porcelain']) == b''
+        finally:
+            super().close()
+calls = []
+original_run = lab.run
+def synthetic_run(root, *args, **kwargs):
+    os.environ.update(HOME=str(root/'home'), TMPDIR=str(root/'tmp'),
+                      PROCTOR_ETC=str(root/'etc'), PROCTOR_STATE=str(root/'state'))
+    from proctor.running_pair import RunningPairSupervisor
+    original = RunningPairSupervisor.startup_reconcile
+    def reopen(self):
+        result = original(self)
+        calls.append(1)
+        if mode in ('reopen', 'fault-reopen') and len(calls) == 2:
+            path = self.jdir(self.pair[0]) / 'out/worker-r0/skill-evidence.json'
+            data = json.loads(path.read_bytes()); data['input_sha256'] = '0' * 64
+            path.write_text(json.dumps(data))
+        return result
+    with mock.patch.object(RunningPairSupervisor, 'startup_reconcile', reopen):
+        return original_run(root, *args, _test_available_bytes=lambda: 100*1024**3, **kwargs)
+with tempfile.TemporaryDirectory() as tmp:
+    receipt, evidence = Path(tmp)/'receipt.json', Path(tmp)/'evidence.json'
+    sys.argv = ['lab', '--evidence', str(evidence)]
+    sys.argv += ['--fault'] if mode == 'fault-reopen' else ['--receipt', str(receipt)]
+    with mock.patch.object(lab, 'LocalTransport', Tamper), \\
+         mock.patch.object(lab, 'run', synthetic_run):
+        try:
+            lab.main()
+        except (RuntimeError, ValueError) as exc:
+            assert ('barrier' in str(exc) if mode == 'payload' else 'public skill evidence mismatch' in str(exc)), str(exc)
+        else:
+            raise AssertionError('tampering accepted')
+    assert not receipt.exists() and not evidence.exists()
+    assert checks if mode == 'payload' else len(calls) == 2
+'''
+        for mode in ('payload', 'reopen', 'fault-reopen'):
+            with self.subTest(mode=mode):
+                proc = subprocess.run([sys.executable, '-B', '-c', script, str(ROOT / 'examples'), mode],
+                                      capture_output=True, text=True, timeout=180, env=os.environ.copy())
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+
+    def test_damaged_shipped_bundle_refused_before_admission(self):
+        script = '''
+import json, shutil, sys, tempfile
+from pathlib import Path
+from unittest import mock
+sys.path.insert(0, sys.argv[1])
+import jobfill_pair_lab as lab
+original_run = lab.run
+with tempfile.TemporaryDirectory() as tmp:
+    temp = Path(tmp)
+    fixture = temp/'shipped'
+    fixture.mkdir()
+    shutil.copytree(lab.ROOT/'config', fixture/'config')
+    shutil.copytree(lab.ROOT/'skills', fixture/'skills')
+    manifest = json.loads((fixture/'skills/manifest.json').read_bytes())
+    damaged = fixture/'skills'/next(iter(manifest['files']))
+    damaged.write_bytes(damaged.read_bytes() + b'tamper')
+    receipt = temp/'receipt'
+    def check_run(root, *args, **kwargs):
+        try: return original_run(root, *args, **kwargs)
+        finally: assert not (root/'state/db/proctor.db').exists()
+    sys.argv = ['lab', '--receipt', str(receipt)]
+    with mock.patch.object(lab, 'ROOT', fixture), mock.patch.object(lab, 'run', check_run):
+        try: lab.main()
+        except Exception as exc: assert type(exc).__name__ == 'Conflict'
+        else: raise AssertionError('damaged bundle accepted')
+    assert not receipt.exists()
+'''
+        proc = subprocess.run([sys.executable, '-B', '-c', script, str(ROOT / 'examples')],
+                              capture_output=True, text=True, timeout=60, env=os.environ.copy())
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+
+    def test_main_persists_evidence_and_blocks_failed_join_with_synthetic_capacity(self):
+        script = '''
+import contextlib, io, json, sys, tempfile
+from pathlib import Path
+from unittest import mock
+sys.path.insert(0, sys.argv[1])
+import jobfill_pair_lab as lab
+mode = sys.argv[2]
+original = lab.run
+def synthetic(root, *args, **kwargs):
+    return original(root, *args, _test_available_bytes=lambda: 100*1024**3, **kwargs)
+with tempfile.TemporaryDirectory() as tmp:
+    receipt, evidence = Path(tmp)/'receipt', Path(tmp)/'evidence'
+    sys.argv = ['lab', '--evidence', str(evidence)]
+    if mode == 'fault': sys.argv += ['--fault']
+    else: sys.argv += ['--receipt', str(receipt)]
+    if mode == 'failed': sys.argv += ['--fail-joined']
+    with mock.patch.object(lab, 'run', synthetic), contextlib.redirect_stdout(io.StringIO()) as output:
+        if mode == 'failed':
+            try: lab.main()
+            except RuntimeError as exc: assert 'joined check' in str(exc)
+            else: raise AssertionError('failed check accepted')
+        else: lab.main()
+    if mode == 'failed':
+        assert not receipt.exists() and not evidence.exists()
+    else:
+        detail = json.loads(evidence.read_bytes())
+        assert detail['public_skill']['reopened_verified']
+        assert len(detail['public_skill']['workers']) == 2
+        assert detail['disk']['measurement_source'] == 'synthetic-unit-test'
+        if mode == 'fault':
+            assert not receipt.exists() and json.loads(output.getvalue()) == detail
+        else:
+            saved = json.loads(receipt.read_bytes())
+            assert saved == json.loads(output.getvalue()) and saved['passed']
+            assert saved['candidate_sha'] == detail['joined']
+'''
+        for mode in ('success', 'fault', 'failed'):
+            with self.subTest(mode=mode):
+                proc = subprocess.run([sys.executable, '-B', '-c', script, str(ROOT / 'examples'), mode],
+                                      capture_output=True, text=True, timeout=180, env=os.environ.copy())
+                self.assertEqual(proc.returncode, 0, proc.stderr)
 
     def test_fixture_only_export_and_strict_pin(self):
         with tempfile.TemporaryDirectory() as tmp:
