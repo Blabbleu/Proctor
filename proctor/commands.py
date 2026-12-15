@@ -352,6 +352,10 @@ def dispatch():
         from contextlib import closing
         with closing(db.connect_readonly()) as conn:
             return workflow.dispatch(a, conn)
+    if a.cmd == "orch" and a.orch_cmd == "review-packet":
+        from contextlib import closing
+        with closing(db.connect_readonly()) as conn:
+            return orch.dispatch(a, conn)
     conn = db.connect()
     if a.cmd == "orch":
         return orch.dispatch(a, conn)
