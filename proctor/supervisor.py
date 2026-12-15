@@ -1654,25 +1654,40 @@ class Supervisor:
         if not active and not self.conn.execute(f"SELECT 1 FROM jobs WHERE {pending} LIMIT 1", TERMINAL).fetchone():
             # A job paused on one provider's quota resumes first; while it waits, queued jobs on a
             # provider that is not blocked may run (still one active worker at a time).
-            blocked = set()
+            def slot_open():
+                return not self.conn.execute(
+                    f"SELECT 1 FROM jobs WHERE state IN ({','.join('?' * len(ACTIVE))}) OR ({pending}) LIMIT 1",
+                    (*ACTIVE, *TERMINAL)).fetchone()
+
             for w in self.conn.execute("SELECT * FROM jobs WHERE state='waiting_quota' AND cancel_requested=0 "
                                        "ORDER BY created_at").fetchall():
-                prov = provider_for(w["model"])
-                if prov in blocked:
-                    continue
-                self.guard(w, self.step_waiting)
-                if db.job(self.conn, w["id"])["state"] != "waiting_quota":
+                if not slot_open():
                     return
-                blocked.add(prov)
+                w = db.job(self.conn, w['id'])
+                if w['state'] != 'waiting_quota' or w['cancel_requested']:
+                    return
+                # False means this invocation actually observed a quota hold;
+                # a no-op, exception, or other hold is not evidence to skip.
+                if self.guard(w, self.step_waiting) is not False:
+                    return
+                w = db.job(self.conn, w['id'])
+                if w['state'] != 'waiting_quota' or w['cancel_requested']:
+                    return
             for q in self.conn.execute("SELECT * FROM jobs WHERE state='queued' AND cancel_requested=0 ORDER BY created_at").fetchall():
-                if q["harness"] != "mock" and provider_for(q["model"]) in blocked:
-                    continue
-                self.guard(q, self.start_job)
-                return
+                if not slot_open():
+                    return
+                q = db.job(self.conn, q['id'])
+                if q['state'] != 'queued' or q['cancel_requested']:
+                    return
+                if self.guard(q, self.start_job) is not False:
+                    return
+                q = db.job(self.conn, q['id'])
+                if q['state'] != 'queued' or q['cancel_requested']:
+                    return
 
     def guard(self, job, fn):
         try:
-            fn(job)
+            return fn(job)
         except Blocked as b:
             self.finish(job["id"], b.state, b.reason)
         except ProjectError as e:
