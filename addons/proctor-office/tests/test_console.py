@@ -35,6 +35,130 @@ class Console(unittest.TestCase):
         self.assertEqual(len({r['id'] for r in first['rows']+more['rows']}),53)
         self.assertEqual(c.get('/runs',params={'instance':'fixture','q':'Task 50','state':'queued'}).json()['rows'][0]['title'],'Task 50')
 
+    def test_runs_projects_bounded_role_and_round_from_stored_ledger(self):
+        cases = [
+            ('{"role":"research","private":"do-not-return"}', 3, 'research'),
+            ('{}', 0, None),
+            ('{"role":', 1, None),
+            ('{"role":"research","padding":"' + 'x'*20000 + '"}', 2, None),
+            ('{"role":"' + 'a'*100 + '"}', 4, None),
+            ('{"role":{"nested":"not a role"}}', 5, None),
+            ('{"role":["not a role"]}', 6, None),
+            ('{"role":42}', 7, None),
+            ('{"role":"token=secret"}', 8, None),
+        ]
+        with closing(sqlite3.connect(self.path)) as db:
+            for n,(meta,round_no,_) in enumerate(cases):
+                db.execute('UPDATE jobs SET meta=?,round=? WHERE id=?',(meta,round_no,f'j1207-{n:06x}'))
+            db.execute('UPDATE jobs SET round=? WHERE id=?',(-1,'j1207-000009'))
+            db.execute('UPDATE jobs SET round=? WHERE id=?',(sqlite3.Binary(b'invalid'),'j1207-00000a'))
+            db.commit()
+        response=self.client.get('/runs',params={'instance':'fixture'})
+        self.assertEqual(response.status_code,200,response.text)
+        first=response.json(); self.assertEqual(len(first['rows']),40)
+        second=self.client.get('/runs',params={'instance':'fixture','before':first['next']}).json()
+        self.assertIsNone(second['next'])
+        rows={row['id']:row for row in first['rows']+second['rows']}
+        self.assertEqual(len(rows),54)
+        for n,(_,round_no,role) in enumerate(cases):
+            row=rows[f'j1207-{n:06x}']
+            self.assertEqual(row['round'],round_no)
+            self.assertEqual(row['role'],role)
+            self.assertNotIn('meta',row)
+        self.assertIsNone(rows['j1207-000009']['round'])
+        self.assertIsNone(rows['j1207-00000a']['round'])
+        self.assertNotIn('do-not-return',response.text+str(second))
+
+    def test_all_views_omit_malformed_roles_from_stored_ledger(self):
+        cases = [
+            ('{"role":"research","private":"PRIVATE_MARKER"}', 'research'),
+            ('{"role":"backend_2-qa"}', 'backend_2-qa'),
+            ('{"role":"' + 'a'*31 + '"}', 'a'*31),
+            (r'{"role":"\ud800"}', None),
+            (r'{"role":"title\u0000bad"}', None),
+            (r'{"role":"title\nfoo"}', None),
+            ('{"role":1}', None),
+            ('{"role":{"nested":1}}', None),
+            ('{"role":"company","role":"title"}', None),
+            (r'{"role":"company","\u0072ole":"title"}', None),
+            ('{"role":"research","padding":"' + 'x'*20000 + '"}', None),
+            ('{"role":"token=secret"}', None),
+            ('{"role":"github_pat_abcdefgh"}', None),
+            ('{"role":"' + 'a'*32 + '"}', None),
+            ('{"role":"Backend"}', None),
+            ('{"role":', None),
+            ('["research"]', None),
+            (sqlite3.Binary(b'{"role":"research"}'), None),
+            ('{"role":"research","extra":NaN}', None),
+            ('{"role":"résearch"}', None),
+        ]
+        with closing(sqlite3.connect(self.path)) as db:
+            for n,(meta,_) in enumerate(cases):
+                db.execute('UPDATE jobs SET meta=?,round=?,state=?,created_at=? WHERE id=?',
+                           (meta,n+1,('implementing','queued','ready_for_review')[n%3],1000+n,f'j1207-{n:06x}'))
+            db.commit()
+        runs=[]; before=None
+        while True:
+            params={'instance':'fixture'}
+            if before is not None: params['before']=before
+            response=self.client.get('/runs',params=params)
+            self.assertEqual(response.status_code,200,response.text)
+            self.assertNotIn('PRIVATE_MARKER',response.text)
+            page=response.json();runs.extend(page['rows']);before=page['next']
+            if before is None: break
+        self.assertEqual(len(runs),54)
+        response=self.client.get('/floor',params={'instance':'fixture'})
+        self.assertEqual(response.status_code,200,response.text)
+        self.assertNotIn('PRIVATE_MARKER',response.text)
+        floor=response.json()
+        floor_rows={row['id']:row for group in ('active','waiting','recent') for row in floor[group]}
+        runs_by_id={row['id']:row for row in runs}
+        for n,(_,role) in enumerate(cases):
+            job_id=f'j1207-{n:06x}'
+            with self.subTest(job_id=job_id):
+                response=self.client.get('/jobs/'+job_id,params={'instance':'fixture'})
+                self.assertEqual(response.status_code,200,response.text)
+                self.assertNotIn('PRIVATE_MARKER',response.text)
+                detail=response.json()['job']
+                for row in (runs_by_id[job_id],floor_rows[job_id],detail):
+                    self.assertEqual(row['role'] or None,role)
+                    self.assertEqual(row['round'],n+1)
+                    self.assertNotIn('meta',row)
+                    self.assertNotIn('role_meta',row)
+                if role == 'research' and n % 3 == 0:
+                    self.assertEqual(floor_rows[job_id]['department'],'Research')
+
+    def test_metadata_sql_projection_is_byte_bounded(self):
+        prefix='{"role":"research","padding":"'
+        suffix='"}'
+        exact=prefix+'x'*(16384-len(prefix)-len(suffix))+suffix
+        too_big=prefix+'é'*(8192)+suffix
+        with closing(sqlite3.connect(self.path)) as db:
+            for n,meta in enumerate((exact,too_big)):
+                db.execute('UPDATE jobs SET meta=? WHERE id=?',(meta,f'j1207-{n:06x}'))
+            db.execute("UPDATE jobs SET meta=CAST(? AS TEXT) WHERE id=?",(sqlite3.Binary(b'{"role":"\xff"}'),'j1207-000002'))
+            db.execute("UPDATE jobs SET state='implementing',created_at=1000 WHERE id IN ('j1207-000000','j1207-000001','j1207-000002')")
+            db.commit()
+            values=[db.execute('SELECT '+self.m.ROLE_META_SQL+' FROM jobs WHERE id=?',(f'j1207-{n:06x}',)).fetchone()[0] for n in range(3)]
+        self.assertEqual(len(values[0]),16384)
+        self.assertIsNone(values[1])
+        self.assertEqual(values[2],b'{"role":"\xff"}')
+        for n,role in enumerate(('research',None,None)):
+            for url in ('/runs','/floor','/jobs/j1207-%06x'%n):
+                response=self.client.get(url,params={'instance':'fixture'})
+                self.assertEqual(response.status_code,200,response.text)
+                payload=response.json()
+                if url=='/runs':
+                    # These rows are on the second page.
+                    response=self.client.get(url,params={'instance':'fixture','before':payload['next']})
+                    self.assertEqual(response.status_code,200,response.text)
+                    row=next(r for r in response.json()['rows'] if r['id']==f'j1207-{n:06x}')
+                elif url=='/floor':
+                    row=next(r for r in payload['active'] if r['id']==f'j1207-{n:06x}')
+                else:
+                    row=payload['job']
+                self.assertEqual(row['role'] or None,role)
+
     def test_controls_and_real_isolated_cli(self):
         from uuid import uuid4
         import os,subprocess,sys
