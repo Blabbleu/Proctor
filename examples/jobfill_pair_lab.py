@@ -351,16 +351,16 @@ def run(root, fail_joined=False, *, fault=False, _test_available_bytes=None):
                 blob = git('hash-object', '-w', '--stdin', input=OUTPUTS[role].encode(), env=env).decode()
                 git('update-index', '--add', '--cacheinfo', '100644,' + blob + ',' + role + '.py', env=env)
             require(git('write-tree', env=env).decode() == joined_result['tree'], 'independent tree mismatch')
-            jid = common.new_job_id()
+            jid = gate.joined_validation_id(gate, joined)
             identity = dict(identities[ids[0]], job=jid)
             bundle = root / 'joined-base.bundle'
             command('git', '-C', str(source), 'bundle', 'create', str(bundle), 'refs/heads/main')
             mirror = private_git_lab.import_bundle(side, store, str(bundle), identity)
             command('git', '--git-dir', str(mirror), 'fetch', '-q', '--no-tags', str(repo), 'refs/proctor/lab/combined:refs/proctor/lab/combined')
-            original = rows[0]
-            conn.execute("""INSERT INTO jobs (id,project,title,goal,acceptance,harness,model,state,step,created_at,deadline,base_branch,base_commit,candidate_commit,image) VALUES (?,?,?,?,?,'mock','mock','validating','validate',?,?,?,?,?,?)""", (jid, project['id'], 'joined validation', 'offline only', '[]', original['created_at'], original['deadline'], 'main', base, joined, original['image']))
             validator = LabSupervisor(conn, side, store, {jid: identity}, common.load_project)
             validator.settings = settings
+            require(validator.admit_joined_validation(gate, joined) == jid, 'joined admission failed')
+            require(validator.admit_joined_validation(gate, joined) == jid, 'joined admission replay failed')
             validator.enable_joined_check_evidence(gate, jid, joined)
             validator.mkdir(validator.jdir(jid) / 'in')
             adapter.joined_job, adapter.fail_joined = jid, fail_joined

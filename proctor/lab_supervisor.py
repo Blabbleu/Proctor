@@ -402,7 +402,8 @@ class LabSupervisor(Supervisor):
 
     def _ensure_join_schema(self):
         for table, key in (("lab_verified_joins", "commit_sha"), ("lab_joined_checks", "job"),
-                           ("lab_joined_launches", "job"), ("lab_joined_results", "job")):
+                           ("lab_joined_launches", "job"), ("lab_joined_results", "job"),
+                           ("lab_joined_admissions", "job")):
             self.side_ledger.execute("CREATE TABLE IF NOT EXISTS " + table + " (" + key + " TEXT PRIMARY KEY, binding TEXT NOT NULL)")
             for operation in ("UPDATE", "DELETE"):
                 self.side_ledger.execute("CREATE TRIGGER IF NOT EXISTS " + table + "_no_" + operation.lower() +
@@ -436,9 +437,10 @@ class LabSupervisor(Supervisor):
             raise ValueError("verified join evidence changed")
         return joined
 
-    def _joined_object(self, job, joined):
+    def _joined_object(self, job, joined, mirror=None):
         result = joined["result"]
-        mirror = self.job_mirror(job)
+        if mirror is None:
+            mirror = self.job_mirror(job)
         proc = subprocess.run(["git", "--no-replace-objects", "--git-dir", str(mirror), "show", "-s",
                                "--format=%H%n%P%n%T", result["commit"]],
                               env={"PATH": "/usr/bin:/bin", "HOME": "/dev/null", "GIT_CONFIG_NOSYSTEM": "1",
@@ -447,11 +449,116 @@ class LabSupervisor(Supervisor):
         if proc.stdout.decode("ascii").splitlines() != [result["commit"], " ".join(result["parents"]), result["tree"]]:
             raise ValueError("joined object or parents changed")
 
+    def joined_validation_id(self, gate, commit):
+        """Stable per pair run, independent of the joined SHA or policy."""
+        try:
+            self._verified_join(gate, commit)
+            jobs = list(gate._join_evidence_jobs)
+            if len(jobs) != 2 or len(set(jobs)) != 2:
+                raise ValueError('exact pair required')
+            key = self._join_json({'project': gate.verify_pair.project['id'], 'jobs': sorted(jobs)})
+            return 'j-join-' + hashlib.sha256(key.encode()).hexdigest()
+        except (AttributeError, KeyError, TypeError, ValueError, sqlite3.Error) as exc:
+            raise Blocked('blocked_environment', 'joined admission identity invalid') from exc
+
+    def _joined_admission_binding(self, gate, commit):
+        joined = self._verified_join(gate, commit)
+        jid = self.joined_validation_id(gate, commit)
+        project = self.project_loader(gate.verify_pair.project['id'])
+        original = db.job(self.conn, joined['jobs'][0])
+        if original is None:
+            raise ValueError('missing sibling')
+        fields = {'id': jid, 'project': project['id'], 'title': 'joined validation',
+                  'goal': 'offline only', 'acceptance': '[]', 'harness': 'mock', 'model': 'mock',
+                  'idem_key': 'joined:' + jid, 'created_at': original['created_at'],
+                  'deadline': original['deadline'], 'base_branch': project['base_branch'],
+                  'base_commit': joined['result']['base'], 'candidate_commit': commit, 'image': original['image']}
+        return {'job': jid, 'fields': fields, 'join': joined, 'policy': self._join_json(project)}
+
+    def _check_joined_admission(self, gate, commit):
+        binding = self._joined_admission_binding(gate, commit)
+        jid = binding['job']
+        rows = self.side_ledger.execute('SELECT binding FROM lab_joined_admissions WHERE job=?', (jid,)).fetchall()
+        job = db.job(self.conn, jid)
+        if (len(rows) != 1 or rows[0][0] != self._join_json(binding) or job is None
+                or any(job[key] != value for key, value in binding['fields'].items())
+                or job['cancel_requested'] or len(self.conn.execute(
+                    'SELECT id FROM jobs WHERE idem_key=?', (binding['fields']['idem_key'],)).fetchall()) != 1):
+            raise ValueError('joined admission missing, ambiguous or changed')
+        return binding
+
+    def _joined_pristine(self, jid):
+        job = db.job(self.conn, jid)
+        return (job is not None and job['state'] == 'validating' and job['step'] == 'validate'
+                and job['round'] == 0 and job['attempt_seq'] == 0
+                and job['current_attempt'] is None and job['phase_container'] is None
+                and not self._joined_orphan_activity(jid)
+                and not any(self.side_ledger.execute('SELECT 1 FROM ' + table + ' WHERE job=? LIMIT 1', (jid,)).fetchone()
+                            for table in ('lab_joined_launches', 'lab_joined_results')))
+
+    def _joined_orphan_activity(self, jid):
+        tables = ('attempts', 'checks', 'requests', 'usage', 'tokens', 'events', 'outbox', 'gateway_blocks')
+        if any(self.conn.execute('SELECT 1 FROM ' + table + ' WHERE job_id=? LIMIT 1', (jid,)).fetchone()
+               for table in tables):
+            return True
+        if self.conn.execute('SELECT 1 FROM detached_launches WHERE substr(attempt_id,1,?)=? LIMIT 1',
+                             (len(jid) + 2, jid + '-a')).fetchone():
+            return True
+        for table in ('workflow_disk_claims', 'workflow_accounting_receipts'):
+            present = self.conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (table,)).fetchone()
+            if present and self.conn.execute('SELECT 1 FROM ' + table + ' WHERE job=? LIMIT 1', (jid,)).fetchone():
+                return True
+        return False
+
+    def admit_joined_validation(self, gate, commit):
+        """Reserve then insert one validation-only job; interrupted writes hold.
+
+        The lab caller must exclude all writers to both ledgers and private Git
+        stores. A reservation without its exact job is never auto-repaired.
+        """
+        try:
+            self._ensure_join_schema()
+            binding = self._joined_admission_binding(gate, commit)
+            jid, fields = binding['job'], binding['fields']
+            rows = self.side_ledger.execute('SELECT binding FROM lab_joined_admissions WHERE job=?', (jid,)).fetchall()
+            if rows:
+                self._check_joined_admission(gate, commit)
+                # Only a pristine replay may be returned to the caller. Once
+                # launch begins, hold rather than risk a second side effect.
+                if not self._joined_pristine(jid):
+                    raise ValueError('joined admission has activity')
+                return jid
+            if (db.job(self.conn, jid) is not None or self.conn.execute(
+                    'SELECT 1 FROM jobs WHERE idem_key=?', (fields['idem_key'],)).fetchone()
+                    or self._joined_orphan_activity(jid)
+                    or any(self.side_ledger.execute('SELECT 1 FROM ' + table + ' WHERE job=? LIMIT 1', (jid,)).fetchone()
+                           for table in ('lab_joined_checks', 'lab_joined_launches', 'lab_joined_results'))):
+                raise ValueError('orphan joined job')
+            identity = dict(self.identities[jid])
+            if (identity != {'job': jid, 'project': fields['project'],
+                             'source': gate.verify_pair.project['source']['path'],
+                             'base': fields['base_commit'], 'branch': fields['base_branch']}):
+                raise ValueError('joined private identity changed')
+            mirror = private_git_lab.resolve(self.side_ledger, self.root, identity)
+            self._joined_object(None, binding['join'], mirror)
+            self.side_ledger.execute('INSERT INTO lab_joined_admissions VALUES (?,?)', (jid, self._join_json(binding)))
+            keys = list(fields)
+            self.conn.execute('INSERT INTO jobs (' + ','.join(keys) + ',state,step) VALUES (' +
+                              ','.join('?' for _ in keys) + ", 'validating', 'validate')",
+                              tuple(fields[k] for k in keys))
+            self._check_joined_admission(gate, commit)
+            return jid
+        except (AttributeError, KeyError, IndexError, TypeError, ValueError, OSError, UnicodeError,
+                sqlite3.Error, subprocess.SubprocessError, private_git_lab.PrivateGitError) as exc:
+            raise Blocked('blocked_environment', 'joined validation admission refused') from exc
+
     def enable_joined_check_evidence(self, gate, jid, commit):
         # Opt in one independent mock check to a recorded offline join.
         try:
             self._ensure_join_schema()
             joined = self._verified_join(gate, commit)
+            if self._check_joined_admission(gate, commit)['job'] != jid:
+                raise ValueError('joined job not admitted')
             job = db.job(self.conn, jid)
             project = self.project_loader(job["project"])
             self._identity(job, project)
@@ -475,7 +582,13 @@ class LabSupervisor(Supervisor):
     def _guard_pinned_check(self, job, stage):
         if not stage.startswith("validate-"):
             return
-        for table, enabled in (("lab_join_launches", job["id"] in getattr(self, "_join_evidence_jobs", ())),
+        present = self.side_ledger.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='lab_verified_joins'").fetchone()
+        if (present and self.side_ledger.execute('SELECT 1 FROM lab_verified_joins WHERE commit_sha=?',
+                                                 (job['candidate_commit'],)).fetchone()
+                and job['id'] != getattr(self, '_joined_job', None)):
+            raise Blocked('blocked_environment', 'joined validation not enabled')
+        for table, enabled in (("lab_joined_admissions", job["id"] == getattr(self, "_joined_job", None)),
+                               ("lab_join_launches", job["id"] in getattr(self, "_join_evidence_jobs", ())),
                                ("lab_joined_checks", job["id"] == getattr(self, "_joined_job", None)),
                                ("lab_joined_launches", job["id"] == getattr(self, "_joined_job", None))):
             present = self.side_ledger.execute("SELECT 1 FROM sqlite_master WHERE type=? AND name=?", ("table", table)).fetchone()
@@ -490,6 +603,8 @@ class LabSupervisor(Supervisor):
             raise ValueError("missing joined check pin")
         pin = self._join_load(rows[0][0])
         joined = self._verified_join(gate, commit)
+        if self._check_joined_admission(gate, commit)['job'] != job['id']:
+            raise ValueError('joined job admission changed')
         current = db.job(self.conn, job["id"])
         self._identity(current, project)
         if (pin != {"job": job["id"], "commit": commit, "join": joined, "policy": self._join_json(project)}
@@ -503,7 +618,8 @@ class LabSupervisor(Supervisor):
         try:
             binding = self._joined_check_binding(job, project, commit)
             current = db.job(self.conn, job["id"])
-            if (current["state"] != "validating" or current["step"] != "validate"
+            if (not self._joined_pristine(job['id'])
+                    or current["state"] != "validating" or current["step"] != "validate"
                     or stage != "validate-r" + str(current["round"]) or current["phase_container"] is not None
                     or self.conn.execute("SELECT 1 FROM checks WHERE job_id=? AND stage=?", (job["id"], stage)).fetchone()):
                 raise ValueError("joined validation already in flight or collected")
@@ -787,7 +903,7 @@ class LabSupervisor(Supervisor):
         if jid in getattr(self, '_join_evidence_jobs', ()) or jid == getattr(self, '_joined_job', None):
             return True
         try:
-            for table in ('lab_join_launches', 'lab_join_results', 'lab_joined_checks',
+            for table in ('lab_join_launches', 'lab_join_results', 'lab_joined_admissions', 'lab_joined_checks',
                           'lab_joined_launches', 'lab_joined_results'):
                 present = self.side_ledger.execute(
                     "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (table,)).fetchone()
@@ -810,6 +926,10 @@ class LabSupervisor(Supervisor):
         # by the scheduler before advance and remains available on restart.
         if job['step'] == 'publish' and self._hold_evidence_publication(job):
             return
+        present = self.side_ledger.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='lab_joined_admissions'").fetchone()
+        if (present and self.side_ledger.execute('SELECT 1 FROM lab_joined_admissions WHERE job=?', (job['id'],)).fetchone()
+                and (job['id'] != getattr(self, '_joined_job', None) or job['step'] != 'validate')):
+            return
         if (job['step'] == 'validate'
                 and job['id'] not in getattr(self, '_join_evidence_jobs', ())
                 and job['id'] != getattr(self, '_joined_job', None)
@@ -821,6 +941,9 @@ class LabSupervisor(Supervisor):
         return super().advance(job)
 
     def launch_worker(self, job, project, prompt, resume):
+        present = self.side_ledger.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='lab_joined_admissions'").fetchone()
+        if present and self.side_ledger.execute('SELECT 1 FROM lab_joined_admissions WHERE job=?', (job['id'],)).fetchone():
+            raise Blocked('blocked_environment', 'joined admission is validation-only')
         self._identity(job, project)
         self.job_mirror(job)
         return super().launch_worker(job, project, prompt, resume)

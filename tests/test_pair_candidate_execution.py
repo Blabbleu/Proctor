@@ -160,7 +160,7 @@ class PairCandidateExecutionTests(unittest.TestCase):
                 yield trial
 
     def joined_same_sha_replay(self, runner, adapter, jid, project, stage, commit):
-        # A real second launch in copied ledgers, never the original attempt.
+        # A copied ledger with a deleted pin must not launch a second attempt.
         alt = Path(self.tmp.name) / "joined-replay"
         alt.mkdir(mode=0o700)
         shutil.copytree(runner.jdir(jid), alt / jid)
@@ -178,13 +178,13 @@ class PairCandidateExecutionTests(unittest.TestCase):
             shadow.conn, shadow.side_ledger, shadow._joined_gate = trial, side, gate
             shadow.jdir = lambda name: alt / name
             with mock.patch("proctor.supervisor.docker", side_effect=transport):
-                shadow.launch_checks(db.job(trial, jid), project, stage, commit)
-                cid = transport.starts[0]
-                self.assertEqual(transport.children[cid].wait(timeout=10), 0)
-                raw = (shadow.jdir(jid) / "out" / stage / "checks.json").read_bytes()
-                shadow.step_container(db.job(trial, jid), project)
-                self.assertEqual(trial.execute("SELECT count(*) FROM checks WHERE job_id=? AND stage=?", (jid, stage)).fetchone()[0], 1)
-        return raw
+                with self.assertRaises(Blocked):
+                    shadow.launch_checks(db.job(trial, jid), project, stage, commit)
+                self.assertEqual(transport.starts, [])
+        report = json.loads((runner.jdir(jid) / 'out' / stage / 'checks.json').read_bytes())
+        report['lab_launch']['attempt'] += '-stale'
+        report['lab_launch']['launch_id'] = '0' * 64
+        return json.dumps(report).encode()
 
     def probe_joined_collection(self, runner, job, stage, commit, replay):
         path = runner.jdir(job["id"]) / "out" / stage / "checks.json"
@@ -206,7 +206,7 @@ class PairCandidateExecutionTests(unittest.TestCase):
         # Evidence mutations are made only in disposable copies.
         with self.copied_state("joined-probe-state") as trial, closing(sqlite3.connect(":memory:", isolation_level=None)) as side:
             self.side.backup(side)
-            for table in ("lab_join_results", "lab_verified_joins", "lab_joined_checks", "lab_joined_launches"):
+            for table in ("lab_join_results", "lab_verified_joins", "lab_joined_admissions", "lab_joined_checks", "lab_joined_launches"):
                 for name, in side.execute("SELECT name FROM sqlite_master WHERE type=? AND tbl_name=?", ("trigger", table)).fetchall():
                     side.execute("DROP TRIGGER " + name)
             gate = copy.copy(runner._joined_gate)
@@ -233,6 +233,7 @@ class PairCandidateExecutionTests(unittest.TestCase):
                 (trial, "UPDATE jobs SET image=? WHERE id=?", ("fixture-image-drift", job["id"])),
                 (side, "UPDATE lab_join_results SET checks=? WHERE job=?", ("[]", self.ids[0])),
                 (side, "DELETE FROM lab_verified_joins WHERE commit_sha=?", (commit,)),
+                (side, "DELETE FROM lab_joined_admissions WHERE job=?", (job["id"],)),
                 (side, "DELETE FROM lab_joined_checks WHERE job=?", (job["id"],)),
                 (side, "DELETE FROM lab_joined_launches WHERE job=?", (job["id"],)),
                 (trial, "UPDATE attempts SET kind=? WHERE id=?", ("worker-r0", job["current_attempt"])),
@@ -301,6 +302,8 @@ class PairCandidateExecutionTests(unittest.TestCase):
                 (trial, "UPDATE requests SET result=? WHERE job_id=? AND kind='sync'", ('{}', self.ids[0])),
                 (side, 'UPDATE lab_join_results SET checks=? WHERE job=?', ('[]', self.ids[0])),
                 (side, 'DELETE FROM lab_verified_joins WHERE commit_sha=?', (trusted['candidate'],)),
+                (side, 'DELETE FROM lab_joined_admissions WHERE job=?', (jid,)),
+                (side, 'INSERT INTO lab_joined_admissions SELECT * FROM lab_joined_admissions WHERE job=?', (jid,)),
                 (side, 'DELETE FROM lab_joined_checks WHERE job=?', (jid,)),
                 (side, 'DELETE FROM lab_joined_launches WHERE job=?', (jid,)),
                 (side, 'INSERT INTO lab_joined_launches SELECT * FROM lab_joined_launches WHERE job=?', (jid,)),
@@ -330,7 +333,7 @@ class PairCandidateExecutionTests(unittest.TestCase):
         # Each joined check gets its own mock-only job, private Git store,
         # attempt, outputs and independently cloned checkout. Never rebind a
         # sibling's job, candidate, attempt or evidence.
-        jid = 'j-join-bad' if fail else 'j-join-good'
+        jid = self.runner.joined_validation_id(self.runner, joined)
         identity = dict(self.runner.identities[original['id']])
         identity['job'] = jid
         bundle = Path(self.tmp.name) / (jid + '.bundle')
@@ -339,15 +342,20 @@ class PairCandidateExecutionTests(unittest.TestCase):
         mirror = private_git_lab.import_bundle(self.side, self.root, str(bundle), identity)
         subprocess.run(['git', '--git-dir', str(mirror), 'fetch', '-q', '--no-tags',
                         str(repo), 'refs/proctor/lab/combined:refs/proctor/lab/combined'], check=True)
-        self.conn.execute("""INSERT INTO jobs
-            (id,project,title,goal,acceptance,harness,model,state,step,created_at,
-             deadline,base_branch,base_commit,candidate_commit,image)
-            VALUES (?,?,?,?,?,'mock','mock','validating','validate',?,?,?,?,?,?)""",
-            (jid, project['id'], 'fixture joined check', 'offline only', '[]',
-             original['created_at'], original['deadline'], identity['branch'], identity['base'], joined,
-             original['image']))
         runner = LabSupervisor(self.conn, self.side, self.root, {jid: identity}, common.load_project)
         runner.settings = self.settings
+        for sql, args in (
+                ('UPDATE jobs SET cancel_requested=1 WHERE id=?', (self.ids[0],)),
+                ('UPDATE jobs SET candidate_commit=? WHERE id=?', ('0' * 40, self.ids[0])),
+                ("UPDATE checks SET status='fail' WHERE job_id=? AND stage='validate-r0'", (self.ids[0],))):
+            with rollback_savepoint(self.conn):
+                self.conn.execute(sql, args)
+                with self.assertRaises(Blocked):
+                    runner.admit_joined_validation(self.runner, joined)
+                self.assertIsNone(db.job(self.conn, jid))
+                self.assertEqual(self.side.execute('SELECT count(*) FROM lab_joined_admissions WHERE job=?', (jid,)).fetchone()[0], 0)
+        self.assertEqual(runner.admit_joined_validation(self.runner, joined), jid)
+        self.assertEqual(runner.admit_joined_validation(self.runner, joined), jid)
         runner.enable_joined_check_evidence(self.runner, jid, joined)
         runner.mkdir(runner.jdir(jid) / 'in')
         stage = 'validate-r0'
@@ -359,6 +367,9 @@ class PairCandidateExecutionTests(unittest.TestCase):
         try:
             runner.launch_checks(db.job(self.conn, jid), project, stage, joined)
             cid = adapter.starts[-1]
+            with self.assertRaises(Blocked):
+                runner.admit_joined_validation(self.runner, joined)
+            self.assertEqual(len(adapter.starts), starts_before + 1)
             pin = json.loads(self.side.execute("SELECT binding FROM lab_joined_launches WHERE job=?", (jid,)).fetchone()[0])
             trusted_launch = {key: pin[key] for key in ("job", "attempt", "stage", "candidate", "launch_id")}
             if not fail:
@@ -401,7 +412,7 @@ class PairCandidateExecutionTests(unittest.TestCase):
                 adapter.unknown.clear()
                 (home / "release-check").touch()
             self.assertEqual(adapter.children[cid].wait(timeout=10), 0)
-            work = Path(next(v[3] for v in adapter.invocations if v[0] == stage and v[1] == jid))
+            work = Path(next(v[3] for v in reversed(adapter.invocations) if v[0] == stage and v[1] == jid))
             inp = runner.jdir(jid) / 'in' / f'checks-{stage}.json'
             self.assertEqual(json.loads(inp.read_text()), {'prepare': project['prepare'], 'checks': project['checks']})
             out = runner.jdir(jid) / 'out' / stage
@@ -1163,11 +1174,25 @@ class PairCandidateExecutionTests(unittest.TestCase):
             other_spec = json.loads((self.runner.jdir(rows[1]['id']) / 'in' / 'checks-validate-r0.json').read_text())
             self.assertEqual(other_spec, expected_spec)
             before_siblings = {table: [tuple(r) for r in self.conn.execute(f'SELECT * FROM {table} WHERE '+('id' if table == 'jobs' else 'job_id')+' IN (?,?) ORDER BY 1', self.ids)] for table in ('jobs', 'attempts', 'checks')}
+            # Failure and success use separate disposable ledger histories;
+            # one pair run cannot own two validation jobs.
+            jid = self.runner.joined_validation_id(self.runner, joined)
+            original_conn, original_side, original_runner = self.conn, self.side, self.runner
+            with self.copied_state('joined-failure-state') as trial, closing(sqlite3.connect(':memory:', isolation_level=None)) as side:
+                original_side.backup(side)
+                self.conn, self.side, self.runner = trial, side, copy.copy(original_runner)
+                self.runner.conn, self.runner.side_ledger = trial, side
+                try:
+                    bad_work, bad = self.run_supervised_join_checks(adapter, repo, joined, project, rows[0], True)
+                finally:
+                    self.conn, self.side, self.runner = original_conn, original_side, original_runner
+            shutil.rmtree(self.root / jid)
+            shutil.rmtree(self.runner.jdir(jid))
+            (Path(self.tmp.name) / (jid + '.bundle')).unlink()
             good_work, good = self.run_supervised_join_checks(adapter, repo, joined, project, rows[0], False)
-            bad_work, bad = self.run_supervised_join_checks(adapter, repo, joined, project, rows[0], True)
             after_siblings = {table: [tuple(r) for r in self.conn.execute(f'SELECT * FROM {table} WHERE '+('id' if table == 'jobs' else 'job_id')+' IN (?,?) ORDER BY 1', self.ids)] for table in ('jobs', 'attempts', 'checks')}
             self.assertEqual(after_siblings, before_siblings)
-            self.assertEqual(self.conn.execute("SELECT count(*) FROM requests WHERE job_id IN ('j-join-good','j-join-bad')").fetchone()[0], 0)
+            self.assertEqual(self.conn.execute('SELECT count(*) FROM requests WHERE job_id=?', (jid,)).fetchone()[0], 0)
             self.assertNotEqual(good_work.stat().st_ino, bad_work.stat().st_ino)
             for work, report in ((good_work, good), (bad_work, bad)):
                 self.assertEqual(subprocess.check_output(['git', '-C', str(work), 'rev-parse', 'HEAD'], text=True).strip(), joined)

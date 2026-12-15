@@ -3,13 +3,17 @@ import hashlib
 import json
 import subprocess
 import types
+import unittest
 from unittest import mock
 
-from test_lab_sync import SyncTests, git
+import test_lab_sync
+from test_lab_sync import git
 from proctor import broker, db, lab_sync
 
 
-class BrokerPairTests(SyncTests):
+class BrokerPairTests(unittest.TestCase):
+    setUp = test_lab_sync.SyncTests.setUp
+
     def route(self, ids=None, identities=None, project=None):
         ids = ids or tuple(db.meta(db.job(self.conn, j))['sync_req'] for j in self.identities)
         project = self.project if project is None else project
