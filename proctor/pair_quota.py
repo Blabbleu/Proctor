@@ -143,13 +143,11 @@ def _reserve(conn, run_id, binding, jobs, settings, now):
         price = common.price_for(settings, 'gpt-6.1-terra')
         for key in ('input', 'output', 'cache_read', 'cache_write'):
             _number(price[key], positive=True)
-        q = conn.execute('SELECT ts,util_5h,util_7d,status,overage_status,source,reset_deadline FROM quota WHERE id=2').fetchone()
-        if not q or q[5] not in ('synthetic', 'gateway'):
+        q = conn.execute('SELECT ts,util_5h,util_7d,status,overage_status,source FROM quota WHERE id=2').fetchone()
+        if not q or q[5] not in ('synthetic', 'gateway-fresh-v1'):
             raise PairQuotaError('missing or unsupported OpenAI quota source')
         qt = _number(q[0], positive=True)
         q5, q7 = (_number(q[i]) for i in (1, 2))
-        if q[6] is not None and _number(q[6], positive=True) <= timestamp:
-            raise PairQuotaError('quota reset expired')
         if timestamp < qt or Fraction(timestamp) - Fraction(qt) > 600 or q5 >= max5 or q7 >= max7:
             raise PairQuotaError('stale or over-limit quota reading')
         if q[3] not in (None, 'allowed', 'allowed_warning') or q[4] not in (None, 'credits=false'):

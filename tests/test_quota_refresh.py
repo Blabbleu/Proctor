@@ -31,7 +31,7 @@ class Env:
         db.init(self.conn)
         self.t, self.calls, self.live, self.fail = T0, [], live, fail
         # fresh ChatGPT reading, so only the Claude row is under test (the next reviewer is GPT)
-        self.conn.execute("INSERT INTO quota(id,ts,util_5h,util_7d,status,source) VALUES (?,?,0.1,0.1,NULL,'test')",
+        self.conn.execute("INSERT INTO quota(id,ts,util_5h,util_7d,status,source) VALUES (?,?,0.1,0.1,NULL,'synthetic')",
                           (broker.QUOTA_ROW["openai-codex"], T0))
         self.saved = (broker.now, broker.handle_quota, broker.model_allowed)
         broker.now = lambda: self.t
@@ -48,7 +48,7 @@ class Env:
                             source="hermes usage", provider=payload["provider"])
 
     def set_row(self, u5, u7, age):
-        self.conn.execute("INSERT INTO quota(id,ts,util_5h,util_7d,status,source) VALUES (?,?,?,?,NULL,'test') "
+        self.conn.execute("INSERT INTO quota(id,ts,util_5h,util_7d,status,source) VALUES (?,?,?,?,NULL,'synthetic') "
                           "ON CONFLICT(id) DO UPDATE SET ts=excluded.ts, util_5h=excluded.util_5h, "
                           "util_7d=excluded.util_7d, source=excluded.source",
                           (broker.QUOTA_ROW["anthropic"], self.t - age, u5, u7))

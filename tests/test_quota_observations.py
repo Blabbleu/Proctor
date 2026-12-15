@@ -72,11 +72,14 @@ class ObservationTests(unittest.TestCase):
                     self.assertIsNotNone(broker.quota_selection_reason(self.conn, STRICT, provider))
             doc = self.document(provider, labels)
             doc['windows'][1]['resets_at'] = iso(T+10)
+            with self.assertRaises(RuntimeError):
+                self.refresh(provider, doc)
+            self.assertIsNotNone(broker.quota_selection_reason(self.conn, STRICT, provider))
+            doc['windows'][1]['resets_at'] = iso(T+601)
             self.refresh(provider, doc)
             self.assertIsNone(broker.quota_selection_reason(self.conn, STRICT, provider))
-            with patch.object(broker, 'now', return_value=T+10):
+            with patch.object(broker, 'now', return_value=T+601):
                 self.assertIsNotNone(broker.quota_selection_reason(self.conn, STRICT, provider))
-                self.assertIsNotNone(broker.quota_block_reason(self.conn, {'quota': {'enabled': True}}, provider))
                 with patch.object(broker, 'handle_quota', side_effect=RuntimeError('offline')) as refresh:
                     self.assertFalse(broker.refresh_quota_if_stale(self.conn, provider))
                     refresh.assert_called_once()
@@ -88,7 +91,7 @@ class ObservationTests(unittest.TestCase):
         for provider, labels, primary, fallback, review_key, author in cases:
             with self.subTest(provider=provider):
                 doc = self.document(provider, labels)
-                doc['windows'][0]['resets_at'] = iso(T+10)
+                doc['windows'][0]['resets_at'] = iso(T+601)
                 self.refresh(provider, doc)
                 project = {'id': 'offline', 'roles': {'dev': {'model': primary, 'fallback_model': fallback}}}
                 settings = {'quota': STRICT['quota'], 'review': {review_key: [primary, fallback]}}
@@ -98,7 +101,7 @@ class ObservationTests(unittest.TestCase):
                      patch.object(broker, 'handle_quota', side_effect=RuntimeError('offline')):
                     self.assertEqual(common.role_model(project, 'dev', route), primary)
                     self.assertEqual(broker.pick_reviewer(self.conn, settings, project, job)[0], primary)
-                    with patch.object(broker, 'now', return_value=T+10):
+                    with patch.object(broker, 'now', return_value=T+601):
                         with self.assertRaises(common.ProjectError):
                             common.role_model(project, 'dev', route)
                         selected, skipped = broker.pick_reviewer(self.conn, settings, project, job)
@@ -119,12 +122,12 @@ class ObservationTests(unittest.TestCase):
                 constraint = ' CHECK (id = 1)' if legacy else ''
                 conn.execute('CREATE TABLE quota (id INTEGER PRIMARY KEY' + constraint + ', ts REAL NOT NULL, '
                              'util_5h REAL, util_7d REAL, status TEXT, overage_status TEXT, source TEXT)')
-                conn.execute('INSERT INTO quota VALUES (1, ?, .1, .2, NULL, NULL, ?)', (T, 'synthetic'))
+                conn.execute('INSERT INTO quota VALUES (1, ?, .1, .2, NULL, NULL, ?)', (T, 'gateway'))
                 db.init(conn)
                 db.init(conn)
                 self.assertEqual(_normalize(conn.execute("SELECT sql FROM sqlite_schema WHERE name='quota'").fetchone()[0]), fresh_schema)
                 row = conn.execute('SELECT * FROM quota').fetchone()
-                self.assertEqual((row['ts'], row['util_5h'], row['util_7d'], row['reset_deadline']), (T, .1, .2, None))
+                self.assertEqual((row['ts'], row['util_5h'], row['util_7d']), (T, .1, .2))
                 self.assertIsNotNone(broker.quota_selection_reason(conn, STRICT, 'anthropic'))
                 broker.record_quota(conn, [(A+'5h-utilization', '.1'), (A+'7d-utilization', '.2')])
                 self.assertIsNone(broker.quota_selection_reason(conn, STRICT, 'anthropic'))

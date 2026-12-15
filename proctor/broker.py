@@ -177,15 +177,6 @@ def _quota_reset(window, field, current, numeric=False):
     return deadline
 
 
-def _quota_deadline_valid(q, current):
-    try:
-        deadline = q['reset_deadline']
-    except (KeyError, IndexError):
-        # A pre-migration ledger cannot prove which reset metadata was lost.
-        return False
-    return deadline is None or (_quota_number(deadline, 0, float('inf')) and deadline > current)
-
-
 def _quota_reading_complete(q, max_age=QUOTA_MAX_AGE):
     if q is None:
         return False
@@ -193,7 +184,7 @@ def _quota_reading_complete(q, max_age=QUOTA_MAX_AGE):
     return (_quota_number(t, 0, float('inf'))
             and _quota_number(q['ts'], 0, t)
             and t - q['ts'] <= max_age
-            and _quota_deadline_valid(q, t)
+            and q['source'] in ('gateway-fresh-v1', 'hermes-usage-fresh-v1', 'synthetic')
             and q['source'] != 'ambiguous-codex-windows'
             and _quota_number(q['util_5h'], 0, 1)
             and _quota_number(q['util_7d'], 0, 1))
@@ -212,8 +203,8 @@ def quota_block_reason(conn, settings, provider="anthropic"):
     if q is None:
         return None if not g.get("require_fresh", False) else QuotaUnknown("no quota reading yet")
     lbl = PROVIDER_LABEL[provider]
-    if not _quota_deadline_valid(q, now()):
-        return QuotaUnknown(f'{lbl} quota reset expired or invalid')
+    if q['source'] in ('gateway', 'hermes usage'):
+        return QuotaUnknown(f'{lbl} quota observation predates freshness validation')
     if provider == 'openai-codex' and q['util_5h'] is None and q['util_7d'] is not None:
         return QuotaUnknown(f'{lbl} weekly-only quota is missing the session window')
     if g.get("require_fresh", False):
@@ -373,9 +364,48 @@ def record_quota(conn, headers, source="gateway", provider="anthropic", observed
     prefix = 'x-codex-' if provider == 'openai-codex' else 'anthropic-ratelimit-unified-'
     for key, value in headers:
         key = key.lower()
-        if key.startswith(prefix) and key in h:
+        if (key.startswith(prefix) or key == 'age') and key in h:
             duplicate = True
         h[key] = value
+
+    current = now()
+    timestamp = current if observed_at is None else observed_at
+    invalid_time = not _quota_number(current, 0, float('inf')) or not _quota_number(timestamp, 0, current)
+    age = h.get('age')
+    if 'age' in h and not duplicate:
+        if not isinstance(age, str) or not re.fullmatch(r'[0-9]{1,10}', age):
+            invalid_time = True
+        else:
+            timestamp = timestamp - int(age) if not invalid_time else timestamp
+    if not invalid_time and (timestamp < 0 or current - timestamp > QUOTA_MAX_AGE):
+        invalid_time = True
+    # Preserve the observation time; reject resets that could occur while this
+    # row is fresh, since the legacy ledger has nowhere to store the deadline.
+    resets = [reset_deadline] if reset_deadline is not None else []
+    reset_fields = (('x-codex-primary-reset-at', 'x-codex-secondary-reset-at') if provider == 'openai-codex'
+                    else ('anthropic-ratelimit-unified-reset', 'anthropic-ratelimit-unified-5h-reset',
+                          'anthropic-ratelimit-unified-7d-reset'))
+    for field in reset_fields:
+        if field in h:
+            value = h[field]
+            if not isinstance(value, str) or not re.fullmatch(r'[0-9]{1,12}', value):
+                invalid_time = True
+            else:
+                resets.append(int(value))
+    if provider == 'openai-codex':
+        for field in ('x-codex-primary-reset-after-seconds', 'x-codex-secondary-reset-after-seconds'):
+            if field in h:
+                value = h[field]
+                if not isinstance(value, str) or not re.fullmatch(r'[0-9]{1,12}', value) or invalid_time:
+                    invalid_time = True
+                else:
+                    resets.append(timestamp + int(value))
+    if any(not _quota_number(d, 0, float('inf')) or invalid_time or d <= timestamp + QUOTA_MAX_AGE for d in resets):
+        invalid_time = True
+    if source == 'gateway':
+        source = 'gateway-fresh-v1'
+    elif source == 'hermes usage':
+        source = 'hermes-usage-fresh-v1'
 
     def f(k, percent=False):
         try:
@@ -410,16 +440,16 @@ def record_quota(conn, headers, source="gateway", provider="anthropic", observed
         u5, u7 = f("anthropic-ratelimit-unified-5h-utilization"), f("anthropic-ratelimit-unified-7d-utilization")
         st = h.get("anthropic-ratelimit-unified-status")
         ov = h.get("anthropic-ratelimit-unified-overage-status")
-    if duplicate or u5 is None or u7 is None:
+    if duplicate or invalid_time or u5 is None or u7 is None:
         st = 'invalid quota headers'
-        if duplicate:
+        if duplicate or invalid_time:
             u5 = u7 = None
     # Always replace an old row, including when a response contains no usable
     # quota fields. Otherwise a bad new reading silently retains old approval.
-    conn.execute("INSERT INTO quota(id,ts,util_5h,util_7d,status,overage_status,source,reset_deadline) VALUES (?,?,?,?,?,?,?,?) "
+    conn.execute("INSERT INTO quota(id,ts,util_5h,util_7d,status,overage_status,source) VALUES (?,?,?,?,?,?,?) "
                  "ON CONFLICT(id) DO UPDATE SET ts=excluded.ts, util_5h=excluded.util_5h, util_7d=excluded.util_7d, "
-                 "status=excluded.status, overage_status=excluded.overage_status, source=excluded.source, reset_deadline=excluded.reset_deadline",
-                 (QUOTA_ROW[provider], now() if observed_at is None else observed_at, u5, u7, st, ov, source, reset_deadline))
+                 "status=excluded.status, overage_status=excluded.overage_status, source=excluded.source",
+                 (QUOTA_ROW[provider], timestamp if _quota_number(timestamp, -float('inf'), float('inf')) else current, u5, u7, st, ov, source))
     return u5, u7, ov
 
 
@@ -1306,10 +1336,8 @@ def refresh_quota_if_stale(conn, provider, max_age=QUOTA_MAX_AGE, require_fresh=
     A stale low reading is just as wrong (it could let a review spend past the guard), so refresh either
     way. On failure the old row stays; require_fresh callers reject invalid old rows."""
     q = conn.execute("SELECT * FROM quota WHERE id=?", (QUOTA_ROW[provider],)).fetchone()
-    if require_fresh:
-        if _quota_reading_complete(q, max_age):
-            return False
-    elif q is not None and now() - q["ts"] <= max_age and _quota_deadline_valid(q, now()):
+    if (_quota_reading_complete(q, max_age)
+            and q['status'] not in ('invalid quota headers', 'invalid quota windows')):
         return False
     try:
         handle_quota(conn, None, {"provider": provider})
@@ -1494,6 +1522,8 @@ def handle_quota(conn, req, payload):
             except (ValueError, OverflowError, OSError) as exc:
                 raise RuntimeError('invalid or expired usage reset') from exc
             if deadline is not None:
+                if deadline <= observed_at + QUOTA_MAX_AGE:
+                    raise RuntimeError('usage reset within freshness interval')
                 deadlines.append(deadline)
             buckets[label] = value
         u5, u7 = buckets.get('5h'), buckets.get('7d')
