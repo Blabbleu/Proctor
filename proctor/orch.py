@@ -248,18 +248,22 @@ class Store:
 
 
 # --------------------------------------------------------------------------- reading the source repo (as owner)
-def owner_git(p: dict, *args, timeout=20):
+def owner_git(p: dict, *args, timeout=20, packet_bytes=False):
     src = p["source"]
     try:
         pw = pwd.getpwnam(src["owner"])
     except KeyError:
         return None
     env = {"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "HOME": pw.pw_dir, "GIT_TERMINAL_PROMPT": "0", "LANG": "C.UTF-8"}
+    if packet_bytes:
+        env.update(GIT_CONFIG_NOSYSTEM='1', GIT_CONFIG_GLOBAL='/dev/null',
+                   GIT_ATTR_NOSYSTEM='1', GIT_NO_REPLACE_OBJECTS='1', GIT_OPTIONAL_LOCKS='0')
     cmd = ["git", "-c", "core.hooksPath=/dev/null", "-C", src["path"], *args]
     if os.geteuid() == 0:
         cmd = ["/usr/sbin/runuser", "-u", src["owner"], "--", *cmd]
     try:
-        return subprocess.run(cmd, env=env, cwd="/", capture_output=True, text=True, errors="replace", timeout=timeout)
+        return subprocess.run(cmd, env=env, cwd="/", capture_output=True, timeout=timeout,
+                              **({} if packet_bytes else {'text': True, 'errors': 'replace'}))
     except (OSError, subprocess.TimeoutExpired):
         return None
 
@@ -1292,8 +1296,8 @@ def approval_granted(decisions: str, aid: str) -> bool:
     return False
 
 
-def merge_eligibility(conn, j, p, diff=None):
-    """Re-evaluate required checks, gated paths and candidate-pinned review."""
+def _merge_evidence(conn, j, p, diff=None):
+    """Validate final checks and collect gates without granting authority."""
     if type(j['round']) is not int or j['round'] < 0 or not re.fullmatch(r'(?:[0-9a-f]{40}|[0-9a-f]{64})', j['candidate_commit'] or ''):
         raise OrchError('merge refused: invalid candidate or validation round')
     config = p['checks']
@@ -1311,7 +1315,9 @@ def merge_eligibility(conn, j, p, diff=None):
             result[key] = value
         return result
     try:
-        meta = json.loads(j['meta'] or '{}', object_pairs_hook=unique_pairs)
+        def invalid_constant(_):
+            raise ValueError('non-finite metadata value')
+        meta = json.loads(j['meta'] or '{}', object_pairs_hook=unique_pairs, parse_constant=invalid_constant)
         if not isinstance(meta, dict):
             raise ValueError('invalid metadata')
     except (ValueError, TypeError, RecursionError) as exc:
@@ -1360,12 +1366,125 @@ def merge_eligibility(conn, j, p, diff=None):
         if (not check or not row or row['command'] != check['command'] or row['commit_sha'] != j['candidate_commit']
                 or row['status'] != 'pass' or type(row['exit_code']) is not int or row['exit_code'] != 0):
             gated.append(name)
+    return gated, final
+
+
+def merge_eligibility(conn, j, p, diff=None):
+    """Re-evaluate required checks, gated paths and candidate-pinned review."""
+    gated, _ = _merge_evidence(conn, j, p, diff)
     if gated:
         raise OrchError('merge refused: approval-gated change (' + ', '.join(gated) + '); authenticated structured decisions are not yet supported; keep the job for owner action')
     if review_enabled(p, load_settings()):
         rv = stored_review(j)
         if not isinstance(rv, dict) or rv.get('verdict') != 'approve':
             raise OrchError(f"merge refused: candidate needs an approving independent review; run `proctor orch qa {j['id']}` or retry/reject the job")
+
+
+def _packet_hash(obj):
+    try:
+        encoded = json.dumps(obj, sort_keys=True, separators=(',', ':'), ensure_ascii=True, allow_nan=False).encode('ascii')
+    except (TypeError, ValueError, RecursionError) as exc:
+        raise OrchError('review packet refused: malformed evidence or policy') from exc
+    return hashlib.sha256(encoded).hexdigest()
+
+
+def review_packet(conn, j, p, settings):
+    """Build a non-authoritative digest of one consistent ledger snapshot."""
+    if j['state'] != 'ready_for_review':
+        raise OrchError('review packet refused: candidate is not ready_for_review')
+    for value in (j['base_commit'], j['candidate_commit']):
+        if not isinstance(value, str) or not re.fullmatch(r'(?:[0-9a-f]{40}|[0-9a-f]{64})', value):
+            raise OrchError('review packet refused: invalid object ID')
+    if len(j['base_commit']) != len(j['candidate_commit']):
+        raise OrchError('review packet refused: inconsistent object IDs')
+    rev = f"{j['base_commit']}..{j['candidate_commit']}"
+    patch = owner_git(p, 'diff', '--binary', '--no-color', '--no-ext-diff', '--no-textconv', '--no-renames', rev, timeout=60, packet_bytes=True)
+    paths = owner_git(p, 'diff', '--name-only', '--no-ext-diff', '--no-textconv', '--no-renames', '-z', rev, timeout=30, packet_bytes=True)
+    if (patch is None or paths is None or patch.returncode != 0 or paths.returncode != 0
+            or not patch.stdout or not paths.stdout or not paths.stdout.endswith(b'\0')):
+        raise OrchError('review packet refused: missing or invalid diff')
+    try:
+        names = paths.stdout[:-1].decode('utf-8', errors='strict').split('\0')
+    except UnicodeDecodeError as exc:
+        raise OrchError('review packet refused: invalid UTF-8 diff paths') from exc
+    if not all(names) or len(set(names)) != len(names):
+        raise OrchError('review packet refused: invalid diff paths')
+    hits = path_hits([{'path': n} for n in names], p['orchestrator']['approval_paths'])
+    diff = {'available': True, 'approval_hits': hits}
+    if not isinstance(p.get('checks'), list) or not p['checks']:
+        raise OrchError('review packet refused: no registered validation checks')
+    approval_checks = p['orchestrator'].get('approval_checks') or []
+    if not isinstance(approval_checks, list) or any(not isinstance(n, str) or not n for n in approval_checks) or len(set(approval_checks)) != len(approval_checks):
+        raise OrchError('review packet refused: invalid approval checks')
+    gated, final = _merge_evidence(conn, j, p, diff)
+    def nonnegative_number(value):
+        if type(value) not in (int, float) or value < 0:
+            return False
+        try:
+            return math.isfinite(value)
+        except OverflowError:
+            return False
+    if any(not nonnegative_number(row['ts']) or
+           (row['duration'] is not None and not nonnegative_number(row['duration'])) for row in final.values()):
+        raise OrchError('review packet refused: malformed check timing')
+    if latest_validate_stage(conn, j['id']) != f"validate-r{j['round']}":
+        raise OrchError('review packet refused: latest validation stage is inconsistent')
+    if any(n not in final for n in approval_checks):
+        raise OrchError('review packet refused: approval check is not registered')
+    enabled = review_enabled(p, settings)
+    try:
+        rv = stored_review(j)
+    except (TypeError, AttributeError, ValueError) as exc:
+        raise OrchError('review packet refused: malformed independent review') from exc
+    raw_review = json.loads(j['meta'] or '{}').get('review')
+    if raw_review is not None and rv is None:
+        raise OrchError('review packet refused: stale independent review')
+    if rv is not None and (not isinstance(rv, dict) or rv.get('verdict') not in ('approve', 'changes', 'block')
+                           or not isinstance(rv.get('model'), str) or not rv['model'].strip()):
+        raise OrchError('review packet refused: malformed independent review')
+    if rv is not None:
+        if (('summary' in rv and not isinstance(rv['summary'], str))
+                or any(k in rv and type(rv[k]) is not bool for k in ('tests_adequate', 'diff_truncated'))
+                or any(k in rv and not nonnegative_number(rv[k]) for k in ('ts', 'cost'))
+                or ('issues' in rv and (not isinstance(rv['issues'], list) or any(
+                    not isinstance(issue, dict) or issue.get('severity') not in ('blocker', 'major', 'minor')
+                    or any(not isinstance(issue.get(k), str) for k in ('file', 'what', 'why'))
+                    or (issue.get('line') is not None and (type(issue['line']) is not int or issue['line'] < 0))
+                    for issue in rv['issues'])))):
+            raise OrchError('review packet refused: malformed independent review')
+    if enabled and (not isinstance(rv, dict) or rv.get('verdict') != 'approve'
+                    or not isinstance(rv.get('model'), str) or not rv['model'].strip()):
+        raise OrchError('review packet refused: missing, stale or non-approving independent review')
+    policy = _packet_hash({'project': p, 'settings': settings})
+    gate_labels = ([{'type': 'approval-path', 'id_digest': _packet_hash(n), 'status': 'gated'} for n in sorted(hits)]
+                   + [{'type': 'approval-check', 'id_digest': _packet_hash(n),
+                       'status': 'pass' if n in final and final[n]['status'] == 'pass' and final[n]['exit_code'] == 0 else 'gated'}
+                      for n in sorted(approval_checks)])
+    scope = {'version': 1, 'action': 'merge', 'project': j['project'], 'job': j['id'],
+             'base': j['base_commit'], 'candidate': j['candidate_commit'], 'round': j['round'],
+             'policy_fingerprint': policy, 'checks_digest': _packet_hash([dict(final[n]) for n in sorted(final)]),
+             'diff_digest': hashlib.sha256(patch.stdout).hexdigest(),
+             'paths_digest': _packet_hash(names), 'gates_digest': _packet_hash(gate_labels), 'gates': gate_labels,
+             'review_digest': _packet_hash(rv), 'review_status': 'approved' if enabled else 'disabled'}
+    return {**scope, 'gate_count': len(gated), 'proposal_digest': _packet_hash(scope),
+            'authority': 'none'}
+
+
+def cmd_review_packet(a, conn):
+    conn.execute('BEGIN')
+    try:
+        j = need_job(conn, a.job)
+        p = need_orch(j['project'])
+        obj = review_packet(conn, j, p, load_settings())
+        expected = getattr(a, 'expected_proposal_digest', None)
+        if expected is not None:
+            if not re.fullmatch(r'[0-9a-f]{64}', expected):
+                raise OrchError('review packet refused: invalid expected proposal digest')
+            if expected != obj['proposal_digest']:
+                raise OrchError('review packet refused: proposal digest mismatch')
+        emit(a, obj, json.dumps(obj, sort_keys=True))
+    finally:
+        conn.rollback()
 
 
 def cmd_merge(a, conn):
@@ -1529,6 +1648,10 @@ def add_parsers(sp):
     r = sp.add_parser("review", help="full evidence for one job")
     r.add_argument("job")
     r.set_defaults(orch_fn=cmd_review)
+    rp = sp.add_parser("review-packet", help="read-only, non-authoritative merge review digest")
+    rp.add_argument("job")
+    rp.add_argument("--expected-proposal-digest", help="refuse if the current packet differs from this SHA-256 digest")
+    rp.set_defaults(orch_fn=cmd_review_packet)
     s = sp.add_parser("submit", help="submit a task (capacity rules enforced)")
     s.add_argument("project")
     s.add_argument("--goal", required=True)

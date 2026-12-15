@@ -29,10 +29,17 @@ Choose an explicit worker model and separate review model in trusted configurati
 proctor orch status
 proctor orch context <project>
 proctor orch review <job>
+proctor orch review-packet <job>
 proctor orch qa <job>
 proctor orch submit <project> --title "Scoped change" --goal "Concrete implementation goal" -a "Observable acceptance criterion"
 proctor orch keep <job> --note "Awaiting owner review"
 ```
+
+`review-packet` reads a ready candidate and produces a deterministic SHA-256 proposal digest and component digests for the exact base, candidate, final checks, gate labels, policy, diff and independent review. Gate identities are hashed; use the normal review for the underlying evidence. It refuses an empty registered check inventory, incomplete checks, an unreadable or empty Git diff, and stale or missing required independent review. It opens the ledger read-only and reads the job and checks in one SQLite transaction. WAL coordination may still touch SQLite shared-memory files.
+
+To compare a fresh packet with a previously saved digest, run `proctor orch review-packet <job> --expected-proposal-digest <sha256>`; a malformed or mismatched digest is refused without emitting a packet. The caller must retain the trusted prior digest: no pin is stored. The patch digest hashes raw Git diff bytes; paths are NUL-delimited and must decode as strict UTF-8. Packet Git calls disable text conversion, external diff and replacement objects and do not inherit Git environment redirects. Project-local Git configuration and attributes can still affect representation; a digest mismatch calls for investigation, not approval.
+
+The packet is **not an approval or authority to merge**. It is not stored, authenticated, consumed or checked by the merge path; prose and digests cannot bypass a gate. It is a point-in-time proposal, not proof that the branch or policy is still current, that the merge is fast-forwardable, or that validation was isolated. Registry/settings files and Git objects are not part of the SQLite transaction. Re-read and revalidate all inputs at any future decision or side-effect boundary; no such approval mechanism is provided here.
 
 `qa` invokes a configured model and may consume quota. `submit` creates real work. The examples above are reference commands, not the credential-free demo.
 
