@@ -1248,8 +1248,21 @@ HANDLERS = {"sync": handle_sync, "publish": handle_publish, "quota": handle_quot
             "merge": handle_merge, "review": handle_review, "delete_branch": handle_delete_branch, "branch_state": handle_branch_state}
 
 
-def broker_loop(conn_factory):
+def broker_loop(conn_factory, *, offline_pair=None):
     conn = conn_factory()
+    if offline_pair is not None:
+        # Explicit, bounded lab-only route. It owns claims and evidence; never
+        # enter the serial claim, provider, outbox, or housekeeping paths.
+        ids = offline_pair.request_ids
+        if (not isinstance(ids, tuple) or len(ids) != 2
+                or any(type(i) is not int or i <= 0 for i in ids)
+                or len(set(ids)) != 2):
+            raise ValueError('invalid offline request scope')
+        rows = conn.execute('SELECT * FROM requests WHERE id IN (?,?) ORDER BY id', ids).fetchall()
+        offline_pair.validate(conn, rows)
+        for req in rows:
+            offline_pair.dispatch(conn, req)
+        return
     last_gc = 0
     last_quota = 0
     while True:

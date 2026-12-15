@@ -17,6 +17,28 @@ class PairTransferTests(unittest.TestCase):
     setUp = test_running_pair.RunningPairTests.setUp
     make_runner = test_running_pair.RunningPairTests.make_runner
     dispatch = test_running_pair.RunningPairTests.dispatch
+    def test_broker_missing_evidence_holds_before_import(self):
+        import hashlib
+        from proctor import broker
+        self.runner.tick()
+        project = common.load_project('example')
+        digest = hashlib.sha256(json.dumps(project, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
+        request_ids = tuple(db.meta(db.job(self.conn, jid))['sync_req'] for jid in self.ids)
+        route = lab_sync.OfflinePairDispatch(request_ids, self.identities, self.source_identity,
+                                            common.load_project, digest)
+        broker.broker_loop(lambda: self.conn, offline_pair=route)
+        self.conn.execute('DROP TRIGGER lab_sync_evidence_no_delete')
+        self.conn.execute('DELETE FROM lab_sync_evidence WHERE job=?', (self.ids[0],))
+        with mock.patch('proctor.private_git_lab.import_bundle') as imp, \
+             mock.patch.object(self.runner, 'launch') as launch, \
+             mock.patch.object(self.runner, 'ensure_project_image', side_effect=RuntimeError('boundary')):
+            with self.assertLogs('proctor-supervisor', level='ERROR'):
+                self.runner.tick()
+            self.assertNotIn(self.ids[0], [call.args[3]['job'] for call in imp.call_args_list])
+            launch.assert_not_called()
+        self.assertFalse(self.conn.execute('SELECT 1 FROM running_pair_consumed WHERE job=?', (self.ids[0],)).fetchone())
+        self.assertFalse(self.conn.execute('SELECT 1 FROM attempts WHERE job_id=?', (self.ids[0],)).fetchone())
+
     def test_snapshot_policy_rejected_before_start(self):
         for key in ('copy', 'mount_ro'):
             with self.subTest(key=key):

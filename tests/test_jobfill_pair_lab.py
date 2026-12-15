@@ -87,6 +87,12 @@ class JobfillPairLabTests(unittest.TestCase):
             self.assertEqual(saved['schema'], 1)
             self.assertIs(saved['passed'], True)
             detail = json.loads(evidence.read_text())
+            self.assertEqual([r['job'] for r in detail['broker_sync']], detail['jobs'])
+            self.assertEqual(len({r['request'] for r in detail['broker_sync']}), 2)
+            for transfer in detail['broker_sync']:
+                self.assertEqual(transfer['head'], detail['base'])
+                self.assertGreater(transfer['size'], 0)
+                self.assertRegex(transfer['sha256'], r'^[0-9a-f]{64}$')
             self.assertEqual(detail['disk']['measurement_source'], 'statvfs')
             self.assertEqual(saved['candidate_sha'], detail['joined'])
             self.assertEqual(len(set(detail['worker_pids'])), 2)

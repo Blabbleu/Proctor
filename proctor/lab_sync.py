@@ -4,10 +4,11 @@ The trusted caller supplies exactly two job identities and a source identity:
 path/dev/ino, common_dir/common_dev/common_ino, and private xfer directory.
 The caller must exclude concurrent writers to the ledger, source and xfer.
 Failures after claiming leave the request running and the transfer untouched;
-recovery requires retiring that request and creating a new one. No CLI integration.
+recovery requires retiring that request and creating a new one. No production CLI integration.
 """
 import json
 import hashlib
+import copy
 import os
 import stat
 import subprocess
@@ -19,6 +20,87 @@ from proctor import db, private_git_lab
 
 class SyncError(ValueError):
     pass
+
+
+def _project_digest(project):
+    return hashlib.sha256(json.dumps(project, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
+
+
+def _unique_object(items):
+    result = {}
+    for key, value in items:
+        if key in result:
+            raise SyncError('duplicate JSON key')
+        result[key] = value
+    return result
+
+
+class OfflinePairDispatch:
+    """Explicit private fixture scope for one bounded broker pass.
+
+    The caller owns exclusive access to ledger, source and transfers; this is
+    not an authorization mechanism for untrusted callers or production use.
+    Request IDs correspond to the insertion order of the two identities.
+    """
+    def __init__(self, request_ids, identities, source_identity, project_loader, project_digest):
+        self.request_ids = tuple(request_ids)
+        self.identities = copy.deepcopy(identities)
+        self.source_identity = copy.deepcopy(source_identity)
+        self.project_loader = project_loader
+        self.project_digest = project_digest
+
+    def validate(self, conn, rows):
+        try:
+            if (os.geteuid() == 0 or conn.in_transaction or not callable(self.project_loader)
+                    or not isinstance(self.identities, dict) or len(self.identities) != 2
+                    or len(self.request_ids) != 2 or len(set(self.request_ids)) != 2
+                    or len(rows) != 2 or {r['id'] for r in rows} != set(self.request_ids)):
+                raise SyncError('invalid offline pair scope')
+            by_id = {r['id']: r for r in rows}
+            xfer, _ = private_git_lab._root(self.source_identity['xfer'])
+            for forbidden in (self.source_identity['path'], self.source_identity['common_dir']):
+                if os.path.commonpath((str(xfer), forbidden)) == forbidden:
+                    raise SyncError('transfer directory inside source')
+            expected = None
+            for (jid, ident), rid in zip(self.identities.items(), self.request_ids):
+                private_git_lab._identity(ident)
+                shared = tuple(ident[k] for k in ('project', 'source', 'base', 'branch'))
+                if expected is not None and shared != expected:
+                    raise SyncError('sibling identities differ')
+                expected = shared
+                job, req = db.job(conn, jid), by_id[rid]
+                meta = json.loads(job['meta'] or '{}', object_pairs_hook=_unique_object) if job else {}
+                if not isinstance(meta, dict):
+                    raise SyncError('invalid job metadata')
+                sync_id = meta.get('sync_req')
+                if (ident['job'] != jid or job is None or job['harness'] != 'mock'
+                        or job['project'] != ident['project'] or job['base_branch'] != ident['branch']
+                        or job['base_commit'] not in (None, ident['base'])
+                        or job['state'] != 'preparing' or job['step'] != 'sync' or job['cancel_requested']
+                        or req['job_id'] != jid or req['kind'] != 'sync' or req['status'] != 'pending'
+                        or type(sync_id) is not int or sync_id != rid
+                        or json.loads(req['payload'], object_pairs_hook=_unique_object) != {'project': ident['project']}):
+                    raise SyncError('offline request or job mismatch')
+                active = conn.execute("SELECT id FROM requests WHERE job_id=? AND kind='sync' AND status IN ('pending','running')", (jid,)).fetchall()
+                if len(active) != 1 or active[0][0] != rid:
+                    raise SyncError('ambiguous active sync')
+                if os.path.lexists(xfer / (str(rid) + '-' + jid + '.bundle')):
+                    raise SyncError('transfer already exists')
+                project = self.project_loader(ident['project'])
+                if (_project_digest(project) != self.project_digest or project['id'] != ident['project']
+                        or project['base_branch'] != ident['branch'] or project['source']['path'] != ident['source']):
+                    raise SyncError('project binding changed')
+                _validate_source(ident, self.source_identity)
+
+        except SyncError:
+            raise
+        except (KeyError, IndexError, TypeError, ValueError, OSError, sqlite3.Error, subprocess.SubprocessError) as exc:
+            raise SyncError('invalid offline pair scope') from exc
+
+    def dispatch(self, conn, req):
+        return dispatch_sync(conn, req['job_id'], identities=self.identities,
+                             source_identity=self.source_identity, project_loader=self.project_loader,
+                             expected_request_id=req['id'], project_digest=self.project_digest)
 
 
 def _git(source, *args, stdout=None):
@@ -122,7 +204,8 @@ def verify_transfer(conn, job, rid, result):
     return tuple(row) == transfer_evidence(row[0], expected_size=row[1])
 
 
-def dispatch_sync(conn, job_id, *, identities, source_identity, project_loader):
+def dispatch_sync(conn, job_id, *, identities, source_identity, project_loader,
+                  expected_request_id=None, project_digest=None):
     """Fulfil one actual pending sync request; return its broker result dict."""
     try:
         if os.geteuid() == 0 or not isinstance(identities, dict) or len(identities) != 2 or not callable(project_loader):
@@ -143,10 +226,10 @@ def dispatch_sync(conn, job_id, *, identities, source_identity, project_loader):
             return result
         def check_request(status='pending'):
             job = db.job(conn, job_id)
-            if job is None or job['cancel_requested'] or job['state'] != 'preparing' or job['step'] != 'sync' or job['project'] != ident['project'] or job['base_branch'] != ident['branch'] or job['base_commit'] not in (None, ident['base']):
+            if job is None or job['harness'] != 'mock' or job['cancel_requested'] or job['state'] != 'preparing' or job['step'] != 'sync' or job['project'] != ident['project'] or job['base_branch'] != ident['branch'] or job['base_commit'] not in (None, ident['base']):
                 raise SyncError('job mismatch or cancelled')
             rid = json.loads(job['meta'] or '{}', object_pairs_hook=pairs)['sync_req']
-            if type(rid) is not int:
+            if type(rid) is not int or (expected_request_id is not None and rid != expected_request_id):
                 raise SyncError('invalid request id')
             rows = conn.execute("SELECT * FROM requests WHERE job_id=? AND kind='sync' AND status IN ('pending','running')", (job_id,)).fetchall()
             if len(rows) != 1:
@@ -154,13 +237,13 @@ def dispatch_sync(conn, job_id, *, identities, source_identity, project_loader):
             req = rows[0]
             if req['status'] != status or req['id'] != rid or json.loads(req['payload'], object_pairs_hook=pairs) != {'project':ident['project']}:
                 raise SyncError('request mismatch or replay')
-            return rid, req['payload'], tuple(job[k] for k in ('id','project','base_branch','base_commit','idem_key','state','step','cancel_requested'))
+            return rid, req['payload'], tuple(job[k] for k in ('id','project','base_branch','base_commit','idem_key','harness','state','step','cancel_requested'))
         if conn.in_transaction:
             raise SyncError('requires autocommit connection')
         rid, payload, job_identity = check_request()
         def check_project():
             p = project_loader(ident['project'])
-            if p['id'] != ident['project'] or p['base_branch'] != ident['branch'] or p['source']['path'] != ident['source']:
+            if p['id'] != ident['project'] or p['base_branch'] != ident['branch'] or p['source']['path'] != ident['source'] or (project_digest is not None and _project_digest(p) != project_digest):
                 raise SyncError('project identity changed')
         check_project()
         _validate_source(ident, source_identity)

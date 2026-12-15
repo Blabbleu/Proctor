@@ -67,7 +67,7 @@ def run(root, fail_joined=False, *, fault=False, _test_available_bytes=None):
     os.environ.update(HOME=str(root / 'home'), TMPDIR=str(root / 'tmp'),
                       PROCTOR_ETC=str(root / 'etc'), PROCTOR_STATE=str(root / 'state'))
     tempfile.tempdir = str(root / 'tmp')
-    from proctor import commands, common, db, disk_capacity, lab_sync, orch, portable_skills, private_git_lab, workflow
+    from proctor import broker, commands, common, db, disk_capacity, lab_sync, orch, portable_skills, private_git_lab, workflow
     from proctor.lab_supervisor import LabSupervisor
     from proctor.pair_proof import PairProof
     from proctor.running_pair import RunningPairSupervisor
@@ -174,8 +174,21 @@ def run(root, fail_joined=False, *, fault=False, _test_available_bytes=None):
             gate.tick()
             if not fault:
                 observe('sync-requested')
-            for jid in ids:
-                lab_sync.dispatch_sync(conn, jid, identities=identities, source_identity=source_identity, project_loader=common.load_project)
+            request_ids = tuple(db.meta(db.job(conn, jid))['sync_req'] for jid in ids)
+            dispatch = lab_sync.OfflinePairDispatch(request_ids, identities, source_identity,
+                                                    common.load_project, pin['project_sha256'])
+            broker.broker_loop(lambda: conn, offline_pair=dispatch)
+            broker_sync = []
+            for jid, rid in zip(ids, request_ids):
+                req = conn.execute('SELECT * FROM requests WHERE id=?', (rid,)).fetchone()
+                require(req is not None and req['job_id'] == jid and req['kind'] == 'sync'
+                        and req['status'] == 'done', 'broker sync request mismatch')
+                result = json.loads(req['result'])
+                require(result.get('head') == base and result.get('remote') is None
+                        and lab_sync.verify_transfer(conn, jid, rid, result), 'broker sync evidence mismatch')
+                transfer = conn.execute('SELECT size,sha256 FROM lab_sync_evidence WHERE job=? AND request=?', (jid, rid)).fetchone()
+                broker_sync.append({'job': jid, 'request': rid, 'head': result['head'],
+                                    'size': transfer['size'], 'sha256': transfer['sha256']})
             gate.tick()
             if not fault:
                 observe('baseline-launched')
@@ -281,7 +294,7 @@ def run(root, fail_joined=False, *, fault=False, _test_available_bytes=None):
                 else:
                     raise RuntimeError('join evidence accepted cancelled incomplete pair')
                 return None, {'mode': 'fault', 'base': base, 'jobs': ids,
-                              'original_attempts': original, 'reopened_attempts': reopened,
+                              'original_attempts': original, 'reopened_attempts': reopened, 'broker_sync': broker_sync,
                               'worker_pids': pids, 'starts_before': starts_before, 'starts_after': list(adapter.starts),
                               'reopened_inspections': inspected,
                               'cancelled': {'job': ids[0], 'state': cancelled['state'], 'attempt_status': cancelled_attempt['status']},
@@ -385,7 +398,7 @@ def run(root, fail_joined=False, *, fault=False, _test_available_bytes=None):
                         'reopened sibling validation mismatch')
             require(git_source('rev-parse', 'refs/heads/main') == base, 'source head moved')
             receipt = {'schema': 1, 'project': 'example', 'job_id': jid, 'candidate_sha': joined, 'check': 'joined-registered-and-whitespace', 'passed': True}
-            evidence = {'base': base, 'source_head': git_source('rev-parse', 'refs/heads/main'), 'jobs': ids,
+            evidence = {'base': base, 'source_head': git_source('rev-parse', 'refs/heads/main'), 'jobs': ids, 'broker_sync': broker_sync,
                         'candidates': candidates, 'joined': joined, 'parents': joined_result['parents'],
                         'tree': joined_result['tree'], 'worker_pids': pids, 'reopened_verified': True,
                         'barrier': {'observed_ns': barrier_observed_ns, 'release_ns': barrier_release_ns,
