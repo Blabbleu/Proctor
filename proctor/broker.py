@@ -16,6 +16,7 @@ publication, and (only when a project enables it) remote branch push.
 from __future__ import annotations
 
 import contextlib
+import datetime
 import fcntl
 import fnmatch
 import hashlib
@@ -37,6 +38,7 @@ import tempfile
 import threading
 import time
 import traceback
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
@@ -163,6 +165,7 @@ def _quota_reading_complete(q, max_age=QUOTA_MAX_AGE):
     return (_quota_number(t, 0, float('inf'))
             and _quota_number(q['ts'], 0, t)
             and t - q['ts'] <= max_age
+            and q['source'] != 'ambiguous-codex-windows'
             and _quota_number(q['util_5h'], 0, 1)
             and _quota_number(q['util_7d'], 0, 1))
 
@@ -195,30 +198,60 @@ def quota_block_reason(conn, settings, provider="anthropic"):
     return None
 
 
-def record_quota(conn, headers, source="gateway", provider="anthropic"):
-    h = {k.lower(): v for k, v in headers}
+def record_quota(conn, headers, source="gateway", provider="anthropic", observed_at=None):
+    # Header names are case insensitive. Any repeated quota field is ambiguous,
+    # even if the two spellings or values happen to agree.
+    h, duplicate = {}, False
+    prefix = 'x-codex-' if provider == 'openai-codex' else 'anthropic-ratelimit-unified-'
+    for key, value in headers:
+        key = key.lower()
+        if key.startswith(prefix) and key in h:
+            duplicate = True
+        h[key] = value
 
-    def f(k, scale=1.0):
+    def f(k, percent=False):
         try:
-            return float(h[k]) * scale
-        except (KeyError, ValueError):
+            raw = h[k]
+            if not isinstance(raw, str):
+                return None
+            value = Decimal(raw)
+            if not value.is_finite() or not 0 <= value <= (100 if percent else 1):
+                return None
+            return float(value) / (100 if percent else 1)
+        except (KeyError, ValueError, TypeError, InvalidOperation, OverflowError):
             return None
     if provider == "openai-codex":
-        # x-codex-primary = 5h window, secondary = weekly window, values in percent.
-        u5, u7 = f("x-codex-primary-used-percent", 0.01), f("x-codex-secondary-used-percent", 0.01)
         st = None
+        primary = f("x-codex-primary-used-percent", percent=True)
+        secondary = f("x-codex-secondary-used-percent", percent=True)
+        durations = (h.get('x-codex-primary-window-minutes'), h.get('x-codex-secondary-window-minutes'))
+        if durations == ('300', '10080'):
+            u5, u7 = primary, secondary
+        elif durations == ('10080', '300'):
+            u5, u7 = secondary, primary
+        elif durations == (None, None):
+            # Legacy positional readings remain advisory in non-strict mode.
+            u5, u7 = primary, secondary
+            source = 'ambiguous-codex-windows'
+        else:
+            u5 = u7 = None
+            st = 'invalid quota windows'
         credits = h.get("x-codex-credits-has-credits")
         ov = f"credits={credits}" if credits is not None else None
     else:
         u5, u7 = f("anthropic-ratelimit-unified-5h-utilization"), f("anthropic-ratelimit-unified-7d-utilization")
         st = h.get("anthropic-ratelimit-unified-status")
         ov = h.get("anthropic-ratelimit-unified-overage-status")
-    if u5 is None and u7 is None and st is None:
-        return None
+    if duplicate or u5 is None or u7 is None:
+        st = 'invalid quota headers'
+        if duplicate:
+            u5 = u7 = None
+    # Always replace an old row, including when a response contains no usable
+    # quota fields. Otherwise a bad new reading silently retains old approval.
     conn.execute("INSERT INTO quota(id,ts,util_5h,util_7d,status,overage_status,source) VALUES (?,?,?,?,?,?,?) "
                  "ON CONFLICT(id) DO UPDATE SET ts=excluded.ts, util_5h=excluded.util_5h, util_7d=excluded.util_7d, "
                  "status=excluded.status, overage_status=excluded.overage_status, source=excluded.source",
-                 (QUOTA_ROW[provider], now(), u5, u7, st, ov, source))
+                 (QUOTA_ROW[provider], now() if observed_at is None else observed_at, u5, u7, st, ov, source))
     return u5, u7, ov
 
 
@@ -303,11 +336,11 @@ class Gateway(http.server.BaseHTTPRequestHandler):
             return self._block(conn, job["id"], tok["attempt_id"], "model",
                                f"model {model!r} is not served on {path} for this job")
         price = price_for(settings, model)
-        if path.endswith("count_tokens"):
-            return self._forward(conn, job, tok, raw, model, price, 0.0, None, counted=False)
         qr = quota_block_reason(conn, settings, provider)
         if qr:
             return self._block(conn, job["id"], tok["attempt_id"], "quota", qr)
+        if path.endswith("count_tokens"):
+            return self._forward(conn, job, tok, raw, model, price, 0.0, None, counted=False)
         # ---- reserve worst case, cap output so the request fits in what is left
         in_est = int(len(raw) / settings["budget"].get("bytes_per_token_estimate", 2.5)) + 64
         in_cost = in_est * max(price["input"], price["cache_write"]) * 1e-6
@@ -1227,21 +1260,82 @@ def handle_review(conn, req, payload):
 
 def handle_quota(conn, req, payload):
     provider = (payload or {}).get("provider", "anthropic")
-    r = subprocess.run(["/usr/local/bin/hermes", "usage", "--provider", provider, "--json"],
-                       capture_output=True, text=True, timeout=60, env=os.environ.copy())
-    d = json.loads(r.stdout)
-    w = {x.get("label", "").lower(): x.get("used_percent") for x in d.get("windows") or []}
-    u5 = next((v for k, v in w.items() if "session" in k or "5" in k), None)
-    u7 = next((v for k, v in w.items() if "week" in k or "7" in k), None)
-    if u5 is None and u7 is None:
-        raise RuntimeError(d.get("unavailable_reason") or "no usage windows")
-    if provider == "openai-codex":
-        hdr = [("x-codex-primary-used-percent", str(u5 or 0)), ("x-codex-secondary-used-percent", str(u7 or 0))]
-    else:
-        hdr = [("anthropic-ratelimit-unified-5h-utilization", str((u5 or 0) / 100)),
-               ("anthropic-ratelimit-unified-7d-utilization", str((u7 or 0) / 100))]
-    record_quota(conn, hdr, source="hermes usage", provider=provider)
-    return {"provider": provider, "util_5h": (u5 or 0) / 100, "util_7d": (u7 or 0) / 100}
+
+    def unique_object(pairs):
+        result = {}
+        for key, value in pairs:
+            if key in result:
+                raise ValueError("duplicate usage JSON key")
+            result[key] = value
+        return result
+
+    def invalid_constant(value):
+        raise ValueError("invalid JSON number")
+
+    try:
+        r = subprocess.run(["/usr/local/bin/hermes", "usage", "--provider", provider, "--json"],
+                           capture_output=True, text=True, timeout=60, env=os.environ.copy())
+        if r.returncode != 0:
+            raise RuntimeError("hermes usage failed")
+        d = json.loads(r.stdout, object_pairs_hook=unique_object,
+                       parse_constant=invalid_constant)
+        if not isinstance(d, dict) or d.get("unavailable_reason") not in (None, ""):
+            raise RuntimeError("hermes usage unavailable")
+        if d.get('provider') != provider:
+            raise RuntimeError("hermes usage provider mismatch")
+        fetched = d.get('fetched_at')
+        if not isinstance(fetched, str):
+            raise RuntimeError("invalid usage timestamp")
+        try:
+            parsed = datetime.datetime.fromisoformat(fetched)
+            if parsed.tzinfo is None or parsed.utcoffset() is None:
+                raise ValueError("timestamp requires timezone")
+            observed_at = parsed.timestamp()
+        except (ValueError, OverflowError, OSError) as exc:
+            raise RuntimeError("invalid usage timestamp") from exc
+        current = now()
+        if not _quota_number(current, 0, float('inf')) or not _quota_number(observed_at, 0, current) or current - observed_at > QUOTA_MAX_AGE:
+            raise RuntimeError("usage timestamp stale or future")
+        windows = d.get("windows")
+        if not isinstance(windows, list):
+            raise RuntimeError("invalid usage windows")
+        labels = {'openai-codex': {'Session': '5h', 'Weekly': '7d'},
+                  'anthropic': {'Current session': '5h', 'Current week': '7d', 'Opus week': 'opus'}}.get(provider, {})
+        buckets = {}
+        for window in windows:
+            if not isinstance(window, dict) or not isinstance(window.get('label'), str):
+                raise RuntimeError("invalid usage window label")
+            label = labels.get(window['label'])
+            if label is None or label in buckets:
+                raise RuntimeError("unknown or duplicate usage window label")
+            value = window.get('used_percent')
+            if not _quota_number(value, 0, 100):
+                raise RuntimeError("invalid usage window")
+            buckets[label] = value
+        u5, u7 = buckets.get('5h'), buckets.get('7d')
+        if u5 is None and u7 is None:
+            raise RuntimeError("no usage windows")
+        # Hermes labels supply the attribution; never invent missing windows.
+        if provider == "openai-codex":
+            hdr = [("x-codex-primary-window-minutes", "300"), ("x-codex-secondary-window-minutes", "10080")]
+            if u5 is not None:
+                hdr.append(("x-codex-primary-used-percent", str(u5)))
+            if u7 is not None:
+                hdr.append(("x-codex-secondary-used-percent", str(u7)))
+        else:
+            hdr = []
+            if u5 is not None:
+                hdr.append(("anthropic-ratelimit-unified-5h-utilization", str(u5 / 100)))
+            if u7 is not None:
+                hdr.append(("anthropic-ratelimit-unified-7d-utilization", str(u7 / 100)))
+    except Exception:
+        # A failed refresh must not keep an old approval. Successful refreshes
+        # perform only their final upsert, without an invalid intermediate row.
+        record_quota(conn, [], source="hermes usage", provider=provider)
+        raise
+    record_quota(conn, hdr, source="hermes usage", provider=provider, observed_at=observed_at)
+    return {"provider": provider, "util_5h": u5 / 100 if u5 is not None else None,
+            "util_7d": u7 / 100 if u7 is not None else None}
 
 
 HANDLERS = {"sync": handle_sync, "publish": handle_publish, "quota": handle_quota, "snapshot": handle_snapshot,

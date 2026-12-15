@@ -1,5 +1,6 @@
 """Offline pair quota ledger tests: no broker or provider is involved."""
 import copy
+import datetime
 import json
 import sqlite3
 import tempfile
@@ -275,6 +276,13 @@ class PairQuotaTests(unittest.TestCase):
         with mock.patch.object(broker, 'now', return_value=NOW):
             broker.record_quota(self.c, headers, provider='openai-codex')
         self.c.execute('BEGIN IMMEDIATE')
+        with self.assertRaises(self.pq.PairQuotaError):
+            self.reserve()
+        self.c.rollback()
+        headers += [('x-codex-primary-window-minutes', '300'), ('x-codex-secondary-window-minutes', '10080')]
+        with mock.patch.object(broker, 'now', return_value=NOW):
+            broker.record_quota(self.c, headers, provider='openai-codex')
+        self.c.execute('BEGIN IMMEDIATE')
         self.reserve()
         self.c.rollback()
         self.c.execute("UPDATE quota SET overage_status='credits=true'")
@@ -308,11 +316,13 @@ class PairQuotaTests(unittest.TestCase):
             self.c.execute('BEGIN IMMEDIATE')
             with self.assertRaises(self.pq.PairQuotaError): self.reserve()
             self.c.rollback()
-        for windows in [[{'label':'session', 'used_percent':0}], [{'label':'weekly', 'used_percent':0}]]:
-            with mock.patch.object(broker.subprocess, 'run', return_value=SimpleNamespace(stdout=json.dumps({'windows':windows}))), mock.patch.object(broker, 'now', return_value=NOW):
+        for windows, expected in [([{'label':'Session', 'used_percent':0}], (0, None)),
+                                  ([{'label':'Weekly', 'used_percent':0}], (None, 0))]:
+            doc = {'provider': 'openai-codex', 'fetched_at': datetime.datetime.fromtimestamp(NOW, datetime.timezone.utc).isoformat(), 'windows': windows}
+            with mock.patch.object(broker.subprocess, 'run', return_value=SimpleNamespace(returncode=0, stdout=json.dumps(doc))), mock.patch.object(broker, 'now', return_value=NOW):
                 broker.handle_quota(self.c, None, {'provider':'openai-codex'})
             row = self.c.execute('SELECT util_5h,util_7d,source FROM quota WHERE id=2').fetchone()
-            self.assertEqual(tuple(row), (0, 0, 'hermes usage'))
+            self.assertEqual(tuple(row), (*expected, 'hermes usage'))
             self.c.execute('BEGIN IMMEDIATE')
             with self.assertRaises(self.pq.PairQuotaError): self.reserve()
             self.c.rollback()
