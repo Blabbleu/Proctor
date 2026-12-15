@@ -17,7 +17,7 @@ from proctor import db, harness  # noqa: E402
 from proctor.common import (ACTIVE, JOB_ID_RE, STATE, TERMINAL, ProjectError, iso, list_projects,  # noqa: E402
                               load_project, load_settings, model_allowed, new_job_id, now, tail_text,
                               PROVIDER_LABEL, QUOTA_ROW, provider_for, role_model)
-from proctor.broker import quota_block_reason, remaining_allowance  # noqa: E402
+from proctor.broker import quota_block_reason, quota_selection_reason, remaining_allowance  # noqa: E402
 
 _WORKFLOW_AUTH = object()
 
@@ -46,7 +46,10 @@ def cmd_submit(a, conn):
     if role and role not in p["roles"]:
         sys.exit(f"unknown role {role!r} for {p['id']} (defined: {', '.join(sorted(p['roles'])) or 'none'})")
     if role and not a.model and a.harness != "mock":
-        a.model = role_model(p, role, lambda prov: quota_block_reason(conn, settings, prov)) or a.model
+        try:
+            a.model = role_model(p, role, lambda prov: quota_selection_reason(conn, settings, prov)) or a.model
+        except ProjectError as e:
+            sys.exit(str(e))
     hname = a.harness
     if not hname and a.model:
         # A model implies its harness unless one was named: GPT models run in Codex, Claude in Claude Code.

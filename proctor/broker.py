@@ -16,6 +16,7 @@ publication, and (only when a project enables it) remote branch push.
 from __future__ import annotations
 
 import contextlib
+import datetime
 import fcntl
 import fnmatch
 import hashlib
@@ -37,11 +38,12 @@ import tempfile
 import threading
 import time
 import traceback
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from proctor import db  # noqa: E402
-from proctor.common import (PROVIDER_LABEL, QUOTA_ROW, STATE, TERMINAL, WORKER_STATES, ProjectError,  # noqa: E402
+from proctor.common import (PROVIDER_LABEL, QUOTA_ROW, STATE, TERMINAL, WORKER_STATES, ProjectError, QuotaUnknown,  # noqa: E402
                               load_project, load_settings, model_allowed, now, price_for, provider_for,
                               read_small, usage_cost)
 
@@ -156,6 +158,25 @@ def _quota_number(value, low, high):
         return False
 
 
+def _quota_timestamp(value):
+    if not isinstance(value, str):
+        raise ValueError('timestamp must be a string')
+    parsed = datetime.datetime.fromisoformat(value)
+    if parsed.tzinfo is None or parsed.utcoffset() is None:
+        raise ValueError('timestamp requires timezone')
+    return parsed.timestamp()
+
+
+def _quota_reset(window, field, current, numeric=False):
+    if field not in window:
+        return None
+    value = window[field]
+    deadline = value if numeric else _quota_timestamp(value)
+    if not _quota_number(deadline, 0, float('inf')) or deadline <= current:
+        raise ValueError('invalid or expired quota reset')
+    return deadline
+
+
 def _quota_reading_complete(q, max_age=QUOTA_MAX_AGE):
     if q is None:
         return False
@@ -163,6 +184,8 @@ def _quota_reading_complete(q, max_age=QUOTA_MAX_AGE):
     return (_quota_number(t, 0, float('inf'))
             and _quota_number(q['ts'], 0, t)
             and t - q['ts'] <= max_age
+            and q['source'] in ('gateway-fresh-v1', 'hermes-usage-fresh-v1', 'synthetic')
+            and q['source'] != 'ambiguous-codex-windows'
             and _quota_number(q['util_5h'], 0, 1)
             and _quota_number(q['util_7d'], 0, 1))
 
@@ -178,14 +201,19 @@ def quota_block_reason(conn, settings, provider="anthropic"):
     if not g.get("enabled", True):
         return None
     if q is None:
-        return None if not g.get("require_fresh", False) else "no quota reading yet"
+        return QuotaUnknown("no quota reading yet")
     lbl = PROVIDER_LABEL[provider]
-    if g.get("require_fresh", False):
-        for name, default in (("max_5h", 0.85), ("max_7d", 0.90)):
-            if not _quota_number(g.get(name, default), 0, 1):
-                return f"{lbl} invalid quota limit {name}"
-        if not _quota_reading_complete(q, QUOTA_MAX_AGE):
-            return f"{lbl} quota reading missing, stale, future or invalid"
+    if q['source'] in ('gateway', 'hermes usage'):
+        return QuotaUnknown(f'{lbl} quota observation predates freshness validation')
+    if provider == 'openai-codex' and q['util_5h'] is None and q['util_7d'] is not None:
+        return QuotaUnknown(f'{lbl} weekly-only quota is missing the session window')
+    for name, default in (("max_5h", 0.85), ("max_7d", 0.90)):
+        if not _quota_number(g.get(name, default), 0, 1):
+            return QuotaUnknown(f"{lbl} invalid quota limit {name}")
+    if not _quota_reading_complete(q, QUOTA_MAX_AGE):
+        return QuotaUnknown(f"{lbl} quota reading missing, stale, future or invalid")
+    if q["status"] in ('invalid quota headers', 'invalid quota windows'):
+        return QuotaUnknown(f"{lbl} invalid quota observation")
     if q["status"] and q["status"] not in ("allowed", "allowed_warning"):
         return f"{lbl} subscription status {q['status']}"
     if q["util_5h"] is not None and q["util_5h"] >= g.get("max_5h", 0.85):
@@ -195,30 +223,232 @@ def quota_block_reason(conn, settings, provider="anthropic"):
     return None
 
 
-def record_quota(conn, headers, source="gateway", provider="anthropic"):
-    h = {k.lower(): v for k, v in headers}
+def quota_selection_reason(conn, settings, provider):
+    if settings.get('quota', {}).get('enabled', True):
+        g = settings.get('quota', {})
+        if not all(_quota_number(g.get(name, default), 0, 1)
+                   for name, default in (('max_5h', .85), ('max_7d', .90))):
+            return QuotaUnknown(f'{PROVIDER_LABEL[provider]} invalid quota limits; refusing fallback')
+        row = conn.execute('SELECT * FROM quota WHERE id=?', (QUOTA_ROW[provider],)).fetchone()
+        if not _quota_reading_complete(row) or row['status'] in ('invalid quota headers', 'invalid quota windows'):
+            return QuotaUnknown(f'{PROVIDER_LABEL[provider]} quota unknown; refusing fallback')
+    reason = quota_block_reason(conn, settings, provider)
+    # A provider-wide row is not bound to the credential that would be used.
+    # A high cached reading can hold the route, but cannot justify another one.
+    return QuotaUnknown(f'{reason}; refusing fallback on unbound quota') if reason else None
 
-    def f(k, scale=1.0):
+
+def authorize_subscription_send(provider, token, settings, headers=None, *, model=None):
+    """Read strict provider-native JSON for the exact send credential, without caching.
+
+    This is a point-in-time check, not a reservation against concurrent consumers.
+    """
+    if provider not in QUOTA_ROW or not isinstance(token, str) or not token:
+        raise RuntimeError('subscription quota unavailable')
+    g = settings.get('quota', {})
+    caps = (g.get('max_5h', .85), g.get('max_7d', .90))
+    if not all(_quota_number(x, 0, 1) for x in caps):
+        raise RuntimeError('subscription quota limits invalid')
+    try:
+        import httpx
+        actual = {}
+        for key, value in (headers or {}).items():
+            key = key.lower()
+            if key in actual:
+                raise ValueError('ambiguous request headers')
+            actual[key] = value
+        if actual.get('authorization') != 'Bearer ' + token:
+            raise ValueError('bearer mismatch')
+        if provider == 'anthropic':
+            from agent.anthropic_credentials import _is_oauth_token
+            if not _is_oauth_token(token):
+                raise ValueError('not an Anthropic OAuth credential')
+        if provider == 'openai-codex':
+            from agent.codex_headers import codex_account_headers
+            account_headers = codex_account_headers(token)
+            expected = {k.lower(): v for k, v in account_headers.items()}
+            if any(actual.get(k) != v for k, v in expected.items()) or any(
+                    k in actual and k not in expected for k in ('chatgpt-account-id', 'openai-organization', 'openai-project')):
+                raise ValueError('account selection mismatch')
+        def unique_object(pairs):
+            result = {}
+            for key, value in pairs:
+                if key in result:
+                    raise ValueError('duplicate usage JSON key')
+                result[key] = value
+            return result
+
+        def invalid_constant(value):
+            raise ValueError('invalid JSON number')
+
+        usage_headers = {'Authorization': 'Bearer ' + token, 'Accept': 'application/json'}
+        if provider == 'openai-codex':
+            usage_headers.update(account_headers)
+            url = 'https://chatgpt.com/backend-api/wham/usage'
+            usage_headers['User-Agent'] = 'codex-cli'
+        else:
+            url = 'https://api.anthropic.com/api/oauth/usage'
+            usage_headers.update({'Content-Type': 'application/json', 'anthropic-beta': 'oauth-2025-04-20',
+                                  'User-Agent': 'claude-code/2.1.0'})
+        with httpx.Client(timeout=15.0, follow_redirects=False) as client:
+            response = client.get(url, headers=usage_headers)
+            response.raise_for_status()
+            if response.status_code != 200:
+                raise ValueError('unexpected usage response')
+            age_values = (response.headers.get_list('age') if hasattr(response.headers, 'get_list')
+                          else [response.headers['age']] if 'age' in response.headers else [])
+            if len(age_values) > 1 or (age_values and
+                    (not re.fullmatch(r'[0-9]{1,10}', age_values[0]) or int(age_values[0]) > QUOTA_MAX_AGE)):
+                raise ValueError('invalid or stale usage response age')
+            payload = json.loads(response.content, object_pairs_hook=unique_object, parse_constant=invalid_constant)
+        if not isinstance(payload, dict):
+            raise ValueError('invalid usage response')
+        current = now()
+        if not _quota_number(current, 0, float('inf')):
+            raise ValueError('invalid current time')
+        if provider == 'openai-codex':
+            limits = payload['rate_limit']
+            if not isinstance(limits, dict):
+                raise ValueError('invalid quota status')
+            for key in ('allowed', 'limit_reached'):
+                if key in limits and type(limits[key]) is not bool:
+                    raise ValueError('invalid provider quota status')
+            if limits.get('allowed') is False or limits.get('limit_reached') is True:
+                raise ValueError('provider reports quota blocked')
+            durations = {}
+            for key in ('primary_window', 'secondary_window'):
+                window = limits[key]
+                seconds, value = window['limit_window_seconds'], window['used_percent']
+                if type(seconds) is not int or seconds not in (18000, 604800) or seconds in durations or not _quota_number(value, 0, 100):
+                    raise ValueError('unverified Codex windows')
+                _quota_reset(window, 'reset_at', current, numeric=True)
+                durations[seconds] = value
+            if set(durations) != {18000, 604800}:
+                raise ValueError('incomplete Codex windows')
+            values = (durations[18000], durations[604800])
+        else:
+            def anth_value(key):
+                window = payload[key]
+                if not isinstance(window, dict):
+                    raise ValueError('invalid Anthropic window')
+                _quota_reset(window, 'resets_at', current)
+                value = window['utilization']
+                # Hermes accepts either fraction or percent without a unit marker.
+                # Values in (0,1] are ambiguous: do not mistake 100% for 1%.
+                if not _quota_number(value, 0, 100) or 0 < value <= 1:
+                    raise ValueError('invalid or ambiguous Anthropic utilization')
+                return value
+            values = (anth_value('five_hour'), anth_value('seven_day'))
+            name = model.lower() if isinstance(model, str) else ''
+            families = [item for item in ('opus', 'sonnet')
+                        if re.search(r'(^|[-_.])' + item + r'([-_.]|$)', name)]
+            family = families[0] if len(families) == 1 else None
+            for family_name in ('opus', 'sonnet'):
+                key = 'seven_day_' + family_name
+                if key in payload and payload[key] is not None:
+                    scoped = anth_value(key)
+                    if (family is None or family == family_name) and scoped / 100 >= caps[1]:
+                        raise ValueError('model subscription quota limit reached')
+        if any(value / 100 >= cap for value, cap in zip(values, caps)):
+            raise ValueError('subscription quota limit reached')
+    except Exception:
+        # Do not log an exception from a credential-aware integration.
+        raise RuntimeError('subscription quota unavailable, incomplete or blocked') from None
+
+
+def record_quota(conn, headers, source="gateway", provider="anthropic", observed_at=None, reset_deadline=None):
+    # Header names are case insensitive. Any repeated quota field is ambiguous,
+    # even if the two spellings or values happen to agree.
+    h, duplicate = {}, False
+    prefix = 'x-codex-' if provider == 'openai-codex' else 'anthropic-ratelimit-unified-'
+    for key, value in headers:
+        key = key.lower()
+        if (key.startswith(prefix) or key == 'age') and key in h:
+            duplicate = True
+        h[key] = value
+
+    current = now()
+    timestamp = current if observed_at is None else observed_at
+    invalid_time = not _quota_number(current, 0, float('inf')) or not _quota_number(timestamp, 0, current)
+    age = h.get('age')
+    if 'age' in h and not duplicate:
+        if not isinstance(age, str) or not re.fullmatch(r'[0-9]{1,10}', age):
+            invalid_time = True
+        else:
+            timestamp = timestamp - int(age) if not invalid_time else timestamp
+    if not invalid_time and (timestamp < 0 or current - timestamp > QUOTA_MAX_AGE):
+        invalid_time = True
+    # Preserve the observation time; reject resets that could occur while this
+    # row is fresh, since the legacy ledger has nowhere to store the deadline.
+    resets = [reset_deadline] if reset_deadline is not None else []
+    reset_fields = (('x-codex-primary-reset-at', 'x-codex-secondary-reset-at') if provider == 'openai-codex'
+                    else ('anthropic-ratelimit-unified-reset', 'anthropic-ratelimit-unified-5h-reset',
+                          'anthropic-ratelimit-unified-7d-reset'))
+    for field in reset_fields:
+        if field in h:
+            value = h[field]
+            if not isinstance(value, str) or not re.fullmatch(r'[0-9]{1,12}', value):
+                invalid_time = True
+            else:
+                resets.append(int(value))
+    if provider == 'openai-codex':
+        for field in ('x-codex-primary-reset-after-seconds', 'x-codex-secondary-reset-after-seconds'):
+            if field in h:
+                value = h[field]
+                if not isinstance(value, str) or not re.fullmatch(r'[0-9]{1,12}', value) or invalid_time:
+                    invalid_time = True
+                else:
+                    resets.append(timestamp + int(value))
+    if any(not _quota_number(d, 0, float('inf')) or invalid_time or d <= timestamp + QUOTA_MAX_AGE for d in resets):
+        invalid_time = True
+    if source == 'gateway':
+        source = 'gateway-fresh-v1'
+    elif source == 'hermes usage':
+        source = 'hermes-usage-fresh-v1'
+
+    def f(k, percent=False):
         try:
-            return float(h[k]) * scale
-        except (KeyError, ValueError):
+            raw = h[k]
+            if not isinstance(raw, str):
+                return None
+            value = Decimal(raw)
+            if not value.is_finite() or not 0 <= value <= (100 if percent else 1):
+                return None
+            return float(value) / (100 if percent else 1)
+        except (KeyError, ValueError, TypeError, InvalidOperation, OverflowError):
             return None
     if provider == "openai-codex":
-        # x-codex-primary = 5h window, secondary = weekly window, values in percent.
-        u5, u7 = f("x-codex-primary-used-percent", 0.01), f("x-codex-secondary-used-percent", 0.01)
         st = None
+        primary = f("x-codex-primary-used-percent", percent=True)
+        secondary = f("x-codex-secondary-used-percent", percent=True)
+        durations = (h.get('x-codex-primary-window-minutes'), h.get('x-codex-secondary-window-minutes'))
+        if durations == ('300', '10080'):
+            u5, u7 = primary, secondary
+        elif durations == ('10080', '300'):
+            u5, u7 = secondary, primary
+        elif durations == (None, None):
+            # Preserve legacy positional values for display, not enabled admission.
+            u5, u7 = primary, secondary
+            source = 'ambiguous-codex-windows'
+        else:
+            u5 = u7 = None
+            st = 'invalid quota windows'
         credits = h.get("x-codex-credits-has-credits")
         ov = f"credits={credits}" if credits is not None else None
     else:
         u5, u7 = f("anthropic-ratelimit-unified-5h-utilization"), f("anthropic-ratelimit-unified-7d-utilization")
         st = h.get("anthropic-ratelimit-unified-status")
         ov = h.get("anthropic-ratelimit-unified-overage-status")
-    if u5 is None and u7 is None and st is None:
-        return None
+    if duplicate or invalid_time or u5 is None or u7 is None:
+        st = 'invalid quota headers'
+        if duplicate or invalid_time:
+            u5 = u7 = None
+    # Always replace an old row, including when a response contains no usable
+    # quota fields. Otherwise a bad new reading silently retains old approval.
     conn.execute("INSERT INTO quota(id,ts,util_5h,util_7d,status,overage_status,source) VALUES (?,?,?,?,?,?,?) "
                  "ON CONFLICT(id) DO UPDATE SET ts=excluded.ts, util_5h=excluded.util_5h, util_7d=excluded.util_7d, "
                  "status=excluded.status, overage_status=excluded.overage_status, source=excluded.source",
-                 (QUOTA_ROW[provider], now(), u5, u7, st, ov, source))
+                 (QUOTA_ROW[provider], timestamp if _quota_number(timestamp, -float('inf'), float('inf')) else current, u5, u7, st, ov, source))
     return u5, u7, ov
 
 
@@ -303,11 +533,11 @@ class Gateway(http.server.BaseHTTPRequestHandler):
             return self._block(conn, job["id"], tok["attempt_id"], "model",
                                f"model {model!r} is not served on {path} for this job")
         price = price_for(settings, model)
-        if path.endswith("count_tokens"):
-            return self._forward(conn, job, tok, raw, model, price, 0.0, None, counted=False)
         qr = quota_block_reason(conn, settings, provider)
         if qr:
             return self._block(conn, job["id"], tok["attempt_id"], "quota", qr)
+        if path.endswith("count_tokens"):
+            return self._forward(conn, job, tok, raw, model, price, 0.0, None, counted=False)
         # ---- reserve worst case, cap output so the request fits in what is left
         in_est = int(len(raw) / settings["budget"].get("bytes_per_token_estimate", 2.5)) + 64
         in_cost = in_est * max(price["input"], price["cache_write"]) * 1e-6
@@ -363,6 +593,10 @@ class Gateway(http.server.BaseHTTPRequestHandler):
             if not tokv:
                 return self._block(conn, job["id"], tok["attempt_id"], "auth", "no subscription credential available", code=400)
             hdrs["authorization"] = "Bearer " + tokv
+            try:
+                authorize_subscription_send('anthropic', tokv, load_settings(), hdrs, model=model)
+            except RuntimeError as exc:
+                return self._block(conn, job["id"], tok["attempt_id"], "quota", str(exc))
             c = http.client.HTTPSConnection("api.anthropic.com", timeout=600, context=ssl.create_default_context())
             c.request("POST", self.path, body=raw, headers=hdrs)
             r = c.getresponse()
@@ -443,6 +677,10 @@ class Gateway(http.server.BaseHTTPRequestHandler):
             if not tokv:
                 return self._block(conn, job["id"], tok["attempt_id"], "auth", "no ChatGPT subscription credential available")
             hdrs = {**passthrough, **CODEX.headers(tokv), "accept-encoding": "identity"}
+            try:
+                authorize_subscription_send('openai-codex', tokv, load_settings(), hdrs, model=model)
+            except RuntimeError as exc:
+                return self._block(conn, job["id"], tok["attempt_id"], "quota", str(exc))
             c = http.client.HTTPSConnection("chatgpt.com", timeout=600, context=ssl.create_default_context())
             c.request("POST", "/backend-api/codex/responses", body=raw, headers=hdrs)
             r = c.getresponse()
@@ -988,6 +1226,7 @@ def call_anthropic(model, system, user, max_tokens):
         h = {"authorization": "Bearer " + tokv, "content-type": "application/json", "accept-encoding": "identity",
              "anthropic-version": "2023-06-01", "anthropic-beta": "claude-code-20250219,oauth-2025-04-20",
              "user-agent": "claude-code/2.1.285 (external, cli)", "x-app": "cli"}
+        authorize_subscription_send('anthropic', tokv, load_settings(), h, model=model)
         c = http.client.HTTPSConnection("api.anthropic.com", timeout=600, context=ssl.create_default_context())
         try:
             c.request("POST", "/v1/messages", body=body, headers=h)
@@ -1018,6 +1257,7 @@ def call_codex(model, system, user, max_tokens):
         if not tokv:
             raise RuntimeError("no ChatGPT subscription credential available")
         h = {**CODEX.headers(tokv), "content-type": "application/json", "accept": "text/event-stream", "accept-encoding": "identity"}
+        authorize_subscription_send('openai-codex', tokv, load_settings(), h, model=model)
         c = http.client.HTTPSConnection("chatgpt.com", timeout=600, context=ssl.create_default_context())
         try:
             c.request("POST", "/backend-api/codex/responses", body=body, headers=h)
@@ -1093,12 +1333,10 @@ def refresh_quota_if_stale(conn, provider, max_age=QUOTA_MAX_AGE, require_fresh=
     When nothing ran since a window reset, a stale high reading kept blocking that provider: cross-model
     review silently fell back to a same-family reviewer for two days while Claude was actually at 4%.
     A stale low reading is just as wrong (it could let a review spend past the guard), so refresh either
-    way. On failure the old row stays; require_fresh callers reject invalid old rows."""
+    way. On failure the old row stays; the enabled cached guard rejects invalid old rows."""
     q = conn.execute("SELECT * FROM quota WHERE id=?", (QUOTA_ROW[provider],)).fetchone()
-    if require_fresh:
-        if _quota_reading_complete(q, max_age):
-            return False
-    elif q is not None and now() - q["ts"] <= max_age:
+    if (_quota_reading_complete(q, max_age)
+            and q['status'] not in ('invalid quota headers', 'invalid quota windows')):
         return False
     try:
         handle_quota(conn, None, {"provider": provider})
@@ -1121,9 +1359,11 @@ def pick_reviewer(conn, settings, project, job):
         quota_settings = settings.get("quota", {})
         strict = quota_settings.get("enabled", True) and quota_settings.get("require_fresh", False)
         refresh_quota_if_stale(conn, provider_for(m), require_fresh=strict)
-        qr = quota_block_reason(conn, settings, provider_for(m))
+        qr = quota_selection_reason(conn, settings, provider_for(m))
         if qr:
             skipped.append(f"{m}: {qr}")
+            if isinstance(qr, QuotaUnknown):
+                return None, skipped
             continue
         return m, skipped
     return None, skipped
@@ -1227,29 +1467,110 @@ def handle_review(conn, req, payload):
 
 def handle_quota(conn, req, payload):
     provider = (payload or {}).get("provider", "anthropic")
-    r = subprocess.run(["/usr/local/bin/hermes", "usage", "--provider", provider, "--json"],
-                       capture_output=True, text=True, timeout=60, env=os.environ.copy())
-    d = json.loads(r.stdout)
-    w = {x.get("label", "").lower(): x.get("used_percent") for x in d.get("windows") or []}
-    u5 = next((v for k, v in w.items() if "session" in k or "5" in k), None)
-    u7 = next((v for k, v in w.items() if "week" in k or "7" in k), None)
-    if u5 is None and u7 is None:
-        raise RuntimeError(d.get("unavailable_reason") or "no usage windows")
-    if provider == "openai-codex":
-        hdr = [("x-codex-primary-used-percent", str(u5 or 0)), ("x-codex-secondary-used-percent", str(u7 or 0))]
-    else:
-        hdr = [("anthropic-ratelimit-unified-5h-utilization", str((u5 or 0) / 100)),
-               ("anthropic-ratelimit-unified-7d-utilization", str((u7 or 0) / 100))]
-    record_quota(conn, hdr, source="hermes usage", provider=provider)
-    return {"provider": provider, "util_5h": (u5 or 0) / 100, "util_7d": (u7 or 0) / 100}
+
+    def unique_object(pairs):
+        result = {}
+        for key, value in pairs:
+            if key in result:
+                raise ValueError("duplicate usage JSON key")
+            result[key] = value
+        return result
+
+    def invalid_constant(value):
+        raise ValueError("invalid JSON number")
+
+    try:
+        r = subprocess.run(["/usr/local/bin/hermes", "usage", "--provider", provider, "--json"],
+                           capture_output=True, text=True, timeout=60, env=os.environ.copy())
+        if r.returncode != 0:
+            raise RuntimeError("hermes usage failed")
+        d = json.loads(r.stdout, object_pairs_hook=unique_object,
+                       parse_constant=invalid_constant)
+        if not isinstance(d, dict) or d.get("unavailable_reason") not in (None, ""):
+            raise RuntimeError("hermes usage unavailable")
+        if d.get('provider') != provider:
+            raise RuntimeError("hermes usage provider mismatch")
+        fetched = d.get('fetched_at')
+        if not isinstance(fetched, str):
+            raise RuntimeError("invalid usage timestamp")
+        try:
+            observed_at = _quota_timestamp(fetched)
+        except (ValueError, OverflowError, OSError) as exc:
+            raise RuntimeError("invalid usage timestamp") from exc
+        current = now()
+        if not _quota_number(current, 0, float('inf')) or not _quota_number(observed_at, 0, current) or current - observed_at > QUOTA_MAX_AGE:
+            raise RuntimeError("usage timestamp stale or future")
+        windows = d.get("windows")
+        if not isinstance(windows, list):
+            raise RuntimeError("invalid usage windows")
+        labels = {'openai-codex': {'Session': '5h', 'Weekly': '7d'},
+                  'anthropic': {'Current session': '5h', 'Current week': '7d', 'Opus week': 'opus', 'Sonnet week': 'sonnet'}}.get(provider, {})
+        buckets = {}
+        deadlines = []
+        for window in windows:
+            if not isinstance(window, dict) or not isinstance(window.get('label'), str):
+                raise RuntimeError("invalid usage window label")
+            label = labels.get(window['label'])
+            if label is None or label in buckets:
+                raise RuntimeError("unknown or duplicate usage window label")
+            value = window.get('used_percent')
+            if not _quota_number(value, 0, 100):
+                raise RuntimeError("invalid usage window")
+            try:
+                deadline = _quota_reset(window, 'resets_at', current)
+            except (ValueError, OverflowError, OSError) as exc:
+                raise RuntimeError('invalid or expired usage reset') from exc
+            if deadline is not None:
+                if deadline <= observed_at + QUOTA_MAX_AGE:
+                    raise RuntimeError('usage reset within freshness interval')
+                deadlines.append(deadline)
+            buckets[label] = value
+        u5, u7 = buckets.get('5h'), buckets.get('7d')
+        if u5 is None and u7 is None:
+            raise RuntimeError("no usage windows")
+        # Hermes labels supply the attribution; never invent missing windows.
+        if provider == "openai-codex":
+            hdr = [("x-codex-primary-window-minutes", "300"), ("x-codex-secondary-window-minutes", "10080")]
+            if u5 is not None:
+                hdr.append(("x-codex-primary-used-percent", str(u5)))
+            if u7 is not None:
+                hdr.append(("x-codex-secondary-used-percent", str(u7)))
+        else:
+            hdr = []
+            if u5 is not None:
+                hdr.append(("anthropic-ratelimit-unified-5h-utilization", str(u5 / 100)))
+            if u7 is not None:
+                hdr.append(("anthropic-ratelimit-unified-7d-utilization", str(u7 / 100)))
+    except Exception:
+        # A failed refresh must not keep an old approval. Successful refreshes
+        # perform only their final upsert, without an invalid intermediate row.
+        record_quota(conn, [], source="hermes usage", provider=provider)
+        raise
+    record_quota(conn, hdr, source="hermes usage", provider=provider, observed_at=observed_at,
+                 reset_deadline=min(deadlines) if deadlines else None)
+    return {"provider": provider, "util_5h": u5 / 100 if u5 is not None else None,
+            "util_7d": u7 / 100 if u7 is not None else None}
 
 
 HANDLERS = {"sync": handle_sync, "publish": handle_publish, "quota": handle_quota, "snapshot": handle_snapshot,
             "merge": handle_merge, "review": handle_review, "delete_branch": handle_delete_branch, "branch_state": handle_branch_state}
 
 
-def broker_loop(conn_factory):
+def broker_loop(conn_factory, *, offline_pair=None):
     conn = conn_factory()
+    if offline_pair is not None:
+        # Explicit, bounded lab-only route. It owns claims and evidence; never
+        # enter the serial claim, provider, outbox, or housekeeping paths.
+        ids = offline_pair.request_ids
+        if (not isinstance(ids, tuple) or len(ids) != 2
+                or any(type(i) is not int or i <= 0 for i in ids)
+                or len(set(ids)) != 2):
+            raise ValueError('invalid offline request scope')
+        rows = conn.execute('SELECT * FROM requests WHERE id IN (?,?) ORDER BY id', ids).fetchall()
+        offline_pair.validate(conn, rows)
+        for req in rows:
+            offline_pair.dispatch(conn, req)
+        return
     last_gc = 0
     last_quota = 0
     while True:

@@ -137,7 +137,7 @@ class OpenCodeHarnessTests(unittest.TestCase):
                     cli.cmd_submit(args,conn)
         project["roles"]["dev"] = {"model":"gpt-test", "fallback_model":"claude-test"}
         args = argparse.Namespace(project="demo", role="dev", harness="opencode", model=None, mock="good", goal="Create a useful example file", accept=["The example file is present"], title=None, quiet=True, key=None, retry_of=None, json=True)
-        with patch.object(cli,"load_settings",return_value=settings), patch.object(cli,"load_project",return_value=project), patch.object(cli,"quota_block_reason", side_effect=lambda conn, settings, provider: provider == "openai-codex"):
+        with patch.object(cli,"load_settings",return_value=settings), patch.object(cli,"load_project",return_value=project), patch.object(cli,"quota_selection_reason", side_effect=lambda conn, settings, provider: provider == "openai-codex"):
             with self.assertRaisesRegex(SystemExit, "cannot run in harness opencode"):
                 cli.cmd_submit(args,conn)
         self.assertEqual(conn.execute("SELECT count(*) FROM jobs").fetchone()[0], 0)

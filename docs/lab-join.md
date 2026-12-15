@@ -17,6 +17,8 @@ Repeat each `--left-path` or `--right-path` for additional literal grants. Each 
 
 The JSON lists the exact base, ordered parents, tree and commit, changed paths, and checks not run, with `landing_allowed: false`. Independently run trusted checks against each exact sibling and join, establish provenance and review, and obtain separate authorization before any production action; this utility cannot confer it.
 
+The separately constructed offline `LabSupervisor` can admit one validation-only job for a revalidated pair and recorded join. It checks the actual joined object's ordered parents and tree in that job's private mirror, and reserves a deterministic pair-run identity in the side ledger before inserting the job. The reservation binds the full sibling evidence, base, join and project policy; replay returns the same job only while pristine. An interrupted reservation, orphan activity, drift, cancellation, or replay after launch is held rather than repaired or relaunched. Publication and worker execution remain forbidden for this admission. The caller must exclude all other writers to both ledgers and Git stores throughout; this fixture is not a concurrency fence, production admission, sandbox, or landing authority.
+
 Run fixture tests as a non-root user from this checkout, using an isolated temporary environment:
 
 ```sh

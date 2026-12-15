@@ -1,5 +1,6 @@
 """Offline pair quota ledger tests: no broker or provider is involved."""
 import copy
+import datetime
 import json
 import sqlite3
 import tempfile
@@ -128,6 +129,21 @@ class PairQuotaTests(unittest.TestCase):
         with self.assertRaises(self.pq.PairQuotaError):
             self.reserve()
         self.c.rollback()
+
+    def test_expired_supplied_reset_blocks_lab_pair_and_replay(self):
+        from proctor import broker
+        headers = [('x-codex-primary-used-percent', '10'), ('x-codex-secondary-used-percent', '20'),
+                   ('x-codex-primary-window-minutes', '300'), ('x-codex-secondary-window-minutes', '10080')]
+        with mock.patch.object(broker, 'now', return_value=NOW):
+            self.c.execute('BEGIN IMMEDIATE')
+            broker.record_quota(self.c, headers, provider='openai-codex', reset_deadline=NOW+601)
+            self.reserve()
+            for deadline in (NOW, NOW-1, NOW+600, 'invalid'):
+                with self.subTest(deadline=deadline):
+                    broker.record_quota(self.c, headers, provider='openai-codex', reset_deadline=deadline)
+                    with self.assertRaises(self.pq.PairQuotaError):
+                        self.reserve()
+            self.c.rollback()
 
     def test_shared_budget_and_real_lock_contention(self):
         self.c.execute('BEGIN IMMEDIATE')
@@ -275,6 +291,13 @@ class PairQuotaTests(unittest.TestCase):
         with mock.patch.object(broker, 'now', return_value=NOW):
             broker.record_quota(self.c, headers, provider='openai-codex')
         self.c.execute('BEGIN IMMEDIATE')
+        with self.assertRaises(self.pq.PairQuotaError):
+            self.reserve()
+        self.c.rollback()
+        headers += [('x-codex-primary-window-minutes', '300'), ('x-codex-secondary-window-minutes', '10080')]
+        with mock.patch.object(broker, 'now', return_value=NOW):
+            broker.record_quota(self.c, headers, provider='openai-codex')
+        self.c.execute('BEGIN IMMEDIATE')
         self.reserve()
         self.c.rollback()
         self.c.execute("UPDATE quota SET overage_status='credits=true'")
@@ -288,7 +311,7 @@ class PairQuotaTests(unittest.TestCase):
         from types import SimpleNamespace
         self.c.execute('BEGIN IMMEDIATE'); self.reserve(); self.c.commit()
         for replay in (False, True):
-            for source, u5, u7 in [('gateway', None, .2), ('gateway', .1, None),
+            for source, u5, u7 in [('gateway', .1, .2), ('gateway', None, .2), ('gateway', .1, None),
                                    ('synthetic', None, 0), ('synthetic', 0, None),
                                    ('hermes usage', 0, .2), ('derived', .1, .2),
                                    ('unknown', .1, .2), ('Gateway', .1, .2),
@@ -308,11 +331,13 @@ class PairQuotaTests(unittest.TestCase):
             self.c.execute('BEGIN IMMEDIATE')
             with self.assertRaises(self.pq.PairQuotaError): self.reserve()
             self.c.rollback()
-        for windows in [[{'label':'session', 'used_percent':0}], [{'label':'weekly', 'used_percent':0}]]:
-            with mock.patch.object(broker.subprocess, 'run', return_value=SimpleNamespace(stdout=json.dumps({'windows':windows}))), mock.patch.object(broker, 'now', return_value=NOW):
+        for windows, expected in [([{'label':'Session', 'used_percent':0}], (0, None)),
+                                  ([{'label':'Weekly', 'used_percent':0}], (None, 0))]:
+            doc = {'provider': 'openai-codex', 'fetched_at': datetime.datetime.fromtimestamp(NOW, datetime.timezone.utc).isoformat(), 'windows': windows}
+            with mock.patch.object(broker.subprocess, 'run', return_value=SimpleNamespace(returncode=0, stdout=json.dumps(doc))), mock.patch.object(broker, 'now', return_value=NOW):
                 broker.handle_quota(self.c, None, {'provider':'openai-codex'})
             row = self.c.execute('SELECT util_5h,util_7d,source FROM quota WHERE id=2').fetchone()
-            self.assertEqual(tuple(row), (0, 0, 'hermes usage'))
+            self.assertEqual(tuple(row), (*expected, 'hermes-usage-fresh-v1'))
             self.c.execute('BEGIN IMMEDIATE')
             with self.assertRaises(self.pq.PairQuotaError): self.reserve()
             self.c.rollback()

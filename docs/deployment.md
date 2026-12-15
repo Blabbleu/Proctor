@@ -61,7 +61,7 @@ Use `proctor orch context <project>` to inspect a planner briefing. Do **not** u
 ## Enabling real models and autonomy
 
 - Verify currently supported model IDs and provider terms; configure exact allow-lists and verified prices. The code's routing distinguishes Codex/OpenAI-style IDs from Anthropic-style IDs; arbitrary provider integrations are not implemented.
-- Confirm quota observations and `require_fresh` behavior. A cached row can be stale even when a guard is enabled.
+- Confirm quota observations are fresh and complete. When the quota guard is enabled (the default), missing, stale, ambiguous or invalid cached observations and invalid limits hold admission, even if `require_fresh` is omitted or false. Cached observations are advisory and do not replace the account-bound send gate.
 - Keep provider-side extra usage disabled if your account must not incur it. Estimated gateway budgets are not billing enforcement.
 - Choose worker and reviewer models independently. Configure only the providers you intend to use; do not add an automatic paid fallback.
 - Planner scheduling is a separate integration; see [planner-integration.md](planner-integration.md).

@@ -31,7 +31,7 @@ from zoneinfo import ZoneInfo
 from proctor import common, db
 from proctor.common import (ACTIVE, JOB_ID_RE, PROVIDER_LABEL, QUOTA_ROW, TERMINAL, ProjectError, list_projects,
                               load_project, load_settings, path_protected, provider_for, read_small, review_enabled)
-from proctor.broker import quota_block_reason, remaining_allowance
+from proctor.broker import quota_block_reason, quota_selection_reason, remaining_allowance
 from proctor.ledger_contract import parse_planner_state, validate_planner_state
 
 ACTIVE_STATES = tuple(ACTIVE) + ("queued", "waiting_quota")
@@ -773,10 +773,28 @@ def analyze(conn, settings, pid, p, st) -> dict:
     model = resolve_model(p)
     cap = capacity(conn, settings, pid, p, st, view, model)
     rrole = p["orchestrator"]["research_role"]
-    rmodel = resolve_model(p, (common.role_model(p, rrole, lambda prov: quota_block_reason(conn, settings, prov))
-                               if rrole in p["roles"] else None) or None)
-    rcap = capacity(conn, settings, pid, p, st, view, rmodel, lane="research") \
-        if p["orchestrator"]["research_tasks_per_night"] > 0 and rrole in p["roles"] else None
+    rcap = None
+    if p["orchestrator"]["research_tasks_per_night"] > 0 and rrole in p["roles"]:
+        class ResearchQuotaHold(Exception):
+            pass
+
+        def research_quota(prov):
+            reason = quota_selection_reason(conn, settings, prov)
+            if isinstance(reason, common.QuotaUnknown):
+                raise ResearchQuotaHold(str(reason))
+            return reason
+
+        hold = None
+        try:
+            selected = common.role_model(p, rrole, research_quota)
+        except ResearchQuotaHold as exc:
+            hold = str(exc)
+            selected = p["roles"][rrole].get("model") or ""
+        rmodel = resolve_model(p, selected or None)
+        rcap = capacity(conn, settings, pid, p, st, view, rmodel, lane="research")
+        if hold is not None:
+            rcap["reasons"].append(f"quota: {hold}")
+            rcap["ok"] = False
     review = needs_review(conn, pid, st)
     # Opt in for an imported swe-pilot instance; public Proctor's default remains unchanged.
     hold_h = p["orchestrator"].get("hold_recheck_hours", 24)
@@ -1067,7 +1085,7 @@ def cmd_submit(a, conn, *, lab_pin=None):
     if role and role not in p["roles"]:
         raise OrchError(f"unknown role {role!r} for {a.project} (defined: {', '.join(sorted(p['roles'])) or 'none'})")
     # model precedence: --model, then the role's default model, then [orchestrator].task_model
-    req_model = a.model or ((common.role_model(p, role, lambda prov: quota_block_reason(conn, load_settings(), prov)) or None)
+    req_model = a.model or ((common.role_model(p, role, lambda prov: quota_selection_reason(conn, load_settings(), prov)) or None)
                             if role else None)
     model = resolve_model(p, req_model, hname)
     store = Store(a.project)
