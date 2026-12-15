@@ -258,12 +258,24 @@ def role_violations(project: dict, role: str, files: list[str]) -> list[str]:
     return [x for x in files if not any(fnmatch.fnmatch(x, g) for g in allowed)]
 
 
+class QuotaUnknown(str):
+    """Unknown quota is not a reason to select another model."""
+
+
 def role_model(project: dict, role: str, blocked) -> str:
     """The role's model, or its fallback_model when blocked(provider) says the primary's provider is quota-blocked."""
     r = project["roles"][role]
     m, fb = r.get("model") or "", r.get("fallback_model") or ""
-    if m and fb and blocked(provider_for(m)) and not blocked(provider_for(fb)):
-        return fb
+    if m and fb:
+        primary = blocked(provider_for(m))
+        if isinstance(primary, QuotaUnknown):
+            raise ProjectError(str(primary))
+        if primary:
+            fallback = blocked(provider_for(fb))
+            if isinstance(fallback, QuotaUnknown):
+                raise ProjectError(str(fallback))
+            if not fallback:
+                return fb
     return m
 
 

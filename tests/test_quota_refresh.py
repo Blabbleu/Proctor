@@ -31,7 +31,7 @@ class Env:
         db.init(self.conn)
         self.t, self.calls, self.live, self.fail = T0, [], live, fail
         # fresh ChatGPT reading, so only the Claude row is under test (the next reviewer is GPT)
-        self.conn.execute("INSERT INTO quota(id,ts,util_5h,util_7d,status,source) VALUES (?,?,0.1,0.1,NULL,'test')",
+        self.conn.execute("INSERT INTO quota(id,ts,util_5h,util_7d,status,source) VALUES (?,?,0.1,0.1,NULL,'synthetic')",
                           (broker.QUOTA_ROW["openai-codex"], T0))
         self.saved = (broker.now, broker.handle_quota, broker.model_allowed)
         broker.now = lambda: self.t
@@ -48,7 +48,7 @@ class Env:
                             source="hermes usage", provider=payload["provider"])
 
     def set_row(self, u5, u7, age):
-        self.conn.execute("INSERT INTO quota(id,ts,util_5h,util_7d,status,source) VALUES (?,?,?,?,NULL,'test') "
+        self.conn.execute("INSERT INTO quota(id,ts,util_5h,util_7d,status,source) VALUES (?,?,?,?,NULL,'synthetic') "
                           "ON CONFLICT(id) DO UPDATE SET ts=excluded.ts, util_5h=excluded.util_5h, "
                           "util_7d=excluded.util_7d, source=excluded.source",
                           (broker.QUOTA_ROW["anthropic"], self.t - age, u5, u7))
@@ -83,12 +83,12 @@ def t_fresh_reading_is_trusted_without_a_usage_call():
 
 
 def t_fresh_high_reading_still_blocks():
-    # A recent over-limit reading is real: no refresh, Sonnet skipped, next reviewer used.
+    # An unbound over-limit reading holds the route; it cannot select the next reviewer.
     e = Env()
     try:
         e.set_row(0.95, 0.50, age=60)
         model, skipped = broker.pick_reviewer(e.conn, SETTINGS, PROJECT, JOB)
-        assert model == "gpt-5.6-terra" and e.calls == [], (model, e.calls)
+        assert model is None and e.calls == [], (model, e.calls)
         assert any("5h subscription window" in s for s in skipped), skipped
     finally:
         e.close()
@@ -100,7 +100,7 @@ def t_stale_low_reading_that_is_now_high_blocks():
     try:
         e.set_row(0.05, 0.05, age=3600)
         model, skipped = broker.pick_reviewer(e.conn, SETTINGS, PROJECT, JOB)
-        assert model == "gpt-5.6-terra", (model, skipped)
+        assert model is None, (model, skipped)
         assert e.calls == ["anthropic"], e.calls
     finally:
         e.close()
@@ -116,21 +116,21 @@ def t_missing_row_is_read():
         e.close()
 
 
-def t_refresh_failure_keeps_old_row_and_old_verdict():
+def t_refresh_failure_keeps_old_row_but_refuses_fallback():
     e = Env(fail=True)
     try:
         e.set_row(0.08, 0.90, age=2 * 86400)
         assert broker.refresh_quota_if_stale(e.conn, "anthropic") is False
         model, skipped = broker.pick_reviewer(e.conn, SETTINGS, PROJECT, JOB)
-        assert model == "gpt-5.6-terra", (model, skipped)
-        assert any("7d subscription window" in s for s in skipped), skipped
+        assert model is None, (model, skipped)
+        assert any("quota unknown" in s for s in skipped), skipped
     finally:
         e.close()
 
 
 TESTS = [t_stale_high_reading_is_refreshed_and_sonnet_reviews, t_fresh_reading_is_trusted_without_a_usage_call,
          t_fresh_high_reading_still_blocks, t_stale_low_reading_that_is_now_high_blocks, t_missing_row_is_read,
-         t_refresh_failure_keeps_old_row_and_old_verdict]
+         t_refresh_failure_keeps_old_row_but_refuses_fallback]
 
 
 class QuotaRefreshTests(unittest.TestCase):
