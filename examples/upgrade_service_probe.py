@@ -7,9 +7,10 @@ import socket
 import subprocess
 import sys
 
-if len(sys.argv) != 4:
+if len(sys.argv) not in (4, 5) or (len(sys.argv) == 5 and sys.argv[4] != '--empty-inventory'):
     raise SystemExit('unsafe rehearsal invocation')
 root, role, marker = Path(sys.argv[1]), sys.argv[2], Path(sys.argv[3])
+empty_inventory = len(sys.argv) == 5
 env = {'PATH': '/usr/bin:/bin', 'HOME': str(root / 'home'), 'TMPDIR': str(root / 'tmp'),
        'PROCTOR_ETC': str(root / 'etc'), 'PROCTOR_STATE': str(root / 'state'),
        'GIT_CONFIG_NOSYSTEM': '1', 'GIT_TERMINAL_PROMPT': '0', 'LANG': 'C.UTF-8'}
@@ -71,6 +72,16 @@ def observed_connect(*args, **kwargs):
     return conn
 db.connect = observed_connect
 if role == 'supervisor':
+    if empty_inventory:
+        # Substitute only the exact Docker inventory transport, not recovery or
+        # readiness. Every other transport request stays blocked.
+        def isolated_inventory(*args, **kwargs):
+            if args != ('ps', '-a', '--filter', 'label=proctor.job', '--format', '{{.Names}}') or kwargs != {'timeout': 15}:
+                forbidden()
+            with marker.with_suffix('.inventory').open('a') as evidence:
+                evidence.write('empty private lab inventory lookup\n')
+            return subprocess.CompletedProcess(args, 0, stdout='', stderr='')
+        supervisor.docker = isolated_inventory
     supervisor.main()
 else:
     # The ordinary loop runs with an idle private ledger; no request or

@@ -14,6 +14,48 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 class UpgradeRehearsalTest(unittest.TestCase):
+    def test_real_healthy_process_upgrade_repeat_and_reversal(self):
+        tmp = self.enterContext(tempfile.TemporaryDirectory())
+        result = subprocess.run(
+            [sys.executable, '-B', str(ROOT / 'examples/upgrade_rehearsal.py'), '--real-startup-healthy'],
+            text=True, capture_output=True, timeout=120, env=dict(os.environ, TMPDIR=tmp))
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        report = json.loads(result.stdout)
+        self.assertEqual((report['forward'], report['repeat'], report['reverse']),
+                         ('updated', 'current', 'updated'))
+        self.assertEqual(report['cli_versions'], [report['old_release'], report['new_release'], report['old_release']])
+        self.assertEqual(report['cli_during_start'], [75, 75])
+        self.assertEqual(report['admission_during_start'], [75, 75])
+        self.assertEqual(report['admission_before_children'], [75, 75])
+        self.assertEqual(report['partial_admissions'], [75, 75])
+        self.assertEqual(report['fence_counts_during_start'], [9, 9])
+        self.assertEqual(report['fence_count_after'], 0)
+        self.assertEqual(report['ledger_before'], report['ledger_after'])
+        self.assertTrue(report['ledger_unchanged'])
+        root = Path(report['artifact_root'])
+        self.assertEqual(root.parent, Path(tmp).resolve())
+        receipts = list((root / 'backups').glob('update-*/receipt.json'))
+        self.assertEqual(len(receipts), 2)
+        self.assertEqual([json.loads(p.read_text())['status'] for p in receipts], ['updated', 'updated'])
+        with closing(sqlite3.connect((root / 'state/db/proctor.db').as_uri() + '?mode=ro', uri=True)) as conn:
+            self.assertEqual(conn.execute('PRAGMA journal_mode').fetchone()[0], 'wal')
+            self.assertEqual(conn.execute('SELECT count(*) FROM jobs').fetchone()[0], 0)
+            self.assertEqual(conn.execute('PRAGMA integrity_check').fetchone()[0], 'ok')
+        self.assertEqual(len(report['generations']), 3)
+        for i, generation in enumerate(report['generations']):
+            self.assertEqual(set(generation), {'supervisor', 'broker'})
+            self.assertFalse(generation['supervisor']['startup_hold'])
+            self.assertGreater(generation['supervisor']['inventory_lookups'], 0)
+            for role, child in generation.items():
+                self.assertEqual(child['ledger'], report['ledger'])
+                self.assertEqual(child['transport_blocked'], ['socket', 'subprocess'])
+                self.assertTrue(child['module'].startswith(report['live_package'] + '/'))
+                self.assertTrue(child['exited'])
+                self.assertIsInstance(child['exit_code'], int)
+                self.assertEqual(child['commands_sha256'], report['new_commands_sha256'] if i == 1 else report['old_commands_sha256'])
+        for role in ('supervisor', 'broker'):
+            self.assertEqual(len({generation[role]['pid'] for generation in report['generations']}), 3)
+
     def test_real_fenced_startup_holds_when_docker_inventory_is_unavailable(self):
         tmp = self.enterContext(tempfile.TemporaryDirectory())
         result = subprocess.run(

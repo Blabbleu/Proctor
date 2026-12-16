@@ -81,15 +81,34 @@ replacement broker and verifies that child death is independently rejected. Both
 probes reap all children, leave their private hold artifacts for inspection, and
 return success only when the expected refusal is observed.
 
-This is a **fenced failure seam, not a successful real-process upgrade**: it
-cannot demonstrate healthy replacement readiness, reopening, reverse activation
-or running checked jobs with those processes. The default successful forward and
-reverse checked-job rehearsal still uses simulated service callbacks and a
-separate local transport. In particular, it must not be presented as evidence
-that this real supervisor can reopen under a fence: real recovery records an
-event and cannot establish inventory in this offline fixture. A future positive
-probe needs an explicitly safe, truthful inventory/readiness boundary and must
-preserve the updater's ledger-content and health gates.
+## Bounded healthy private-process exchange
+
+`--real-startup-healthy` opts into a separate, fresh fixture with the same real
+supervisor recovery and broker loops and the same transport blocks. At the
+narrow Docker transport call used for startup inventory, it supplies an explicitly
+empty **isolated lab inventory**, recording each lookup; every other Docker call
+remains forbidden. This is not a claim about any real daemon's containers.
+Neither runtime recovery nor the health callback is replaced to force success.
+The empty result matters: on this release, `startup_reconcile` starts with no
+hold reason, so successful inventory does not write the transition event at
+`supervisor.py:1612`; the updater's unchanged-ledger gate still applies.
+
+The updater performs forward activation, an idempotent repeat, and an actual
+reverse activation. Each released package is checked with its own fresh CLI
+interpreter. Three supervisor/broker generations prove their process IDs,
+imported module paths and hashes, open descriptor to the same WAL ledger, and
+exit/reaping. Before either replacement starts, with only the supervisor started,
+and after both have started but before health is accepted, an actual CLI submit
+returns 75; the nine database fence triggers remain present. After reversal the
+fences are gone. The updater and fixture compare all ledger table digests and
+schema before and after, preserving the same ledger inode. The fixture submits
+no job and does not show checked work during these private process runs.
+
+This is a **private transport-substituted process rehearsal**, not production
+service, real Docker inventory, historical-version compatibility, or checked-job
+qualification. The default checked-job rehearsal uses simulated service hooks;
+its locally executed jobs are a distinct proof. The two failure probes above
+remain fenced holds rather than successful upgrades.
 
 Run the focused regression with `python3 -B -m unittest discover -s tests -p
 test_upgrade_rehearsal.py -v` under the same private environment. Regression

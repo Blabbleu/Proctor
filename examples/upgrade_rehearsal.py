@@ -23,10 +23,10 @@ ROOT = Path(__file__).resolve().parents[1]
 
 def main():
     if sys.argv[1:] not in ([], ['--fail-candidate-check'], ['--real-startup-probe'],
-                            ['--real-startup-kill-broker']):
-        raise SystemExit('usage: upgrade_rehearsal.py [--fail-candidate-check|--real-startup-probe|--real-startup-kill-broker]')
+                            ['--real-startup-kill-broker'], ['--real-startup-healthy']):
+        raise SystemExit('usage: upgrade_rehearsal.py [--fail-candidate-check|--real-startup-probe|--real-startup-kill-broker|--real-startup-healthy]')
     fail_candidate = sys.argv[1:] == ['--fail-candidate-check']
-    real_probe = sys.argv[1:] in (['--real-startup-probe'], ['--real-startup-kill-broker'])
+    real_probe = sys.argv[1:] in (['--real-startup-probe'], ['--real-startup-kill-broker'], ['--real-startup-healthy'])
     if os.geteuid() == 0:
         raise RuntimeError('run as an ordinary user')
     os.umask(0o022)  # package exchange verifies standard package modes
@@ -102,7 +102,8 @@ def main():
         if real_probe:
             from upgrade_probe import run
             report = run(root, env, current, candidate, etc, state, conn, old, new, project_update,
-                         kill_broker=sys.argv[1:] == ['--real-startup-kill-broker'])
+                         kill_broker=sys.argv[1:] == ['--real-startup-kill-broker'],
+                         healthy_inventory=sys.argv[1:] == ['--real-startup-healthy'])
             (root / 'real-startup-probe.json').write_text(json.dumps(report, indent=2, sort_keys=True) + '\n')
             print(json.dumps(report, sort_keys=True))
             return

@@ -6,7 +6,7 @@ import time
 from pathlib import Path
 
 
-def run(root, env, current, candidate, etc, state, conn, old, new, project_update, *, kill_broker=False):
+def run(root, env, current, candidate, etc, state, conn, old, new, project_update, *, kill_broker=False, healthy_inventory=False):
     generations = []
     active = {}
     ledger = state / 'db/proctor.db'
@@ -16,7 +16,22 @@ def run(root, env, current, candidate, etc, state, conn, old, new, project_updat
     new_commands = hashlib.sha256((candidate / 'commands.py').read_bytes()).hexdigest()
     probe = Path(__file__).with_name('upgrade_service_probe.py')
     cli_during_start = None
+    cli_starts, admission_starts, fence_starts, partial_admissions, admission_before = [], [], [], [], []
     health_reason = None
+
+    def admission_status():
+        return subprocess.run(['/usr/bin/python3', '-IB', str(current / 'cli.py'), '--json',
+                               'orch', 'submit', 'example', '--title', 'blocked fixture',
+                               '--goal', 'offline fixture', '-a', 'fixture only',
+                               '--harness', 'mock', '--mock', 'good'], env=env,
+                              stdin=subprocess.DEVNULL, capture_output=True, timeout=15).returncode
+
+    def cli_version():
+        result = subprocess.run(['/usr/bin/python3', '-IB', str(current / 'cli.py'), '--json', 'version'],
+                                env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=15)
+        if result.returncode:
+            raise RuntimeError('released CLI unavailable: ' + result.stderr)
+        return json.loads(result.stdout)['release_sha256']
 
     def cli_status():
         return subprocess.run(['/usr/bin/python3', '-IB', str(current / 'cli.py'), '--json', 'version'],
@@ -34,6 +49,7 @@ def run(root, env, current, candidate, etc, state, conn, old, new, project_updat
                 proc.wait(timeout=8)
             log.close()
             record['exited'] = proc.poll() is not None
+            record['exit_code'] = proc.returncode
         active.clear()
 
     class Services:
@@ -47,10 +63,20 @@ def run(root, env, current, candidate, etc, state, conn, old, new, project_updat
             stop_children()
         def start(self):
             nonlocal cli_during_start
+            if healthy_inventory:
+                admission_before.append(admission_status())
+                if admission_before[-1] != 75:
+                    raise RuntimeError('admission opened before children started')
             launch()
             cli_during_start = cli_status()
             if cli_during_start != 75:
                 raise RuntimeError('CLI fence absent at startup')
+            if healthy_inventory:
+                cli_starts.append(cli_during_start)
+                admission_starts.append(admission_status())
+                fence_starts.append(conn.execute("SELECT count(*) FROM sqlite_master WHERE type='trigger' AND name LIKE 'proctor_updating_%'").fetchone()[0])
+                if admission_starts[-1] != 75 or fence_starts[-1] != 9:
+                    raise RuntimeError('admission fence absent during startup')
             if kill_broker:
                 proc = active['broker'][0]
                 proc.kill()
@@ -78,14 +104,20 @@ def run(root, env, current, candidate, etc, state, conn, old, new, project_updat
             logpath = root / ('probe-%d-%s.log' % (len(generations), role))
             log = logpath.open('wb')
             try:
-                proc = subprocess.Popen(['/usr/bin/python3', '-IB', str(probe), str(root), role, str(marker)],
-                                        env=env, stdin=subprocess.DEVNULL, stdout=log, stderr=log)
+                args = ['/usr/bin/python3', '-IB', str(probe), str(root), role, str(marker)]
+                if healthy_inventory:
+                    args.append('--empty-inventory')
+                proc = subprocess.Popen(args, env=env, stdin=subprocess.DEVNULL, stdout=log, stderr=log)
             except BaseException:
                 log.close()
                 raise
             record = {}
             records[role] = record
             active[role] = (proc, log, record)
+            if healthy_inventory and len(generations) > 1 and role == 'supervisor':
+                partial_admissions.append(admission_status())
+                if partial_admissions[-1] != 75:
+                    raise RuntimeError('admission opened before both children started')
         deadline = time.monotonic() + 15
         while time.monotonic() < deadline:
             if any(p.poll() is not None for p, _, _ in active.values()):
@@ -104,10 +136,15 @@ def run(root, env, current, candidate, etc, state, conn, old, new, project_updat
             if (record['pid'] != active[role][0].pid or record['ledger'] != identity
                     or record['module'] != str(current / (role + '.py'))
                     or record['module_sha256'] != hashlib.sha256((current / (role + '.py')).read_bytes()).hexdigest()
-                    or record['commands_sha256'] != (old_commands if len(generations) == 1 else new_commands)):
+                    or record['commands_sha256'] != (new_commands if len(generations) == 2 else old_commands)):
                 raise RuntimeError('private child identity mismatch')
         records['supervisor']['startup_hold'] = 'startup hold:' in sup_log
-        if not records['supervisor']['startup_hold']:
+        if healthy_inventory:
+            inventory = root / ('probe-%d-supervisor.inventory' % len(generations))
+            records['supervisor']['inventory_lookups'] = len(inventory.read_text().splitlines()) if inventory.exists() else 0
+            if records['supervisor']['startup_hold'] or not records['supervisor']['inventory_lookups']:
+                raise RuntimeError('private empty inventory did not establish readiness')
+        elif not records['supervisor']['startup_hold']:
             raise RuntimeError('offline inventory was not held')
 
     services = Services()
@@ -126,6 +163,37 @@ def run(root, env, current, candidate, etc, state, conn, old, new, project_updat
             raise RuntimeError('wrong source unexpectedly accepted')
         if len(generations) != 1:
             raise RuntimeError('early refusal started children')
+        if healthy_inventory:
+            before = project_update.contents(conn)
+            schema_before = conn.execute('SELECT type,name,tbl_name,sql FROM sqlite_master ORDER BY type,name').fetchall()
+            versions = [cli_version()]
+            forward = project_update.activate(current, candidate, etc, state, old, new, backup, services)
+            versions.append(cli_version())
+            if forward['status'] != 'updated' or project_update.contents(conn) != before:
+                raise RuntimeError('forward activation changed ledger or failed')
+            repeat = project_update.activate(current, candidate, etc, state, new, new, backup, services)
+            if repeat['status'] != 'current' or len(generations) != 2:
+                raise RuntimeError('repeat started children')
+            reverse = project_update.activate(current, Path(forward['previous']), etc, state, new, old, backup, services)
+            versions.append(cli_version())
+            after_contents = project_update.contents(conn)
+            fences_after = conn.execute("SELECT count(*) FROM sqlite_master WHERE type='trigger' AND name LIKE 'proctor_updating_%'").fetchone()[0]
+            if (reverse['status'] != 'updated' or versions != [old, new, old]
+                    or before != after_contents or fences_after or partial_admissions != [75, 75]
+                    or admission_before != [75, 75]
+                    or schema_before != conn.execute('SELECT type,name,tbl_name,sql FROM sqlite_master ORDER BY type,name').fetchall()
+                    or identity != [ledger.stat().st_dev, ledger.stat().st_ino]):
+                raise RuntimeError('reverse activation failed or changed private ledger')
+            return {'outcome': 'updated', 'forward': forward['status'], 'repeat': repeat['status'],
+                    'reverse': reverse['status'], 'old_release': old, 'new_release': new,
+                    'cli_versions': versions, 'cli_during_start': cli_starts,
+                    'admission_during_start': admission_starts, 'partial_admissions': partial_admissions,
+                    'admission_before_children': admission_before,
+                    'fence_counts_during_start': fence_starts, 'fence_count_after': fences_after,
+                    'ledger_unchanged': before == after_contents, 'ledger_before': before,
+                    'ledger_after': after_contents, 'ledger': identity, 'artifact_root': str(root),
+                    'live_package': str(current), 'generations': generations,
+                    'old_commands_sha256': old_commands, 'new_commands_sha256': new_commands}
         try:
             project_update.activate(current, candidate, etc, state, old, new, backup, services)
         except ValueError as exc:
