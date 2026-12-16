@@ -140,11 +140,13 @@ def snapshot(path):
     return dict(groups, observed_at=time.time())
 
 @router.get('/floor')
-def floor():
+def floor(instance: str | None = None):
     try:
-        path,instance=discover()
-        if path is None:return dict(instance=instance,active=[],recent=[],waiting=[],observed_at=time.time())
-        return dict(snapshot(path),instance=instance)
+        path,current=discover()
+        if instance is not None and instance != current['key']:
+            raise HTTPException(409,'Instance changed; reopen the current floor.')
+        if path is None:return dict(instance=current,active=[],recent=[],waiting=[],observed_at=time.time())
+        return dict(snapshot(path),instance=current)
     except (sqlite3.Error, OSError) as exc:
         raise HTTPException(503, 'Cannot read the Proctor job database. Check its location, schema and read permissions.') from exc
 
