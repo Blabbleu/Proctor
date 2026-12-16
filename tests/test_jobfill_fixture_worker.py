@@ -2,6 +2,7 @@
 import json
 import os
 from pathlib import Path
+import shlex
 import subprocess
 import tempfile
 import time
@@ -9,6 +10,7 @@ import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
 WORKER = ROOT / 'examples/jobfill_fixture_worker.py'
+RUNNER_ADAPTER = ROOT / 'examples/jobfill_fixture_runner.sh'
 BASE = b'def normalize(value):\n    return value\n'
 OUTPUT = b'def normalize(value):\n    return " ".join(value.split())\n'
 SKILL = b'Offline fixture instruction: normalize whitespace.\n'
@@ -62,6 +64,158 @@ class FixtureWorkerTests(unittest.TestCase):
     def assert_no_completion(self):
         self.assertFalse((self.out / 'report.json').exists())
         self.assertFalse((self.out / 'worker.jsonl').exists())
+
+    def start_runner_adapter(self, control, role='title', attempt='attempt-1'):
+        self.assertTrue(RUNNER_ADAPTER.is_file(), 'fixture runner adapter missing')
+        self.assertTrue(os.access(RUNNER_ADAPTER, os.X_OK), 'fixture runner adapter must be executable')
+        # A fixed launcher plays original.sh; the runner invokes bash with no
+        # worker arguments and opens both redirections before launching it.
+        launcher = self.root / 'mock.sh'
+        argv = [str(RUNNER_ADAPTER), role, 'job-1', str(self.out), str(self.skill), str(control), '2']
+        launcher.write_text('#!/bin/bash\nexec bash ' + ' '.join(shlex.quote(a) for a in argv) + '\n')
+        script = 'bash "$1" > "$2/worker.jsonl" 2> "$2/worker.stderr"'
+        child = subprocess.Popen(['bash', '-c', script, 'runner', str(launcher), str(self.out)],
+                                 cwd=self.work, env={'PATH': '/usr/bin:/bin', 'PROCTOR_ATTEMPT': attempt},
+                                 stdin=subprocess.DEVNULL)
+        self.children.append(child)
+        return child
+
+    def test_runner_redirection_waits_for_bound_release_then_publishes(self):
+        control = self.root / 'control'
+        control.mkdir()
+        child = self.start_runner_adapter(control)
+        ready_path = self.out / 'fixture-attempt-1' / 'ready'
+        deadline = time.monotonic() + 5
+        while not ready_path.exists() and child.poll() is None and time.monotonic() < deadline:
+            time.sleep(.01)
+        self.assertTrue(ready_path.exists(), (self.out / 'worker.stderr').read_text())
+        ready = json.loads(ready_path.read_text())
+        self.assertEqual((ready['job_id'], ready['attempt'], ready['role']), ('job-1', 'attempt-1', 'title'))
+        self.assertIsNone(child.poll())
+        self.assertEqual((self.out / 'worker.jsonl').read_bytes(), b'')
+        self.assertFalse((self.out / 'report.json').exists())
+        self.assertFalse((ready_path.parent / 'worker.jsonl').exists())
+        (control / 'release.tmp').write_text(json.dumps({k: ready[k] for k in ('job_id', 'attempt', 'role', 'nonce')}))
+        (control / 'release.tmp').replace(control / 'release')
+        self.assertEqual(child.wait(timeout=5), 0, (self.out / 'worker.stderr').read_text())
+        self.assertEqual(json.loads((self.out / 'report.json').read_text()), {'status': 'done'})
+        self.assertEqual(json.loads((self.out / 'worker.jsonl').read_text()), {'type': 'result', 'subtype': 'mock'})
+        self.assertTrue((self.out / 'worker.jsonl').read_bytes().endswith(b'\n'))
+        # Exercise the production snapshot consumer, including its hardlink check.
+        from proctor.supervisor import collect_worker_output
+        art = self.root / 'artifacts'
+        art.mkdir(mode=0o700)
+        states = collect_worker_output(self.out, art, 0, 1)
+        self.assertEqual(states['worker.jsonl'], 'collected')
+        self.assertEqual(states['report.json'], 'collected')
+        self.assertEqual(json.loads((art / 'worker-r0.jsonl').read_text()),
+                         {'type': 'result', 'subtype': 'mock'})
+        self.assertEqual(json.loads((art / 'worker-r0.report.json').read_text()), {'status': 'done'})
+
+    def adapter_ready(self, child, attempt='attempt-1'):
+        ready_path = self.out / ('fixture-' + attempt) / 'ready'
+        deadline = time.monotonic() + 5
+        while not ready_path.exists() and child.poll() is None and time.monotonic() < deadline:
+            time.sleep(.01)
+        self.assertTrue(ready_path.exists(), (self.out / 'worker.stderr').read_text())
+        return ready_path
+
+    def test_runner_rejects_wrong_attempt_release_without_publication(self):
+        control = self.root / 'control'
+        control.mkdir()
+        child = self.start_runner_adapter(control)
+        ready_path = self.adapter_ready(child)
+        ready = json.loads(ready_path.read_text())
+        release = {k: ready[k] for k in ('job_id', 'attempt', 'role', 'nonce')}
+        release['attempt'] = 'other-attempt'
+        (control / 'release.tmp').write_text(json.dumps(release))
+        (control / 'release.tmp').replace(control / 'release')
+        self.assertNotEqual(child.wait(timeout=5), 0)
+        self.assertFalse((self.out / 'report.json').exists())
+        self.assertEqual((self.out / 'worker.jsonl').read_bytes(), b'')
+        self.assertFalse((ready_path.parent / 'worker.jsonl').exists())
+        self.assertFalse((ready_path.parent / 'report.json').exists())
+
+    def test_runner_preserves_inner_report_if_publish_target_appears(self):
+        control = self.root / 'control'
+        control.mkdir()
+        child = self.start_runner_adapter(control)
+        ready_path = self.adapter_ready(child)
+        ready = json.loads(ready_path.read_text())
+        # Appears after preflight: ln must not treat a directory as a target dir.
+        target = self.out / 'report.json'
+        target.mkdir()
+        (target / 'sentinel').write_text('preserve')
+        (control / 'release.tmp').write_text(json.dumps({k: ready[k] for k in ('job_id', 'attempt', 'role', 'nonce')}))
+        (control / 'release.tmp').replace(control / 'release')
+        self.assertNotEqual(child.wait(timeout=5), 0)
+        self.assertEqual((target / 'sentinel').read_text(), 'preserve')
+        self.assertEqual([p.name for p in target.iterdir()], ['sentinel'])
+        self.assertEqual(json.loads((ready_path.parent / 'report.json').read_text()), {'status': 'done'})
+        self.assertEqual((self.out / 'worker.jsonl').read_bytes(), b'')
+
+    def test_runner_refuses_stale_attempt_directory(self):
+        control = self.root / 'control'
+        control.mkdir()
+        attempt_dir = self.out / 'fixture-attempt-1'
+        attempt_dir.mkdir()
+        (attempt_dir / 'sentinel').write_text('preserve')
+        child = self.start_runner_adapter(control)
+        self.assertNotEqual(child.wait(timeout=5), 0)
+        self.assertEqual((attempt_dir / 'sentinel').read_text(), 'preserve')
+        self.assertEqual([p.name for p in attempt_dir.iterdir()], ['sentinel'])
+        self.assertEqual((self.work / 'title.py').read_bytes(), BASE)
+        self.assertFalse((self.out / 'report.json').exists())
+        self.assertEqual((self.out / 'worker.jsonl').read_bytes(), b'')
+
+    def test_runner_company_and_actual_supervisor_attempt(self):
+        control = self.root / 'control'
+        control.mkdir()
+        child = self.start_runner_adapter(control, role='company', attempt='42')
+        ready_path = self.adapter_ready(child, attempt='42')
+        ready = json.loads(ready_path.read_text())
+        self.assertEqual((ready['job_id'], ready['attempt'], ready['role']), ('job-1', '42', 'company'))
+        self.assertEqual((self.work / 'title.py').read_bytes(), BASE)
+        self.assertEqual((self.work / 'company.py').read_bytes(), OUTPUT)
+        (control / 'release.tmp').write_text(json.dumps({k: ready[k] for k in ('job_id', 'attempt', 'role', 'nonce')}))
+        (control / 'release.tmp').replace(control / 'release')
+        self.assertEqual(child.wait(timeout=5), 0)
+        self.assertEqual(json.loads((self.out / 'report.json').read_text()), {'status': 'done'})
+        self.assertEqual(json.loads((self.out / 'worker.jsonl').read_text())['type'], 'result')
+
+    def test_runner_requires_valid_attempt_and_separate_control(self):
+        control = self.root / 'control'
+        control.mkdir()
+        for attempt in ('', '../escape'):
+            with self.subTest(attempt=attempt):
+                child = self.start_runner_adapter(control, attempt=attempt)
+                self.assertNotEqual(child.wait(timeout=5), 0)
+                self.assertFalse((self.out / 'report.json').exists())
+                self.assertEqual((self.out / 'worker.jsonl').read_bytes(), b'')
+        nested = self.out / 'control'
+        nested.mkdir()
+        child = self.start_runner_adapter(nested)
+        self.assertNotEqual(child.wait(timeout=5), 0)
+        self.assertFalse((self.out / 'fixture-attempt-1').exists())
+        self.assertEqual((self.work / 'title.py').read_bytes(), BASE)
+
+    def test_runner_refuses_bad_skill_and_stale_report(self):
+        control = self.root / 'control'
+        control.mkdir()
+        report = self.out / 'report.json'
+        report.write_text('old report')
+        child = self.start_runner_adapter(control)
+        self.assertNotEqual(child.wait(timeout=5), 0)
+        self.assertEqual(report.read_text(), 'old report')
+        self.assertFalse((self.out / 'fixture-attempt-1').exists())
+        report.unlink()
+        self.skill.write_text('bad skill')
+        child = self.start_runner_adapter(control)
+        self.assertNotEqual(child.wait(timeout=5), 0)
+        self.assertFalse(report.exists())
+        self.assertEqual((self.out / 'worker.jsonl').read_bytes(), b'')
+        self.assertFalse((self.out / 'fixture-attempt-1' / 'ready').exists())
+        self.assertEqual((self.work / 'title.py').read_bytes(), BASE)
 
     def test_detached_worker_requires_matching_release(self):
         control = self.root / 'control'
