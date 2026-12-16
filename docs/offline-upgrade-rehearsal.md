@@ -52,11 +52,44 @@ The command must exit nonzero without stdout success JSON or `summary.json`;
 the retained ledger contains the actual failed validation and check result.
 The negative fixture disables repair rounds so that this failure is final.
 
-Service idle/stop/start/health callbacks and Docker transport are **simulated**.
-The trusted fixture worker and runner execute locally without container, UID,
-mount or network isolation. This is not production upgrade, rollback, service,
-real Docker isolation, or historical-version compatibility qualification.
-The backup is evidence; it is not restored during reversal.
+Service idle/stop/start/health callbacks and Docker transport are **simulated**
+in the default checked-job run. The trusted fixture worker and runner execute
+locally without container, UID, mount or network isolation. This is not
+production upgrade, rollback, service, real Docker isolation, or historical-version
+compatibility qualification. The backup is evidence; it is not restored during reversal.
+
+## Bounded real-process startup hold
+
+`--real-startup-probe` runs a separate, fresh fixture. It launches a private
+supervisor using its real `main`/recovery loop and a private broker using its
+real `broker_loop`, from each copied package in fresh interpreters. The broker
+is **not** its service `main`: it opens no gateway listener and its notification
+and request dispatch are blocked. Python audit hooks and a process-launch block
+are installed before runtime imports to refuse socket and subprocess transport;
+this is a trusted-code fixture, not a kernel sandbox. No installed service is used.
+Each child verifies its imported module paths, imported synthetic-release marker,
+and an open descriptor to the private WAL ledger. Both original children are
+stopped and reaped; replacements start after the real updater's package exchange
+while the CLI stub and database fence are in place. A no-op repeat and a
+wrong-source refusal cause no additional starts.
+
+The supervisor's real Docker inventory is unavailable because Docker is blocked.
+It records a startup hold, so the fixture's health callback must refuse readiness;
+the updater leaves a `hold` receipt, the CLI returns 75 and all nine ledger
+fence triggers remain. `--real-startup-kill-broker` additionally kills the
+replacement broker and verifies that child death is independently rejected. Both
+probes reap all children, leave their private hold artifacts for inspection, and
+return success only when the expected refusal is observed.
+
+This is a **fenced failure seam, not a successful real-process upgrade**: it
+cannot demonstrate healthy replacement readiness, reopening, reverse activation
+or running checked jobs with those processes. The default successful forward and
+reverse checked-job rehearsal still uses simulated service callbacks and a
+separate local transport. In particular, it must not be presented as evidence
+that this real supervisor can reopen under a fence: real recovery records an
+event and cannot establish inventory in this offline fixture. A future positive
+probe needs an explicitly safe, truthful inventory/readiness boundary and must
+preserve the updater's ledger-content and health gates.
 
 Run the focused regression with `python3 -B -m unittest discover -s tests -p
 test_upgrade_rehearsal.py -v` under the same private environment. Regression

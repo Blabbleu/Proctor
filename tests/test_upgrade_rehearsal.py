@@ -14,6 +14,70 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 class UpgradeRehearsalTest(unittest.TestCase):
+    def test_real_fenced_startup_holds_when_docker_inventory_is_unavailable(self):
+        tmp = self.enterContext(tempfile.TemporaryDirectory())
+        result = subprocess.run(
+            [sys.executable, '-B', str(ROOT / 'examples/upgrade_rehearsal.py'), '--real-startup-probe'],
+            text=True, capture_output=True, timeout=120, env=dict(os.environ, TMPDIR=tmp))
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        report = json.loads(result.stdout)
+        self.assertEqual(report['outcome'], 'hold')
+        self.assertIn('new runtime not healthy', report['error'])
+        self.assertEqual(report['receipt_status'], 'hold')
+        self.assertEqual(report['cli_during_start'], 75)
+        self.assertEqual(report['cli_after_hold'], 75)
+        self.assertEqual(report['fence_count'], 9)
+        self.assertEqual(report['repeat'], 'current')
+        self.assertTrue(report['early_refusal'])
+        self.assertEqual(report['health_reason'], 'supervisor inventory hold')
+        self.assertEqual(report['generations'][0]['supervisor']['commands_sha256'], report['old_commands_sha256'])
+        self.assertEqual(report['generations'][1]['supervisor']['commands_sha256'], report['new_commands_sha256'])
+        self.assertNotEqual(report['old_commands_sha256'], report['new_commands_sha256'])
+        self.assertEqual(len(report['generations']), 2)
+        for generation in report['generations']:
+            self.assertEqual(set(generation), {'supervisor', 'broker'})
+            for child in generation.values():
+                self.assertEqual(child['ledger'], report['ledger'])
+                self.assertEqual(child['transport_blocked'], ['socket', 'subprocess'])
+                self.assertTrue(child['module'].startswith(report['live_package'] + '/'))
+                self.assertTrue(child['exited'])
+            self.assertTrue(generation['supervisor']['startup_hold'])
+        self.assertNotEqual(report['generations'][0]['supervisor']['pid'],
+                            report['generations'][1]['supervisor']['pid'])
+        self.assertNotEqual(report['generations'][0]['broker']['pid'],
+                            report['generations'][1]['broker']['pid'])
+
+    def test_real_fenced_startup_holds_when_broker_dies(self):
+        tmp = self.enterContext(tempfile.TemporaryDirectory())
+        result = subprocess.run(
+            [sys.executable, '-B', str(ROOT / 'examples/upgrade_rehearsal.py'), '--real-startup-kill-broker'],
+            text=True, capture_output=True, timeout=120, env=dict(os.environ, TMPDIR=tmp))
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        report = json.loads(result.stdout)
+        self.assertEqual(report['health_reason'], 'broker exited')
+        self.assertEqual(report['receipt_status'], 'hold')
+        self.assertEqual(report['cli_after_hold'], 75)
+        self.assertEqual(report['fence_count'], 9)
+        self.assertTrue(all(child['exited'] for generation in report['generations']
+                            for child in generation.values()))
+
+    def test_service_probe_rejects_symlinked_ledger_before_import(self):
+        parent = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        root = parent / 'proctor-upgrade-rehearsal-negative'
+        root.mkdir(mode=0o700)
+        for name in ('home', 'tmp', 'etc', 'state', 'live'):
+            (root / name).mkdir()
+        (root / 'state/db').symlink_to('/etc')
+        env = {'PATH': '/usr/bin:/bin', 'HOME': str(root / 'home'), 'TMPDIR': str(root / 'tmp'),
+               'PROCTOR_ETC': str(root / 'etc'), 'PROCTOR_STATE': str(root / 'state'),
+               'GIT_CONFIG_NOSYSTEM': '1', 'GIT_TERMINAL_PROMPT': '0', 'LANG': 'C.UTF-8'}
+        result = subprocess.run([sys.executable, '-IB', str(ROOT / 'examples/upgrade_service_probe.py'),
+                                 str(root), 'supervisor', str(root / 'marker')],
+                                env=env, text=True, capture_output=True, timeout=10)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('unsafe rehearsal invocation', result.stderr)
+        self.assertFalse((root / 'marker').exists())
+
     def test_checked_baseline_rejects_direct_non_fixture_invocation(self):
         result = subprocess.run(
             [sys.executable, '-IB', str(ROOT / 'examples/upgrade_checked_baseline.py'),
