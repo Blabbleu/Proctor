@@ -14,6 +14,120 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 class UpgradeRehearsalTest(unittest.TestCase):
+    def test_real_startup_checked_handoff_cleanup_failure_prevents_success(self):
+        tmp = self.enterContext(tempfile.TemporaryDirectory())
+        code = '''
+import contextlib, runpy, sys
+sys.path.insert(0, sys.argv[1])
+import upgrade_probe
+original = upgrade_probe.checked_context
+@contextlib.contextmanager
+def failing_cleanup(*args):
+    with original(*args) as hooks:
+        yield hooks
+    raise RuntimeError("injected cleanup failure")
+upgrade_probe.checked_context = failing_cleanup
+script = sys.argv[2]
+sys.argv = [script, "--real-startup-checked"]
+runpy.run_path(script, run_name="__main__")
+'''
+        result = subprocess.run(
+            [sys.executable, '-B', '-c', code, str(ROOT / 'examples'),
+             str(ROOT / 'examples/upgrade_rehearsal.py')], text=True, capture_output=True,
+            timeout=180, env=dict(os.environ, TMPDIR=tmp))
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('injected cleanup failure', result.stderr)
+        self.assertEqual(result.stdout.strip(), '')
+        roots = list(Path(tmp).glob('proctor-upgrade-rehearsal-*'))
+        self.assertEqual(len(roots), 1)
+        self.assertFalse((roots[0] / 'summary.json').exists())
+        self.assertEqual(len(list((roots[0] / 'backups').glob('update-*/receipt.json'))), 2)
+
+    def test_real_startup_checked_pending_notification_holds_reversal(self):
+        tmp = self.enterContext(tempfile.TemporaryDirectory())
+        result = subprocess.run(
+            [sys.executable, '-B', str(ROOT / 'examples/upgrade_rehearsal.py'),
+             '--real-startup-checked', '--notify-first'],
+            text=True, capture_output=True, timeout=180, env=dict(os.environ, TMPDIR=tmp))
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(result.stdout.strip(), '')
+        roots = list(Path(tmp).glob('proctor-upgrade-rehearsal-*'))
+        self.assertEqual(len(roots), 1, result.stderr)
+        root = roots[0]
+        self.assertFalse((root / 'summary.json').exists())
+        plan = json.loads((root / 'reverse-preflight.json').read_text())
+        self.assertEqual(plan['status'], 'busy')
+        self.assertGreater(plan['busy']['pending_outbox'], 0)
+        self.assertEqual(len(list((root / 'backups').glob('update-*/receipt.json'))), 1)
+        with closing(sqlite3.connect((root / 'state/db/proctor.db').as_uri() + '?mode=ro', uri=True)) as conn:
+            self.assertGreater(conn.execute("select count(*) from outbox where status='pending'").fetchone()[0], 0)
+            self.assertEqual(conn.execute('select stage,status from checks order by stage').fetchall(),
+                             [('baseline', 'pass'), ('validate-r0', 'pass')])
+
+    def test_real_startup_checked_failed_candidate_holds_without_reverse(self):
+        tmp = self.enterContext(tempfile.TemporaryDirectory())
+        result = subprocess.run(
+            [sys.executable, '-B', str(ROOT / 'examples/upgrade_rehearsal.py'),
+             '--real-startup-checked', '--fail-candidate-check'],
+            text=True, capture_output=True, timeout=180, env=dict(os.environ, TMPDIR=tmp))
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(result.stdout.strip(), '')
+        roots = list(Path(tmp).glob('proctor-upgrade-rehearsal-*'))
+        self.assertEqual(len(roots), 1, result.stderr)
+        root = roots[0]
+        self.assertFalse((root / 'summary.json').exists())
+        self.assertEqual(len(list((root / 'backups').glob('update-*/receipt.json'))), 1)
+        with closing(sqlite3.connect((root / 'state/db/proctor.db').as_uri() + '?mode=ro', uri=True)) as conn:
+            self.assertEqual(conn.execute('select state from jobs').fetchall(), [('failed',)])
+            self.assertEqual(conn.execute('select stage,status from checks order by stage').fetchall(),
+                             [('baseline', 'pass'), ('validate-r0', 'fail')])
+            self.assertEqual(conn.execute('pragma integrity_check').fetchone()[0], 'ok')
+
+    def test_real_startup_checked_handoff_and_jobs_on_same_ledger(self):
+        tmp = self.enterContext(tempfile.TemporaryDirectory())
+        result = subprocess.run(
+            [sys.executable, '-B', str(ROOT / 'examples/upgrade_rehearsal.py'), '--real-startup-checked'],
+            text=True, capture_output=True, timeout=180, env=dict(os.environ, TMPDIR=tmp))
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        report = json.loads(result.stdout)
+        self.assertEqual((report['forward'], report['repeat'], report['reverse']),
+                         ('updated', 'current', 'updated'))
+        self.assertTrue(report['same_ledger'])
+        self.assertTrue(report['first_job_history_retained'])
+        self.assertTrue(report['planner_retained'])
+        self.assertTrue(report['cap_refused'])
+        self.assertEqual(len(report['handoffs']), 2)
+        for handoff in report['handoffs']:
+            self.assertEqual(set(handoff['children']), {'supervisor', 'broker'})
+            self.assertTrue(all(child['exited'] and isinstance(child['exit_code'], int)
+                                for child in handoff['children'].values()))
+            self.assertEqual(handoff['ledger'], report['ledger'])
+        self.assertTrue(report['pre_reverse_recovery_healthy'])
+        self.assertEqual(len(report['generations']), 4)
+        old_hash = report['old_commands_sha256']
+        new_hash = report['new_commands_sha256']
+        self.assertNotEqual(old_hash, new_hash)
+        for generation, expected in zip(report['generations'], (old_hash, new_hash, new_hash, old_hash)):
+            self.assertEqual(set(generation), {'supervisor', 'broker'})
+            for child in generation.values():
+                self.assertEqual(child['commands_sha256'], expected)
+                self.assertEqual(child['ledger'], report['ledger'])
+                self.assertTrue(child['exited'])
+                self.assertIsInstance(child['exit_code'], int)
+        self.assertTrue(report['probe_cleanup_complete'])
+        for key in ('first_checks', 'post_reverse_checks'):
+            checks = report[key]
+            self.assertEqual(checks['baseline']['commit_sha'], checks['base_commit'])
+            self.assertEqual(checks['candidate']['commit_sha'], checks['candidate_commit'])
+            self.assertEqual(checks['baseline']['status'], 'pass')
+            self.assertEqual(checks['candidate']['status'], 'pass')
+            self.assertNotEqual(checks['base_commit'], checks['candidate_commit'])
+        root = Path(report['artifact_root'])
+        self.assertEqual(json.loads((root / 'summary.json').read_text()), report)
+        with closing(sqlite3.connect((root / 'state/db/proctor.db').as_uri() + '?mode=ro', uri=True)) as conn:
+            self.assertEqual(conn.execute('select count(*) from jobs').fetchone()[0], 2)
+            self.assertEqual(conn.execute('pragma integrity_check').fetchone()[0], 'ok')
+
     def test_real_healthy_process_upgrade_repeat_and_reversal(self):
         tmp = self.enterContext(tempfile.TemporaryDirectory())
         result = subprocess.run(

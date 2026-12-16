@@ -3,10 +3,31 @@ import hashlib
 import json
 import subprocess
 import time
+from contextlib import contextmanager
 from pathlib import Path
 
 
-def run(root, env, current, candidate, etc, state, conn, old, new, project_update, *, kill_broker=False, healthy_inventory=False):
+def run(*args, **kwargs):
+    probe = _run(*args, **kwargs)
+    try:
+        next(probe)
+    except StopIteration as result:
+        return result.value
+    finally:
+        probe.close()
+    raise RuntimeError('unexpected checked probe yield')
+
+
+@contextmanager
+def checked_context(*args):
+    probe = _run(*args, healthy_inventory=True, checked_workflow=True)
+    try:
+        yield next(probe)
+    finally:
+        probe.close()
+
+
+def _run(root, env, current, candidate, etc, state, conn, old, new, project_update, *, kill_broker=False, healthy_inventory=False, checked_workflow=None):
     generations = []
     active = {}
     ledger = state / 'db/proctor.db'
@@ -56,9 +77,17 @@ def run(root, env, current, candidate, etc, state, conn, old, new, project_updat
         def idle(self):
             if len(active) != 2 or any(p.poll() is not None for p, _, _ in active.values()):
                 raise RuntimeError('private child exited before stop')
-            if any(conn.execute('SELECT 1 FROM ' + table + ' LIMIT 1').fetchone()
+            if checked_workflow is None and any(conn.execute('SELECT 1 FROM ' + table + ' LIMIT 1').fetchone()
                    for table in ('jobs', 'requests', 'outbox')):
                 raise RuntimeError('private fixture is not idle')
+            if checked_workflow is not None:
+                for query in ("SELECT 1 FROM jobs WHERE state != 'ready_for_review' LIMIT 1",
+                              "SELECT 1 FROM requests WHERE status NOT IN ('done','error') LIMIT 1",
+                              "SELECT 1 FROM outbox WHERE status NOT IN ('sent','skipped') LIMIT 1",
+                              "SELECT 1 FROM attempts WHERE ended_at IS NULL OR status IN ('running','lost') LIMIT 1",
+                              "SELECT 1 FROM tokens WHERE revoked != 1 LIMIT 1"):
+                    if conn.execute(query).fetchone():
+                        raise RuntimeError('private fixture is not idle')
         def stop(self):
             stop_children()
         def start(self):
@@ -67,7 +96,7 @@ def run(root, env, current, candidate, etc, state, conn, old, new, project_updat
                 admission_before.append(admission_status())
                 if admission_before[-1] != 75:
                     raise RuntimeError('admission opened before children started')
-            launch()
+            launch(fenced=True)
             cli_during_start = cli_status()
             if cli_during_start != 75:
                 raise RuntimeError('CLI fence absent at startup')
@@ -94,7 +123,7 @@ def run(root, env, current, candidate, etc, state, conn, old, new, project_updat
                 health_reason = 'ready'
             return health_reason == 'ready'
 
-    def launch():
+    def launch(fenced=False):
         if active:
             raise RuntimeError('duplicate private child start')
         records = {}
@@ -114,7 +143,7 @@ def run(root, env, current, candidate, etc, state, conn, old, new, project_updat
             record = {}
             records[role] = record
             active[role] = (proc, log, record)
-            if healthy_inventory and len(generations) > 1 and role == 'supervisor':
+            if healthy_inventory and fenced and role == 'supervisor':
                 partial_admissions.append(admission_status())
                 if partial_admissions[-1] != 75:
                     raise RuntimeError('admission opened before both children started')
@@ -136,7 +165,8 @@ def run(root, env, current, candidate, etc, state, conn, old, new, project_updat
             if (record['pid'] != active[role][0].pid or record['ledger'] != identity
                     or record['module'] != str(current / (role + '.py'))
                     or record['module_sha256'] != hashlib.sha256((current / (role + '.py')).read_bytes()).hexdigest()
-                    or record['commands_sha256'] != (new_commands if len(generations) == 2 else old_commands)):
+                    or record['commands_sha256'] != ((old_commands, new_commands, new_commands, old_commands)
+                        if checked_workflow is not None else (old_commands, new_commands, old_commands))[len(generations) - 1]):
                 raise RuntimeError('private child identity mismatch')
         records['supervisor']['startup_hold'] = 'startup hold:' in sup_log
         if healthy_inventory:
@@ -163,6 +193,28 @@ def run(root, env, current, candidate, etc, state, conn, old, new, project_updat
             raise RuntimeError('wrong source unexpectedly accepted')
         if len(generations) != 1:
             raise RuntimeError('early refusal started children')
+        if checked_workflow is not None:
+            if not healthy_inventory:
+                raise RuntimeError('checked workflow requires healthy inventory')
+            def handoff():
+                if not services.healthy():
+                    raise RuntimeError('unhealthy children at handoff')
+                records = generations[-1]
+                stop_children()
+                if active or set(records) != {'supervisor', 'broker'} or not all(
+                        child.get('exited') and isinstance(child.get('exit_code'), int)
+                        for child in records.values()):
+                    raise RuntimeError('private children not reaped at handoff')
+                if identity != [ledger.stat().st_dev, ledger.stat().st_ino]:
+                    raise RuntimeError('ledger changed at handoff')
+                return {'children': records, 'ledger': identity}
+            def recover():
+                launch()
+                if not services.healthy():
+                    raise RuntimeError('pre-reverse recovery not healthy')
+                return True
+            yield services, handoff, recover, generations, identity, old_commands, new_commands
+            return
         if healthy_inventory:
             before = project_update.contents(conn)
             schema_before = conn.execute('SELECT type,name,tbl_name,sql FROM sqlite_master ORDER BY type,name').fetchall()

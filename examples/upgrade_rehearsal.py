@@ -15,6 +15,7 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
+from contextlib import ExitStack
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -23,9 +24,14 @@ ROOT = Path(__file__).resolve().parents[1]
 
 def main():
     if sys.argv[1:] not in ([], ['--fail-candidate-check'], ['--real-startup-probe'],
-                            ['--real-startup-kill-broker'], ['--real-startup-healthy']):
-        raise SystemExit('usage: upgrade_rehearsal.py [--fail-candidate-check|--real-startup-probe|--real-startup-kill-broker|--real-startup-healthy]')
-    fail_candidate = sys.argv[1:] == ['--fail-candidate-check']
+                            ['--real-startup-kill-broker'], ['--real-startup-healthy'],
+                            ['--real-startup-checked'],
+                            ['--real-startup-checked', '--fail-candidate-check'],
+                            ['--real-startup-checked', '--notify-first']):
+        raise SystemExit('usage: upgrade_rehearsal.py [--fail-candidate-check|--real-startup-probe|--real-startup-kill-broker|--real-startup-healthy|--real-startup-checked]')
+    fail_candidate = '--fail-candidate-check' in sys.argv[1:]
+    notify_first = '--notify-first' in sys.argv[1:]
+    checked = sys.argv[1:2] == ['--real-startup-checked']
     real_probe = sys.argv[1:] in (['--real-startup-probe'], ['--real-startup-kill-broker'], ['--real-startup-healthy'])
     if os.geteuid() == 0:
         raise RuntimeError('run as an ordinary user')
@@ -91,6 +97,7 @@ def main():
     (state / 'run/supervisor.lock').touch()
     ledger = state / 'db/proctor.db'
     conn = sqlite3.connect(ledger, isolation_level=None)
+    probe_stack = ExitStack()
     try:
         if conn.execute('PRAGMA journal_mode=WAL').fetchone()[0] != 'wal':
             raise RuntimeError('WAL unavailable')
@@ -107,12 +114,28 @@ def main():
             (root / 'real-startup-probe.json').write_text(json.dumps(report, indent=2, sort_keys=True) + '\n')
             print(json.dumps(report, sort_keys=True))
             return
+        real_services = handoff = recover = generations = ledger_identity = None
+        handoffs = []
+        recovered = False
+        if checked:
+            from upgrade_probe import checked_context
+            (real_services, handoff, recover, generations, ledger_identity,
+             old_commands, new_commands) = probe_stack.enter_context(
+                checked_context(root, env, current, candidate, etc, state, conn, old, new, project_update))
         calls = []
         class SimulatedServices:
-            def idle(self): calls.append('idle')
-            def stop(self): calls.append('stop')
-            def start(self): calls.append('start')
-            def healthy(self): calls.append('healthy'); return True
+            def idle(self):
+                calls.append('idle')
+                if real_services: return real_services.idle()
+            def stop(self):
+                calls.append('stop')
+                if real_services: return real_services.stop()
+            def start(self):
+                calls.append('start')
+                if real_services: return real_services.start()
+            def healthy(self):
+                calls.append('healthy')
+                return real_services.healthy() if real_services else True
         services = SimulatedServices()
         backups = root / 'backups'
         def plan(package, digest):
@@ -122,6 +145,10 @@ def main():
         def cli(*args):
             return command('/usr/bin/python3', '-IB', str(current / 'cli.py'), *args)
         def submit(title):
+            if notify_first and title == 'offline first':
+                return json.loads(cli('--json', 'submit', 'example', 'offline fixture',
+                                      '-a', 'fixture only', '--title', title,
+                                      '--harness', 'mock', '--mock', 'good'))['id']
             return json.loads(cli('--json', 'orch', 'submit', 'example', '--title', title,
                                   '--goal', 'offline fixture', '-a', 'fixture only',
                                   '--harness', 'mock', '--mock', 'good'))['id']
@@ -138,6 +165,8 @@ def main():
             raise RuntimeError('repeat activation was not a no-op')
         if json.loads(cli('--json', 'version'))['release_sha256'] != new:
             raise RuntimeError('CLI did not report target release')
+        if checked:
+            handoffs.append(handoff())
         first = submit('offline first')
         busy = plan(Path(forward['previous']), old)
         (root / 'busy-preflight.json').write_text(json.dumps(busy, indent=2, sort_keys=True))
@@ -175,8 +204,11 @@ def main():
         (root / 'first-history-before-reverse.json').write_text(json.dumps(history_before, indent=2))
         reverse_plan = plan(Path(forward['previous']), old)
         (root / 'reverse-preflight.json').write_text(json.dumps(reverse_plan, indent=2, sort_keys=True))
+        outbox_hold = {'pending': conn.execute("SELECT count(*) FROM outbox WHERE status NOT IN ('sent','skipped')").fetchone()[0],
+                       'transport': 'notifications held by offline probe' if checked else 'bounded job pass'}
+        (root / 'outbox-hold.json').write_text(json.dumps(outbox_hold, indent=2, sort_keys=True))
         if reverse_plan['status'] != 'compatible':
-            raise RuntimeError('reverse refused: ' + reverse_plan['status'])
+            raise RuntimeError('reverse refused: ' + reverse_plan['status'] + ' ' + repr(reverse_plan['busy']))
         # Keep the real updater and its estimates; change only the available-byte
         # observation for this private fixture while exercising both entry points.
         previous = Path(forward['previous'])
@@ -223,6 +255,8 @@ def main():
                  'activation_error': activation_error, 'unchanged': before_space == after_space,
                  'before': before_space, 'after': after_space}
         (root / 'low-space-reversal.json').write_text(json.dumps(space, indent=2, sort_keys=True))
+        if checked:
+            recovered = recover()
         reverse = activate(Path(forward['previous']), new, old)
         retained = planner.read_bytes() == planner_before
         if reverse['status'] != 'updated' or not retained or release_id(current) != old:
@@ -234,6 +268,8 @@ def main():
         history_retained = history_before == history_after
         if not history_retained:
             raise RuntimeError('first job history changed during reversal')
+        if checked:
+            handoffs.append(handoff())
         second = submit('offline after reversal')
         second_checks = json.loads(command('/usr/bin/python3', '-IB',
                                              str(ROOT / 'examples/upgrade_checked_baseline.py'),
@@ -263,10 +299,19 @@ def main():
                   'low_space_reversal': space,
                   'repeat': repeat['status'], 'cap_refused': True, 'service_hooks': 'simulated',
                   'job_execution': 'local simulated transport and trusted fixture worker', 'service_calls': calls}
+        if checked:
+            probe_stack.close()
+            report.update(handoffs=handoffs, ledger=ledger_identity, generations=generations,
+                          pre_reverse_recovery_healthy=recovered, service_hooks='private processes',
+                          outbox_hold=outbox_hold, probe_cleanup_complete=True,
+                          old_commands_sha256=old_commands, new_commands_sha256=new_commands)
         (root / 'summary.json').write_text(json.dumps(report, indent=2, sort_keys=True) + '\n')
         print(json.dumps(report, sort_keys=True))
     finally:
-        conn.close()
+        try:
+            probe_stack.close()
+        finally:
+            conn.close()
 
 
 if __name__ == '__main__':

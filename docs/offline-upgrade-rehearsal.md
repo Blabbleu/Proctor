@@ -110,6 +110,26 @@ qualification. The default checked-job rehearsal uses simulated service hooks;
 its locally executed jobs are a distinct proof. The two failure probes above
 remain fenced holds rather than successful upgrades.
 
+## Checked private-process exchange
+
+`--real-startup-checked` combines the healthy private-process exchange with
+both CLI-admitted, registered-check jobs on the same private WAL ledger. After
+each activation it explicitly stops and reaps both probe children before the
+fixed local job transport takes ownership. Before actual reversal it starts a
+fresh probe generation, waits for recovery and verifies health again. The usual
+busy refusal, idempotent activation, planner decision, low-space refusal, release
+identities, history comparison and daily cap remain in force. The JSON report
+includes child handoffs, ledger identity and pre-reversal recovery; the retained
+`outbox-hold.json` records the pending count. The normal orchestrator submissions
+are quiet. Probe notifications are held, not sent.
+
+For negative controls append `--fail-candidate-check` or `--notify-first` to
+`--real-startup-checked`. The latter submits the first job through the ordinary
+notification-enabled CLI; a genuine pending outbox row makes reversal busy and
+is retained, not cleared or fabricated. Both negative controls exit without a
+success summary. This is an offline trusted fixture with substituted inventory
+and local worker transport, not a service, Docker or production qualification.
+
 Run the focused regression with `python3 -B -m unittest discover -s tests -p
 test_upgrade_rehearsal.py -v` under the same private environment. Regression
 tests inspect their artifacts and then remove their temporary directories;
