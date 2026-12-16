@@ -35,6 +35,10 @@ def _run(root, env, current, candidate, etc, state, conn, old, new, project_upda
     backup = root / 'backups'
     old_commands = hashlib.sha256((current / 'commands.py').read_bytes()).hexdigest()
     new_commands = hashlib.sha256((candidate / 'commands.py').read_bytes()).hexdigest()
+    def manifest(package):
+        return {p.name: hashlib.sha256(p.read_bytes()).hexdigest() for p in sorted(package.glob('*.py'))}
+    old_manifest, new_manifest = manifest(current), manifest(candidate)
+    fence_sha256 = hashlib.sha256(project_update.STUB).hexdigest()
     probe = Path(__file__).with_name('upgrade_service_probe.py')
     cli_during_start = None
     cli_starts, admission_starts, fence_starts, partial_admissions, admission_before = [], [], [], [], []
@@ -162,6 +166,15 @@ def _run(root, env, current, candidate, etc, state, conn, old, new, project_upda
             raise RuntimeError('private startup timeout')
         for role, record in records.items():
             record.update(json.loads((root / ('probe-%d-%s.json' % (len(generations), role))).read_text()))
+            expected_release = ((old, new, new, old) if checked_workflow is not None
+                                else (old, new, old))[len(generations) - 1]
+            expected_manifest = dict(old_manifest if expected_release == old else new_manifest)
+            if fenced:
+                expected_manifest['cli.py'] = fence_sha256
+            if record['package_files_sha256'] != expected_manifest:
+                raise RuntimeError('private child package identity mismatch')
+            record['package_identity'] = expected_release
+            record['cli_fenced'] = fenced
             if (record['pid'] != active[role][0].pid or record['ledger'] != identity
                     or record['module'] != str(current / (role + '.py'))
                     or record['module_sha256'] != hashlib.sha256((current / (role + '.py')).read_bytes()).hexdigest()

@@ -46,6 +46,7 @@ for name, event in (('socket', 'socket.__new__'), ('subprocess', 'subprocess.Pop
 sys.path.insert(0, str(root / 'live'))
 import proctor
 from proctor import broker, commands, db, supervisor
+from proctor.release import release_id
 if set(proctor.__path__) != {str(root / 'live/proctor')}:
     raise SystemExit('package mismatch: ' + repr(list(proctor.__path__)))
 if any(Path(m.__file__) != root / 'live/proctor' / (m.__name__.split('.')[-1] + '.py')
@@ -67,6 +68,9 @@ def observed_connect(*args, **kwargs):
     marker.write_text(json.dumps({'pid': os.getpid(), 'module': module.__file__,
                                   'module_sha256': hashlib.sha256(Path(module.__file__).read_bytes()).hexdigest(),
                                   'commands_sha256': hashlib.sha256(Path(commands.__file__).read_bytes()).hexdigest(),
+                                  'release_sha256': release_id(root / 'live/proctor'),
+                                  'package_files_sha256': {p.name: hashlib.sha256(p.read_bytes()).hexdigest()
+                                                           for p in sorted((root / 'live/proctor').glob('*.py'))},
                                   'transport_blocked': transport_blocked,
                                   'ledger': [st.st_dev, st.st_ino]}))
     return conn

@@ -107,9 +107,13 @@ runpy.run_path(script, run_name="__main__")
         old_hash = report['old_commands_sha256']
         new_hash = report['new_commands_sha256']
         self.assertNotEqual(old_hash, new_hash)
-        for generation, expected in zip(report['generations'], (old_hash, new_hash, new_hash, old_hash)):
+        for generation, expected, expected_release in zip(
+                report['generations'], (old_hash, new_hash, new_hash, old_hash),
+                (report['old_release'], report['new_release'], report['new_release'], report['old_release'])):
             self.assertEqual(set(generation), {'supervisor', 'broker'})
             for child in generation.values():
+                self.assertEqual(child['package_identity'], expected_release)
+                self.assertEqual(child['cli_fenced'], generation in report['generations'][1:2] + report['generations'][3:4])
                 self.assertEqual(child['commands_sha256'], expected)
                 self.assertEqual(child['ledger'], report['ledger'])
                 self.assertTrue(child['exited'])
@@ -126,6 +130,7 @@ runpy.run_path(script, run_name="__main__")
         self.assertEqual(json.loads((root / 'summary.json').read_text()), report)
         with closing(sqlite3.connect((root / 'state/db/proctor.db').as_uri() + '?mode=ro', uri=True)) as conn:
             self.assertEqual(conn.execute('select count(*) from jobs').fetchone()[0], 2)
+            self.assertEqual(conn.execute("select count(*) from events where kind='error'").fetchone()[0], 0)
             self.assertEqual(conn.execute('pragma integrity_check').fetchone()[0], 'ok')
 
     def test_real_healthy_process_upgrade_repeat_and_reversal(self):

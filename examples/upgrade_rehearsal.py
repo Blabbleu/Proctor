@@ -20,6 +20,62 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
+HISTORICAL_PAIR = (
+    ('5bea3e6c0871b740e661fa4d2b072979a23b2930', '2fc73f69e3e27e61aa5df572263d0535a6ab6702'),
+    ('8c9ac9e50f63aa61b7e627f811cd4327b599cb87', '3d68b5cbac390d8393225fcea8868f67c4228391'),
+)
+HISTORICAL_RELEASES = (
+    '87d881c322b137711f3b5cf112f9ac6dcfc44503b2b5c25fa428f37777899b1c',
+    '4e6f796456ea80f97f2ffd81ac60dab627b47d77ff77627a826c270fbc170390',
+)
+
+
+def verify_attempt_releases(conn, job, expected):
+    attempts = [row[0] for row in conn.execute(
+        'SELECT id FROM attempts WHERE job_id=? ORDER BY id', (job,))]
+    events = []
+    try:
+        for (data,) in conn.execute("SELECT data FROM events WHERE job_id=? AND kind='runtime'", (job,)):
+            item = json.loads(data)
+            events.append((item['attempt'], item['release_sha256']))
+    except (ValueError, TypeError, KeyError):
+        raise RuntimeError('attempt release evidence malformed') from None
+    if not attempts or len(events) != len(attempts) or sorted(events) != sorted((a, expected) for a in attempts):
+        raise RuntimeError('attempt release evidence mismatch')
+    return attempts
+
+
+def load_historical_pair(repo, old_dir, new_dir):
+    """Read only regular, flat blobs from the two fixed local Git trees."""
+    def git(*args):
+        result = subprocess.run(['git', '-C', str(repo), *args], stdin=subprocess.DEVNULL,
+                                capture_output=True, timeout=60,
+                                env=dict(os.environ, GIT_NO_LAZY_FETCH='1', GIT_TERMINAL_PROMPT='0'))
+        if result.returncode:
+            raise RuntimeError('historical Git objects missing or unavailable')
+        return result.stdout
+
+    packages = []
+    for commit, tree in HISTORICAL_PAIR:
+        entry = git('ls-tree', commit, '--', 'proctor').decode('ascii').strip()
+        if entry != '040000 tree ' + tree + '\tproctor':
+            raise RuntimeError('historical commit tree mismatch')
+        blobs = []
+        for entry in git('ls-tree', '-z', tree).split(b'\0'):
+            if not entry:
+                continue
+            meta, name = entry.split(b'\t', 1)
+            mode, kind, oid = meta.split(b' ')
+            if mode != b'100644' or kind != b'blob' or not name.endswith(b'.py') or b'/' in name:
+                raise RuntimeError('historical package contains non-regular or unexpected entry')
+            blobs.append((name.decode('ascii'), git('cat-file', 'blob', oid.decode('ascii'))))
+        if not blobs:
+            raise RuntimeError('historical package is empty')
+        packages.append(blobs)
+    for destination, blobs in zip((old_dir, new_dir), packages):
+        destination.mkdir()
+        for name, data in blobs:
+            (destination / name).write_bytes(data)
 
 
 def main():
@@ -27,11 +83,15 @@ def main():
                             ['--real-startup-kill-broker'], ['--real-startup-healthy'],
                             ['--real-startup-checked'],
                             ['--real-startup-checked', '--fail-candidate-check'],
-                            ['--real-startup-checked', '--notify-first']):
+                            ['--real-startup-checked', '--notify-first'],
+                            ['--real-startup-checked', '--historical-pair'],
+                            ['--real-startup-checked', '--historical-pair', '--fail-candidate-check'],
+                            ['--real-startup-checked', '--historical-pair', '--notify-first']):
         raise SystemExit('usage: upgrade_rehearsal.py [--fail-candidate-check|--real-startup-probe|--real-startup-kill-broker|--real-startup-healthy|--real-startup-checked]')
     fail_candidate = '--fail-candidate-check' in sys.argv[1:]
     notify_first = '--notify-first' in sys.argv[1:]
     checked = sys.argv[1:2] == ['--real-startup-checked']
+    historical = '--historical-pair' in sys.argv[1:]
     real_probe = sys.argv[1:] in (['--real-startup-probe'], ['--real-startup-kill-broker'], ['--real-startup-healthy'])
     if os.geteuid() == 0:
         raise RuntimeError('run as an ordinary user')
@@ -65,12 +125,16 @@ def main():
         return p.stdout
 
     current, candidate = root / 'live/proctor', root / 'release/proctor'
-    shutil.copytree(ROOT / 'proctor', current, ignore=shutil.ignore_patterns('__pycache__'))
-    shutil.copytree(ROOT / 'proctor', candidate, ignore=shutil.ignore_patterns('__pycache__'))
+    if historical:
+        load_historical_pair(ROOT, current, candidate)
+    else:
+        shutil.copytree(ROOT / 'proctor', current, ignore=shutil.ignore_patterns('__pycache__'))
+        shutil.copytree(ROOT / 'proctor', candidate, ignore=shutil.ignore_patterns('__pycache__'))
     shutil.copytree(ROOT / 'runner', root / 'live/runner', ignore=shutil.ignore_patterns('__pycache__'))
     shutil.copytree(ROOT / 'images/base', root / 'live/images/base')
-    with (current / 'commands.py').open('ab') as f:
-        f.write(b'\n# synthetic earlier release for offline rehearsal\n')
+    if not historical:
+        with (current / 'commands.py').open('ab') as f:
+            f.write(b'\n# synthetic earlier release for offline rehearsal\n')
     shutil.copytree(ROOT / 'config', etc)
     project = etc / 'projects/example/project.toml'
     text = project.read_text().replace('/srv/projects/example', str(root / 'source'))
@@ -104,6 +168,8 @@ def main():
         db.init(conn)
         identity = (ledger.stat().st_dev, ledger.stat().st_ino)
         old, new = release_id(current), release_id(candidate)
+        if historical and (old, new) != HISTORICAL_RELEASES:
+            raise RuntimeError('historical package release identity mismatch')
         if old == new:
             raise RuntimeError('release identities must differ')
         if real_probe:
@@ -186,6 +252,7 @@ def main():
         first_checks = json.loads(command('/usr/bin/python3', '-IB',
                                             str(ROOT / 'examples/upgrade_checked_baseline.py'),
                                             str(root), str(root / 'live'), first, str(ROOT / 'examples')))
+        first_attempts = verify_attempt_releases(conn, first, new) if historical else []
         cli('--json', 'orch', 'reject', first, '--reason', 'offline fixture review')
         planner = state / 'orch/example/state.json'
         planner_before = planner.read_bytes()
@@ -274,6 +341,7 @@ def main():
         second_checks = json.loads(command('/usr/bin/python3', '-IB',
                                              str(ROOT / 'examples/upgrade_checked_baseline.py'),
                                              str(root), str(root / 'live'), second, str(ROOT / 'examples')))
+        second_attempts = verify_attempt_releases(conn, second, old) if historical else []
         row = conn.execute('SELECT state FROM jobs WHERE id=?', (second,)).fetchone()
         same = identity == (ledger.stat().st_dev, ledger.stat().st_ino)
         if not same or not row or row[0] != 'ready_for_review' or first == second:
@@ -299,6 +367,12 @@ def main():
                   'low_space_reversal': space,
                   'repeat': repeat['status'], 'cap_refused': True, 'service_hooks': 'simulated',
                   'job_execution': 'local simulated transport and trusted fixture worker', 'service_calls': calls}
+        if historical:
+            report['package_provenance'] = [
+                {'commit': commit, 'proctor_tree': tree, 'release_sha256': digest}
+                for (commit, tree), digest in zip(HISTORICAL_PAIR, HISTORICAL_RELEASES)]
+            report['attempt_releases'] = {first: {'release_sha256': new, 'attempts': first_attempts},
+                                          second: {'release_sha256': old, 'attempts': second_attempts}}
         if checked:
             probe_stack.close()
             report.update(handoffs=handoffs, ledger=ledger_identity, generations=generations,

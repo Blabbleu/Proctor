@@ -110,6 +110,38 @@ qualification. The default checked-job rehearsal uses simulated service hooks;
 its locally executed jobs are a distinct proof. The two failure probes above
 remain fenced holds rather than successful upgrades.
 
+## Historical checked pair (full local history only)
+
+From any working directory, run the checked-out script as an ordinary user in a
+private environment with an owner-only HOME, TMPDIR, PROCTOR_ETC and
+PROCTOR_STATE, for example:
+
+```sh
+/usr/bin/python3 -B /path/to/checkout/examples/upgrade_rehearsal.py --real-startup-checked --historical-pair
+```
+
+This opt-in mode reads regular Python blobs from the fixed local Git objects for
+merged commits `5bea3e6c0871b740e661fa4d2b072979a23b2930` (#44) and
+`8c9ac9e50f63aa61b7e627f811cd4327b599cb87` (#48), checking their respective
+`proctor` trees and full release identities. It does not fetch or accept refs;
+missing history fails closed. Normal shallow CI uses the synthetic mode and
+`test_upgrade_historical.py`'s deterministic missing-history controls. The
+historical run requires both complete commits, trees and blobs locally.
+
+The summary records commit/tree/release provenance and validates a release event
+for every attempt in both jobs. The two historical `commands.py` files are
+identical, so they do not distinguish releases: private child probes compare
+all package file hashes. During fenced startup the CLI is the updater's
+maintenance stub; the reported raw release hash includes that stub, while the
+`package_identity` field is the identity of the verified target with the stub
+explicitly accounted for. The controller, runner, configuration and probe code
+come from the current checkout, not either historical commit. Cleanup of the
+private same-user fixture work/home directories is substituted locally; it does
+not test privileged container cleanup. This remains a transport-substituted
+offline rehearsal, not installed-service or production qualification. The
+`--fail-candidate-check` and `--notify-first` controls may follow
+`--historical-pair`.
+
 ## Checked private-process exchange
 
 `--real-startup-checked` combines the healthy private-process exchange with
