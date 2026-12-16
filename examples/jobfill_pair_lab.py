@@ -160,7 +160,8 @@ def release_jobfill_pair(conn, gate, adapter, ids, roles, workers, attempts, mar
     return _release_jobfill_pair(gate, ids, roles, workers, attempts, markers, controls, launched_ns, observed, validate)
 
 
-def release_jobfill_pair_docker(conn, gate, docker, ids, roles, workers, attempts, markers, controls, launched_ns, observed):
+def release_jobfill_pair_docker(conn, gate, docker, ids, roles, workers, attempts, markers, controls, launched_ns, observed,
+                                *, before_publication=lambda: None):
     """Release a trusted disposable lab pair using the supervisor Docker callable.
 
     Workers are full immutable IDs captured by the trusted caller, not container
@@ -271,9 +272,156 @@ def release_jobfill_pair_docker(conn, gate, docker, ids, roles, workers, attempt
             current, info = read_ready(marker)
             require(current == initial and launched_ns <= info.st_mtime_ns <= time.time_ns(),
                     'ready changed before publication')
+        before_publication()
 
     return _release_jobfill_pair(gate, ids, roles, workers, attempts, markers, controls, launched_ns, observed,
                                  validate, release_mode=0o640, before_publish=before_publish)
+
+
+def _preflight_jobfill_baseline(gate, row):
+    """Read-only conservative preview; the real collector still runs in tick."""
+    from proctor import check_evidence
+    from proctor.lab_supervisor import read_regular_bytes
+
+    project = gate.project_loader(row['project'])
+    out = gate.jdir(row['id']) / 'out/baseline'
+    report = check_evidence.parse(read_regular_bytes(out / 'checks.json', 2_000_000))
+    names = check_evidence.validate(report, {'prepare': project['prepare'], 'checks': project['checks']},
+                                    project, row['base_commit'])
+    require(all(item['status'] == 'pass' and item['exit'] == 0 for item in report['checks']),
+            'baseline check did not pass')
+    require(not gate.conn.execute("SELECT 1 FROM checks WHERE job_id=? AND stage='baseline' LIMIT 1",
+                                  (row['id'],)).fetchone(), 'baseline already collected')
+    for index in range(len(project['prepare'])):
+        read_regular_bytes(out / 'logs' / f'prepare-{index}.log', 1_000_000, tail=True)
+    for name in names:
+        read_regular_bytes(out / 'logs' / (name + '.log'), 1_000_000, tail=True)
+        require(not os.path.lexists(gate.jdir(row['id']) / 'artifacts/checks/baseline' / (name + '.log')),
+                'baseline artifact already exists')
+
+
+def tick_jobfill_pair_docker(gate, *, wait_seconds=15):
+    """Advance one pinned disposable pair from exited baselines to its barrier.
+
+    The trusted caller owns the ledger, paths and Docker daemon exclusively.
+    This is deliberately not exposed by the local lab CLI.
+    """
+    import math
+    from proctor import db, supervisor, workflow
+    from proctor.pair_proof import PairProof
+    from proctor.running_pair import RunningPairSupervisor
+
+    require(type(gate) is RunningPairSupervisor and gate.startup_ready is True
+            and gate.mock_skill_worker is True and gate.jobfill_release_dirs is not None
+            and type(gate.verify_pair) is PairProof, 'unbound fixture supervisor')
+    require(type(wait_seconds) in (int, float) and math.isfinite(wait_seconds)
+            and 0 < wait_seconds <= 60, 'invalid barrier timeout')
+    deadline = time.monotonic() + wait_seconds
+    conn, proof, ids = gate.conn, gate.verify_pair, tuple(gate.pair)
+    record = gate._record()
+    require(record is not None and gate._same_run(record, proof), 'pair binding changed')
+    requests = json.loads(record[1])
+    require(isinstance(requests, list) and len(requests) == 2 and len(set(requests)) == 2,
+            'pair requests unavailable')
+    digest = workflow.definition_hash(proof.definition)
+    nodes = {workflow.node_key(digest, node['id']): node for node in proof.roots}
+    rows = [db.job(conn, jid) for jid in ids]
+    require(all(row is not None for row in rows) and {r['idem_key'] for r in rows} == set(nodes),
+            'pair role binding changed')
+    roles = {row['id']: nodes[row['idem_key']]['role'] for row in rows}
+    require(set(roles.values()) == {'title', 'company'}, 'invalid fixture roles')
+    docker = supervisor.docker
+    info = docker('info', '--format', '{{.ID}}', timeout=10)
+    daemon = info.stdout.strip() if info.returncode == 0 else ''
+    require(isinstance(daemon, str) and re.fullmatch('[A-Za-z0-9_:-]{1,128}', daemon),
+            'docker daemon unavailable')
+    baseline_evidence = []
+    with PairProof.locked(proof):
+        require(gate._same_run(record, proof) and gate._verified_rows(proof, requests), 'pair proof changed')
+        for row, rid in zip(rows, requests):
+            require(row['state'] == 'preparing' and row['step'] == 'baseline'
+                    and row['harness'] == 'mock' and not row['cancel_requested']
+                    and conn.execute('SELECT 1 FROM running_pair_consumed WHERE job=? AND request=?',
+                                     (row['id'], rid)).fetchone(), 'pair not at completed baselines')
+            attempt = conn.execute('SELECT id,job_id,status,container,seq FROM attempts WHERE id=?',
+                                   (row['current_attempt'],)).fetchone()
+            claim = conn.execute('SELECT container_id,retiring,daemon_id FROM detached_launches WHERE attempt_id=?',
+                                 (row['current_attempt'],)).fetchone()
+            require(attempt is not None and claim is not None and attempt['job_id'] == row['id']
+                    and attempt['status'] == 'running' and attempt['container'] == row['phase_container']
+                    and type(attempt['seq']) is int and attempt['seq'] > 0
+                    and attempt['container'] == f"proctor-{row['id']}-{attempt['seq']}-baseline"
+                    and isinstance(claim[0], str) and re.fullmatch('[0-9a-f]{64}', claim[0])
+                    and claim[1:] == (0, daemon), 'baseline identity unavailable')
+            seen = docker('inspect', '--type', 'container', '--format',
+                          '{{.Id}}\t{{.Name}}\t{{json .State}}\t{{json .Config.Labels}}', claim[0], timeout=5)
+            require(seen.returncode == 0, 'baseline inspection unavailable')
+            try:
+                cid, name, state_raw, labels_raw = seen.stdout.strip().split('\t')
+                state, labels = json.loads(state_raw), json.loads(labels_raw)
+                valid = (cid == claim[0] and name == '/' + attempt['container']
+                         and state['Status'] == 'exited' and state['Running'] is False
+                         and state['ExitCode'] == 0 and state['Paused'] is False
+                         and state['Restarting'] is False and state['Dead'] is False
+                         and labels['proctor.job'] == row['id'] and labels['proctor.attempt'] == attempt['id']
+                         and labels['proctor.phase'] == 'baseline')
+            except (ValueError, TypeError, KeyError, AttributeError):
+                valid = False
+            require(valid, 'baseline completion unverified')
+            baseline_evidence.append((row['current_attempt'], tuple(attempt), tuple(claim)))
+        info = docker('info', '--format', '{{.ID}}', timeout=10)
+        require(info.returncode == 0 and info.stdout.strip() == daemon, 'baseline daemon changed')
+        for aid, attempt, claim in baseline_evidence:
+            current_attempt = conn.execute('SELECT id,job_id,status,container,seq FROM attempts WHERE id=?', (aid,)).fetchone()
+            current_claim = conn.execute('SELECT container_id,retiring,daemon_id FROM detached_launches WHERE attempt_id=?', (aid,)).fetchone()
+            require(current_attempt is not None and tuple(current_attempt) == attempt
+                    and current_claim is not None and tuple(current_claim) == claim, 'baseline claim changed')
+    for row in rows:
+        _preflight_jobfill_baseline(gate, row)
+    # Never call tick for an expired or changed pair. Its normal implementation
+    # remains responsible for checks, accounting and actual worker launches.
+    require(time.monotonic() < deadline and gate._record() == record
+            and all(db.job(conn, row['id']) is not None and dict(db.job(conn, row['id'])) == dict(row)
+                    for row in rows), 'baseline state changed or timeout')
+    launched_ns = time.time_ns()
+    gate.tick()
+    require(time.monotonic() < deadline, 'barrier timeout')
+    rows = [db.job(conn, jid) for jid in ids]
+    require(all(row is not None and row['state'] == 'implementing' and row['step'] == 'worker'
+                and row['harness'] == 'mock' and not row['cancel_requested'] for row in rows),
+            'worker transition incomplete')
+    attempts = [row['current_attempt'] for row in rows]
+    workers = []
+    for row in rows:
+        claim = conn.execute('SELECT container_id,retiring,daemon_id FROM detached_launches WHERE attempt_id=?',
+                             (row['current_attempt'],)).fetchone()
+        require(claim is not None and isinstance(claim[0], str) and re.fullmatch('[0-9a-f]{64}', claim[0])
+                and claim[1:] == (0, daemon), 'worker claim unavailable')
+        workers.append(claim[0])
+    markers = [gate.jdir(jid) / 'out/worker-r0' / ('fixture-' + aid) / 'ready'
+               for jid, aid in zip(ids, attempts)]
+    controls = dict(gate.jobfill_release_dirs)
+    snapshots = [dict(row) for row in rows]
+    observed = [None, None]
+    def check_state():
+        require(time.monotonic() < deadline, 'barrier timeout')
+        require(gate._record() == record and all(db.job(conn, jid) is not None
+                and dict(db.job(conn, jid)) == snapshot and not snapshot['cancel_requested']
+                for jid, snapshot in zip(ids, snapshots)), 'worker job state changed')
+    while any(item is None for item in observed):
+        check_state()
+        for i, marker in enumerate(markers):
+            if observed[i] is None:
+                try:
+                    observed[i] = read_ready(marker)[0]
+                except FileNotFoundError:
+                    pass
+        if any(item is None for item in observed):
+            time.sleep(min(.02, max(0, deadline - time.monotonic())))
+    with PairProof.locked(proof):
+        require(gate._same_run(record, proof) and gate._verified_rows(proof, requests), 'pair proof changed')
+        return release_jobfill_pair_docker(conn, gate, docker, ids, roles, workers, attempts, markers,
+                                           controls, launched_ns, observed, before_publication=check_state)
 
 
 def run(root, fail_joined=False, *, fault=False, jobfill=False, _test_available_bytes=None):

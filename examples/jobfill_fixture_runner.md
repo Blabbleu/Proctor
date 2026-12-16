@@ -57,12 +57,24 @@ directory within that bound run is not supported. Do not remove the release
 or change the binding to force a retry. No Docker launch or runner-UID access
 has been verified for this seam.
 
-For a separately controlled disposable Docker lab, Python callers can invoke
+For a separately controlled disposable Docker lab, a trusted Python caller may
+invoke `tick_jobfill_pair_docker(gate, wait_seconds=15)` at the two completed
+baseline containers. The gate must be an actual reconciled
+`RunningPairSupervisor` with the pinned mock skill and JobFill directory binding;
+this is not a CLI switch. It derives job roles from workflow node keys and obtains
+attempts, full container IDs, marker paths and controls from the bound pair and
+ledger. It checks both exited baseline claims, daemon identity, and a read-only
+preview of both baseline reports before calling the actual `tick`. Tick retains
+its normal admission, report collection and launch gates. The controller pins
+each ready record as soon as it is observed, then invokes the release barrier;
+its final prepublication check refuses expired waits, cancellation or any job-row
+drift. A refusal does not invent a completion or retry a launch.
+
 `release_jobfill_pair_docker(conn, gate, docker, ids, roles, workers, attempts,
-markers, controls, launched_ns, observed)` from `jobfill_pair_lab`. Supply the
+markers, controls, launched_ns, observed)` is the lower-level barrier. Supply the
 supervisor's `docker` callable; `workers` are the two full IDs committed in
-`detached_launches`, and `observed` is the pair of ready records captured when
-both workers first became ready (`read_ready(path)[0]`). The callable rereads
+`detached_launches`, and `observed` is the pair of ready records individually
+captured on first observation (`read_ready(path)[0]`). The callable rereads
 ledger claims and inspects the exact IDs twice, checks mount and ready bindings,
 and only then publishes. The injected Docker callable checks the daemon ID
 before and after inspections against both stored launch claims; unavailable or
@@ -75,6 +87,21 @@ local releases stay `0600`. The callable refuses mismatched directory metadata
 and never changes directory permissions. Two filesystem links are not
 an atomic transaction: a collision during publication can leave one slot set.
 The CLI remains local-only; this interface is not a production dispatcher.
+The read-only report preview is an additional conservative gate, not an atomic
+transaction with tick or a replacement for its collector. Tick processes the
+siblings sequentially: a new fault after preflight can leave one worker launched
+and the other held. The controller neither releases that worker nor repairs,
+relaunches or cancels it; the trusted operator must reconcile the disposable
+lab. Its deadline prevents a late release, but is not a hard wall-clock bound on
+an in-progress tick or Docker call. The control assumes exclusive trusted access;
+it does not make a concurrent writer, same-UID adversary, path swap, host crash,
+or two release links atomic. The caller must arrange shutdown/cleanup on a hold.
+
+The transition tests use a scripted Docker transport and local fixture children,
+with synthetic available capacity inside the test only. They do not establish
+real Docker daemon behavior, mount/namespace/kernel enforcement, distinct-UID
+readability, installed service behavior, recovery after a crash, or end-to-end
+Docker completion and join. No real Docker is invoked by the offline suite.
 
 After the outer public wrapper succeeds, runner `bash .../mock.sh >
 /job/out/worker.jsonl 2> /job/out/worker.stderr` invokes the launcher and

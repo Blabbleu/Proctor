@@ -175,6 +175,149 @@ class DockerPairReleaseTests(unittest.TestCase):
                 self.assertTrue(all(not (controls[jid] / 'release.tmp').exists() for jid in ids))
 
 
+class DockerTransitionTests(unittest.TestCase):
+    def test_real_tick_launches_and_releases_scripted_docker_pair(self):
+        for mode in ('ok', 'early-cancel', 'missing-baseline-claim', 'daemon-unavailable',
+                     'late-baseline-claim', 'bad-baseline-report', 'early-daemon-drift', 'late-cancel', 'late-state',
+                     'missing-worker-claim', 'expired', 'first-ready-changed'):
+            with self.subTest(mode=mode):
+                self.exercise_transition(mode)
+
+    def exercise_transition(self, mode):
+        script = r'''
+import json, sys, tempfile
+from pathlib import Path
+from unittest import mock
+sys.path.insert(0, sys.argv[1])
+import jobfill_pair_lab as lab
+mode = sys.argv[2]
+
+class Complete(Exception): pass
+class Scripted(lab.LocalTransport):
+    def __init__(self, *args, **kwargs):
+        from proctor import db
+        from proctor.running_pair import RunningPairSupervisor
+        original_init = RunningPairSupervisor.__init__
+        def init(obj, *a, **kw):
+            for path in (kw.get('jobfill_release_dirs') or {}).values(): Path(path).chmod(0o750)
+            original_init(obj, *a, **kw)
+        # The supervisor already exists only after this transport is constructed.
+        RunningPairSupervisor.__init__ = init
+        original_tick = RunningPairSupervisor.tick
+        active = False
+        def tick(obj):
+            nonlocal active
+            rows = [db.job(obj.conn, jid) for jid in obj.pair]
+            if not active and all(r['step'] == 'baseline' and r['phase_container'] for r in rows):
+                active = True
+                controls = [Path(obj.jobfill_release_dirs[jid]) for jid in obj.pair]
+                starts_before = len(self.starts)
+                if mode == 'early-cancel':
+                    obj.conn.execute('UPDATE jobs SET cancel_requested=1 WHERE id=?', (obj.pair[0],))
+                if mode == 'missing-baseline-claim':
+                    obj.conn.execute('DELETE FROM detached_launches WHERE attempt_id=?', (rows[0]['current_attempt'],))
+                if mode == 'bad-baseline-report':
+                    (obj.jdir(obj.pair[1])/'out/baseline/checks.json').write_text('{}')
+                self.gate = obj
+                if mode == 'first-ready-changed':
+                    original_read = lab.read_ready
+                    first = [None]
+                    def read(path):
+                        if obj.pair[1] in str(path) and first[0] is None:
+                            raise FileNotFoundError(str(path))
+                        if obj.pair[1] in str(path) and first[0] is not None:
+                            first_path = first[0]
+                            data = json.loads(first_path.read_text())
+                            data['nonce'] = 'a' * 64 if data['nonce'] != 'a' * 64 else 'b' * 64
+                            first_path.write_text(json.dumps(data))
+                            first[0] = None  # do this once
+                            lab.read_ready = original_read
+                        value = original_read(path)
+                        if obj.pair[0] in str(path) and first[0] is None:
+                            first[0] = path
+                        return value
+                    lab.read_ready = read
+                try:
+                    value = lab.tick_jobfill_pair_docker(obj, wait_seconds=1 if mode == 'expired' else 15)
+                except (RuntimeError, ValueError, OSError) as exc:
+                    assert mode != 'ok', repr(exc)
+                    assert all(not (p/'release').exists() for p in controls), mode
+                    assert all(not (p/'release.tmp').exists() for p in controls), mode
+                    if mode in ('early-cancel', 'missing-baseline-claim', 'daemon-unavailable',
+                                'late-baseline-claim', 'bad-baseline-report', 'early-daemon-drift'):
+                        assert len(self.starts) == starts_before, mode
+                    expected = {'early-cancel':'pair not at completed baselines',
+                                'missing-baseline-claim':'baseline identity unavailable',
+                                'daemon-unavailable':'docker daemon unavailable',
+                                'late-baseline-claim':'baseline claim changed',
+                                'bad-baseline-report':'incomplete report',
+                                'early-daemon-drift':'baseline daemon changed',
+                                'late-cancel':'worker job state changed',
+                                'late-state':'worker job state changed',
+                                'missing-worker-claim':'worker claim unavailable',
+                                'expired':'barrier timeout',
+                                'first-ready-changed':'ready identity or freshness mismatch'}
+                    assert expected[mode] in str(exc), (mode, repr(exc))
+                    result.append(str(exc))
+                else:
+                    assert mode == 'ok', mode
+                    result.append(value)
+                    assert all((p/'release').exists() for p in controls)
+                raise Complete()
+            value = original_tick(obj)
+            if active and mode == 'missing-worker-claim':
+                row = db.job(obj.conn, obj.pair[0])
+                obj.conn.execute('DELETE FROM detached_launches WHERE attempt_id=?', (row['current_attempt'],))
+            return value
+        RunningPairSupervisor.tick = tick
+        self.info_count = 0
+        self.worker_inspections = {}
+        super().__init__(*args, **kwargs)
+    def __call__(self, *args, **kwargs):
+        if args[0] == 'info':
+            self.info_count += 1
+            if mode == 'daemon-unavailable' and hasattr(self, 'gate'):
+                return __import__('subprocess').CompletedProcess(args, 1, '', '')
+            if mode == 'expired' and self.info_count == 4:
+                __import__('time').sleep(1.1)
+            identity = 'other-daemon' if mode == 'early-daemon-drift' and self.info_count >= 2 else 'offline-daemon'
+            return __import__('subprocess').CompletedProcess(args, 0, identity, '')
+        result = super().__call__(*args, **kwargs)
+        if args[0] == 'inspect' and hasattr(self, 'gate') and '.Mounts' not in args[-2]:
+            _, _, labels = self.options(self.created[args[-1]])
+            if mode == 'late-baseline-claim' and labels.get('proctor.job') == self.gate.pair[1]:
+                first = __import__('proctor.db', fromlist=['job']).job(self.gate.conn, self.gate.pair[0])
+                self.gate.conn.execute('DELETE FROM detached_launches WHERE attempt_id=?', (first['current_attempt'],))
+        if args[0] == 'inspect' and '.Mounts' in args[-2]:
+            cid = args[-1]
+            self.worker_inspections[cid] = self.worker_inspections.get(cid, 0) + 1
+            _, _, labels = self.options(self.created[cid])
+            if (labels['proctor.job'] == self.gate.pair[1] and self.worker_inspections[cid] == 2):
+                if mode == 'late-cancel':
+                    self.gate.conn.execute('UPDATE jobs SET cancel_requested=1 WHERE id=?', (self.gate.pair[0],))
+                if mode == 'late-state':
+                    self.gate.conn.execute("UPDATE jobs SET state='validating' WHERE id=?", (self.gate.pair[0],))
+            spec = self.created[args[-1]]
+            mounts = []
+            for i, arg in enumerate(spec[:-1]):
+                if arg == '-v':
+                    src, dest, mount_mode = spec[i+1].split(':')
+                    mounts.append({'Type':'bind', 'Source':src, 'Destination':dest, 'RW':mount_mode == 'rw'})
+            result.stdout += '\t' + json.dumps(mounts)
+        return result
+
+result = []
+with tempfile.TemporaryDirectory() as tmp:
+    with mock.patch.object(lab, 'LocalTransport', Scripted):
+        try: lab.run(Path(tmp), jobfill=True, _test_available_bytes=lambda: 100*1024**3)
+        except Complete: pass
+assert len(result) == 1 and (result[0]['both_alive'] if mode == 'ok' else isinstance(result[0], str))
+'''
+        proc = subprocess.run([sys.executable, '-B', '-c', script, str(ROOT / 'examples'), mode],
+                              capture_output=True, text=True, timeout=90)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+
+
 class PairReleaseTests(unittest.TestCase):
     def test_admitted_pair_reaches_release_and_verified_join(self):
         script = '''
