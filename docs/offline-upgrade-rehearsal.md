@@ -21,8 +21,18 @@ historical release. The real updater plans and activates copied packages; the
 real CLI submits a mock job, and its queued state makes reversal refuse without
 changing the release or ledger. A bounded supervisor/broker pass then executes
 the fixture worker and registered check locally. The planner records the first
-review as rejected. Reversal exchanges the package, preserving planner bytes,
-ledger inode and the first job's recorded history. The reversed CLI submits a
+review as rejected. Before reversing, the real updater first measures storage
+and must report a compatible reverse plan. The private command then temporarily
+injects `f_bavail=0` into its `statvfs` observations while retaining the real
+other measurements and thresholds. Both the real plan and activation must
+defer for insufficient available **bytes**, before any service hook. The
+`low-space-reversal.json` receipt labels the measured and injected plans and
+captures matching before/after package identities, ledger contents and schema,
+planner and other state, first-job history, backup file hashes and service
+calls. SQLite's volatile WAL/shared-memory bytes are not compared directly;
+ledger rows, schema and identity are compared instead. No disk is filled.
+The injected condition is then removed, and real reversal exchanges the package,
+preserving planner bytes, ledger inode and the first job's recorded history. The reversed CLI submits a
 second job, which runs through the same checked path. Both jobs reach
 `ready_for_review`; publication is a local patch, not a branch or push.
 

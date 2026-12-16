@@ -6,6 +6,7 @@ inputs are used. The earlier release is synthetic, not a historical build.
 Service hooks and Docker transport are simulated; trusted fixture workers and
 registered checks run locally without container isolation. Not production qualification.
 """
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -14,6 +15,8 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
+from types import SimpleNamespace
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -164,6 +167,52 @@ def main():
         (root / 'reverse-preflight.json').write_text(json.dumps(reverse_plan, indent=2, sort_keys=True))
         if reverse_plan['status'] != 'compatible':
             raise RuntimeError('reverse refused: ' + reverse_plan['status'])
+        # Keep the real updater and its estimates; change only the available-byte
+        # observation for this private fixture while exercising both entry points.
+        previous = Path(forward['previous'])
+        def manifest(base, exclude=()):
+            return {str(p.relative_to(base)): (hashlib.sha256(p.read_bytes()).hexdigest()
+                    if p.is_file() else 'directory') for p in sorted(base.rglob('*'))
+                    if p not in exclude}
+        def reversal_snapshot():
+            return {'ledger': project_update.contents(conn), 'ledger_identity': list(identity),
+                    'current_ledger_identity': [ledger.stat().st_dev, ledger.stat().st_ino],
+                    'ledger_schema': conn.execute('SELECT type, name, tbl_name, sql FROM sqlite_master ORDER BY type, name').fetchall(),
+                    'planner_sha256': hashlib.sha256(planner.read_bytes()).hexdigest(),
+                    'first_history': job_history(first), 'active_release': release_id(current),
+                    'previous_release': release_id(previous), 'backups': manifest(backups),
+                    'other_state': manifest(state, (ledger, Path(str(ledger) + '-wal'),
+                                                    Path(str(ledger) + '-shm'))),
+                    'service_calls': list(calls)}
+        before_space = reversal_snapshot()
+        real_statvfs = os.statvfs
+        def low_available(path):
+            if not Path(path).resolve().is_relative_to(root):
+                raise RuntimeError('space injection escaped private rehearsal')
+            fs = real_statvfs(path)
+            return SimpleNamespace(f_frsize=fs.f_frsize, f_blocks=fs.f_blocks,
+                                   f_files=fs.f_files, f_bavail=0, f_favail=fs.f_favail,
+                                   f_fsid=getattr(fs, 'f_fsid', None))
+        with patch.object(project_update.os, 'statvfs', side_effect=low_available):
+            low_plan = plan(previous, old)
+            if low_plan['status'] != 'deferred' or low_plan['storage']['sufficient']:
+                raise RuntimeError('low-space plan did not defer')
+            try:
+                activate(previous, new, old)
+            except ValueError as exc:
+                activation_error = str(exc)
+                if 'storage preflight deferred' not in activation_error:
+                    raise
+            else:
+                raise RuntimeError('low-space activation unexpectedly succeeded')
+        after_space = reversal_snapshot()
+        if before_space != after_space:
+            raise RuntimeError('low-space refusal changed package, state, history, backups or service calls')
+        space = {'injection': 'f_bavail=0; other statvfs fields measured',
+                 'measured_plan': reverse_plan, 'injected_plan': low_plan,
+                 'activation_error': activation_error, 'unchanged': before_space == after_space,
+                 'before': before_space, 'after': after_space}
+        (root / 'low-space-reversal.json').write_text(json.dumps(space, indent=2, sort_keys=True))
         reverse = activate(Path(forward['previous']), new, old)
         retained = planner.read_bytes() == planner_before
         if reverse['status'] != 'updated' or not retained or release_id(current) != old:
@@ -201,6 +250,7 @@ def main():
                   'post_reverse_checks': second_checks,
                   'post_reverse_job': second, 'post_reverse_state': row[0], 'same_ledger': same,
                   'planner_retained': retained, 'first_job_history_retained': history_retained,
+                  'low_space_reversal': space,
                   'repeat': repeat['status'], 'cap_refused': True, 'service_hooks': 'simulated',
                   'job_execution': 'local simulated transport and trusted fixture worker', 'service_calls': calls}
         (root / 'summary.json').write_text(json.dumps(report, indent=2, sort_keys=True) + '\n')
