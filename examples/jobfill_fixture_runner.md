@@ -57,6 +57,25 @@ directory within that bound run is not supported. Do not remove the release
 or change the binding to force a retry. No Docker launch or runner-UID access
 has been verified for this seam.
 
+For a separately controlled disposable Docker lab, Python callers can invoke
+`release_jobfill_pair_docker(conn, gate, docker, ids, roles, workers, attempts,
+markers, controls, launched_ns, observed)` from `jobfill_pair_lab`. Supply the
+supervisor's `docker` callable; `workers` are the two full IDs committed in
+`detached_launches`, and `observed` is the pair of ready records captured when
+both workers first became ready (`read_ready(path)[0]`). The callable rereads
+ledger claims and inspects the exact IDs twice, checks mount and ready bindings,
+and only then publishes. The injected Docker callable checks the daemon ID
+before and after inspections against both stored launch claims; unavailable or
+changed identity holds the pair. Container PIDs are not compared with host PGIDs.
+The trusted controller must exclusively control the disposable ledger and
+paths, run with the service primary group as its effective group, and provide
+controller-owned control directories with that group and mode `0750`. Docker
+releases are created as `0640` for a distinct runner UID in the service group;
+local releases stay `0600`. The callable refuses mismatched directory metadata
+and never changes directory permissions. Two filesystem links are not
+an atomic transaction: a collision during publication can leave one slot set.
+The CLI remains local-only; this interface is not a production dispatcher.
+
 After the outer public wrapper succeeds, runner `bash .../mock.sh >
 /job/out/worker.jsonl 2> /job/out/worker.stderr` invokes the launcher and
 adapter. The controller waits for

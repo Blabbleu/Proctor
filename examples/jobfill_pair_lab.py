@@ -78,32 +78,14 @@ def read_ready(path):
     return json.loads(data.decode('utf-8'), object_pairs_hook=unique), info
 
 
-def release_jobfill_pair(conn, gate, adapter, ids, roles, workers, attempts, markers, controls, launched_ns, observed):
-    """Trusted offline controller: validate the complete pair before publishing either release."""
+def _release_jobfill_pair(gate, ids, roles, workers, attempts, markers, controls, launched_ns, observed, validate,
+                          *, release_mode=0o600, before_publish=lambda: None):
+    """Shared pair barrier; transport validation must fail closed on unknowns."""
     records = []
-    require(len(ids) == len(workers) == len(attempts) == len(markers) == len(observed) == 2,
+    require(len(ids) == len(workers) == len(attempts) == len(markers) == len(observed) == 2
+            and len(set(ids)) == len(set(workers)) == len(set(attempts)) == 2,
             'invalid observed pair')
-    for jid, cid, aid, marker, initial in zip(ids, workers, attempts, markers, observed):
-        row = conn.execute('SELECT id,job_id,status,container FROM attempts WHERE id=?', (aid,)).fetchone()
-        job = conn.execute('SELECT current_attempt,phase_container FROM jobs WHERE id=?', (jid,)).fetchone()
-        spec = adapter.created[cid]
-        _, _, labels = adapter.options(spec)
-        name = spec[spec.index('--name') + 1]
-        require(row is not None and tuple(row) == (aid, jid, 'running', name)
-                and job is not None and tuple(job) == (aid, name)
-                and labels['proctor.job'] == jid and labels['proctor.attempt'] == aid
-                and labels['proctor.phase'] == 'worker-r0'
-                and adapter.children[cid].poll() is None, 'original worker identity changed')
-        record, info = read_ready(marker)
-        require(record == initial and set(record) == {'sha256', 'verified_ns', 'pid', 'job_id', 'attempt', 'role', 'nonce'}
-                and record['job_id'] == jid and record['attempt'] == aid and record['role'] == roles[jid]
-                and isinstance(record['nonce'], str) and re.fullmatch('[0-9a-f]{64}', record['nonce'])
-                and record['sha256'] == SKILL_SHA256 and type(record['pid']) is int and record['pid'] > 0
-                and type(record['verified_ns']) is int and launched_ns <= record['verified_ns'] <= time.time_ns()
-                and launched_ns <= info.st_mtime_ns <= time.time_ns(), 'ready identity or freshness mismatch')
-        require(adapter.children[cid].pid in adapter.detached_groups
-                and os.getpgid(record['pid']) == adapter.children[cid].pid,
-                'ready worker process group mismatch')
+    def check_outputs(jid, marker):
         out = gate.jdir(jid) / 'out/worker-r0'
         output_fd = os.open(out / 'worker.jsonl', os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
         try:
@@ -114,9 +96,20 @@ def release_jobfill_pair(conn, gate, adapter, ids, roles, workers, attempts, mar
         require(empty_output and not os.path.lexists(out / 'report.json')
                 and not os.path.lexists(marker.parent / 'worker.jsonl') and not os.path.lexists(marker.parent / 'report.json')
                 and not os.path.lexists(Path(controls[jid]) / 'release'), 'premature result or release')
+
+    for jid, cid, aid, marker, initial in zip(ids, workers, attempts, markers, observed):
+        validate(jid, cid, aid, None)
+        record, info = read_ready(marker)
+        require(record == initial and set(record) == {'sha256', 'verified_ns', 'pid', 'job_id', 'attempt', 'role', 'nonce'}
+                and record['job_id'] == jid and record['attempt'] == aid and record['role'] == roles[jid]
+                and isinstance(record['nonce'], str) and re.fullmatch('[0-9a-f]{64}', record['nonce'])
+                and record['sha256'] == SKILL_SHA256 and type(record['pid']) is int and record['pid'] > 0
+                and type(record['verified_ns']) is int and launched_ns <= record['verified_ns'] <= time.time_ns()
+                and launched_ns <= info.st_mtime_ns <= time.time_ns(), 'ready identity or freshness mismatch')
+        validate(jid, cid, aid, record)
+        check_outputs(jid, marker)
         records.append(record)
-    require(len({r['nonce'] for r in records}) == 2 and len({r['pid'] for r in records}) == 2
-            and all(adapter.children[c].poll() is None for c in workers), 'pair no longer live')
+    require(len({r['nonce'] for r in records}) == 2, 'pair nonce collision')
     # Fully write private temporary files, then link without replacement. Never
     # overwrite an existing release. A publication collision remains a hold.
     temps = []
@@ -126,14 +119,161 @@ def release_jobfill_pair(conn, gate, adapter, ids, roles, workers, attempts, mar
             fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
             temps.append(path)
             with os.fdopen(fd, 'w') as stream:
+                os.fchmod(stream.fileno(), release_mode)
                 json.dump({k: record[k] for k in ('job_id', 'attempt', 'role', 'nonce')}, stream)
-        require(all(adapter.children[c].poll() is None for c in workers), 'pair exited before release')
+        for jid, cid, aid in zip(ids, workers, attempts):
+            validate(jid, cid, aid, None)
+        for jid, cid, aid, marker, record in zip(ids, workers, attempts, markers, records):
+            current, info = read_ready(marker)
+            require(current == record and launched_ns <= info.st_mtime_ns <= time.time_ns(),
+                    'ready changed before release')
+            validate(jid, cid, aid, current)
+            check_outputs(jid, marker)
+        before_publish()
         for jid, path in zip(ids, temps):
             os.link(path, Path(controls[jid]) / 'release', follow_symlinks=False)
     finally:
         for path in temps:
             path.unlink(missing_ok=True)
     return {'ready': records, 'both_alive': True, 'no_results_before_release': True}
+
+
+def release_jobfill_pair(conn, gate, adapter, ids, roles, workers, attempts, markers, controls, launched_ns, observed):
+    """Existing local-only barrier, including local process-group checks."""
+    def validate(jid, cid, aid, record):
+        if record is not None:
+            require(adapter.children[cid].pid in adapter.detached_groups
+                    and os.getpgid(record['pid']) == adapter.children[cid].pid,
+                    'ready worker process group mismatch')
+            return
+        row = conn.execute('SELECT id,job_id,status,container FROM attempts WHERE id=?', (aid,)).fetchone()
+        job = conn.execute('SELECT current_attempt,phase_container FROM jobs WHERE id=?', (jid,)).fetchone()
+        spec = adapter.created[cid]
+        _, _, labels = adapter.options(spec)
+        name = spec[spec.index('--name') + 1]
+        require(row is not None and tuple(row) == (aid, jid, 'running', name)
+                and job is not None and tuple(job) == (aid, name)
+                and labels.get('proctor.job') == jid and labels.get('proctor.attempt') == aid
+                and labels.get('proctor.phase') == 'worker-r0'
+                and adapter.children[cid].poll() is None, 'original worker identity changed')
+    require(len({r['pid'] for r in observed}) == 2, 'local pids not distinct')
+    return _release_jobfill_pair(gate, ids, roles, workers, attempts, markers, controls, launched_ns, observed, validate)
+
+
+def release_jobfill_pair_docker(conn, gate, docker, ids, roles, workers, attempts, markers, controls, launched_ns, observed):
+    """Release a trusted disposable lab pair using the supervisor Docker callable.
+
+    Workers are full immutable IDs captured by the trusted caller, not container
+    names. The caller owns the disposable ledger, mounts and protocol directories.
+    This callable is not wired to the offline CLI and does not launch containers.
+    """
+    require(len(ids) == len(workers) == len(attempts) == len(markers) == 2,
+            'invalid docker pair')
+    def observe_daemon():
+        result = docker('info', '--format', '{{.ID}}', timeout=10)
+        identity = result.stdout.strip() if result.returncode == 0 else ''
+        require(isinstance(identity, str) and re.fullmatch('[A-Za-z0-9_:-]{1,128}', identity),
+                'docker daemon observation unavailable')
+        return identity
+    daemon = observe_daemon()
+    roots = []
+    for jid, aid, marker in zip(ids, attempts, markers):
+        jd = Path(gate.jdir(jid))
+        expected_marker = jd / 'out/worker-r0' / ('fixture-' + aid) / 'ready'
+        require(Path(marker) == expected_marker, 'marker path mismatch')
+        for p in (jd / 'work', jd / 'out/worker-r0', Path(controls[jid])):
+            resolved = p.resolve(strict=True)
+            require(p.is_absolute() and p == resolved and resolved.is_dir(), 'untrusted mount path')
+            roots.append(resolved)
+    for i, path in enumerate(roots):
+        for other in roots[i + 1:]:
+            require(not (path == other or path in other.parents or other in path.parents
+                         or os.path.samestat(path.stat(), other.stat())), 'overlapping pair mounts')
+
+    root_stats = [(path.stat().st_dev, path.stat().st_ino) for path in roots]
+
+    def check_roots():
+        for jid in ids:
+            info = Path(controls[jid]).stat()
+            require(stat.S_ISDIR(info.st_mode) and stat.S_IMODE(info.st_mode) == 0o750
+                    and info.st_uid == os.geteuid() and info.st_gid == os.getegid(),
+                    'control directory owner, group or mode mismatch')
+        for path, identity in zip(roots, root_stats):
+            info = path.stat()
+            require(path.resolve(strict=True) == path and stat.S_ISDIR(info.st_mode)
+                    and (info.st_dev, info.st_ino) == identity, 'mount source replaced')
+
+    def check_ledger(jid, cid, aid):
+        require(isinstance(cid, str) and re.fullmatch('[0-9a-f]{64}', cid), 'invalid worker id')
+        row = conn.execute('SELECT id,job_id,status,container,seq FROM attempts WHERE id=?', (aid,)).fetchone()
+        job = conn.execute('SELECT current_attempt,phase_container FROM jobs WHERE id=?', (jid,)).fetchone()
+        claim = conn.execute('SELECT container_id,retiring,daemon_id FROM detached_launches WHERE attempt_id=?', (aid,)).fetchone()
+        require(row is not None and job is not None and claim is not None
+                and tuple(claim) == (cid, 0, daemon), 'missing or changed ledger worker id or daemon')
+        _, row_job, status, name, seq = row
+        require(row_job == jid and status == 'running' and type(seq) is int and seq > 0
+                and name == f'proctor-{jid}-{seq}-worker-r0' and tuple(job) == (aid, name),
+                'ledger worker identity changed')
+        return name
+
+    def validate(jid, cid, aid, record):
+        if record is not None:
+            check_roots()
+            return  # pid is container-relative; never compare it with a host PGID
+        check_roots()
+        name = check_ledger(jid, cid, aid)
+        result = docker('inspect', '--type', 'container', '--format',
+                        '{{.Id}}\t{{.Name}}\t{{json .State}}\t{{json .Config.Labels}}\t{{json .Mounts}}',
+                        cid, timeout=5)
+        require(result.returncode == 0, 'docker inspection unavailable')
+        try:
+            actual, actual_name, state_raw, labels_raw, mounts_raw = result.stdout.strip().split('\t')
+            state, labels, mounts = map(json.loads, (state_raw, labels_raw, mounts_raw))
+        except (AttributeError, ValueError, TypeError) as exc:
+            raise RuntimeError('invalid docker inspection') from exc
+        require(actual == cid and actual_name == '/' + name and isinstance(state, dict)
+                and state.get('Status') == 'running' and state.get('Running') is True
+                and all(state.get(k) is False for k in ('Paused', 'Restarting', 'Dead'))
+                and type(state.get('Pid')) is int and state['Pid'] > 0
+                and isinstance(labels, dict) and labels.get('proctor.job') == jid
+                and labels.get('proctor.attempt') == aid and labels.get('proctor.phase') == 'worker-r0'
+                and isinstance(mounts, list), 'docker worker identity changed')
+        jd = Path(gate.jdir(jid))
+        expected = {'/work': (jd / 'work', True), '/job/out': (jd / 'out/worker-r0', True),
+                    '/job/fixture-control': (Path(controls[jid]), False)}
+        seen = set()
+        for mount in mounts:
+            require(isinstance(mount, dict) and isinstance(mount.get('Destination'), str), 'invalid mount')
+            dest = mount['Destination']
+            if dest not in expected and mount.get('Type') == 'bind':
+                source = mount.get('Source')
+                require(isinstance(source, str) and Path(source).is_absolute(), 'invalid extra bind source')
+                extra = Path(source).resolve(strict=True)
+                for protected in roots:
+                    require(not (extra == protected or extra in protected.parents or protected in extra.parents
+                                 or os.path.samestat(extra.stat(), protected.stat())), 'overlapping bind source')
+            for target, (source, writable) in expected.items():
+                if dest == target:
+                    require(target not in seen and mount.get('Type') == 'bind'
+                            and mount.get('Source') == str(source) and mount.get('RW') is writable,
+                            'incorrect bind mount')
+                    seen.add(target)
+                else:
+                    require(not (dest.startswith(target + '/') or target.startswith(dest.rstrip('/') + '/')),
+                            'overlapping container mounts')
+        require(seen == set(expected), 'missing bind mount')
+
+    def before_publish():
+        require(observe_daemon() == daemon, 'docker daemon changed')
+        check_roots()
+        for jid, cid, aid, marker, initial in zip(ids, workers, attempts, markers, observed):
+            check_ledger(jid, cid, aid)
+            current, info = read_ready(marker)
+            require(current == initial and launched_ns <= info.st_mtime_ns <= time.time_ns(),
+                    'ready changed before publication')
+
+    return _release_jobfill_pair(gate, ids, roles, workers, attempts, markers, controls, launched_ns, observed,
+                                 validate, release_mode=0o640, before_publish=before_publish)
 
 
 def run(root, fail_joined=False, *, fault=False, jobfill=False, _test_available_bytes=None):
