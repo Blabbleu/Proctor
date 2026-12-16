@@ -1,5 +1,7 @@
 # Offline JobFill-shaped pair lab
 
+After admission the example records an immutable mock-only handoff, closes SQLite and opens a new connection. It reconstructs the ordered job IDs and checks the original digest against the source and ledger identities, base, workflow, settings, job rows, disk claims, accounting receipts and planner debits. The controller consumes the pin in the transaction that starts both jobs and records their sync requests. A failed second start rolls the transaction back. The digest stays in the calling process; this demonstrates connection recovery, not independent approval or resumption after losing the process. No model quota is reserved and no provider jobs are imported.
+
 This is a hand-authored example, not JobFill, and it never reads a JobFill checkout. Run only as an ordinary user with Git, bash and Python. Set `HOME`, `TMPDIR`, `PROCTOR_ETC` and `PROCTOR_STATE` to private disposable locations before starting. Output destinations must not already exist:
 
 ```sh
