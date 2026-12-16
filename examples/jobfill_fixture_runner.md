@@ -43,19 +43,25 @@ inputs holds rather than changing mode. These checks assume exclusive trusted
 control of the paths, source files, ledger and host while the lab runs; they
 are not a defense against a hostile same-UID process or path replacement race.
 
-No release controller is wired into the demo or production dispatcher. An
-operator-controlled lab must supply the release below and its exact two-file
-fixture workspace. Each release directory is bound for the lifetime of the
+The offline `jobfill_pair_lab.py --jobfill --receipt PATH` opt-in uses a trusted
+local release controller for both actually admitted jobs. It exercises the real
+pair gate, broker, generated verifier and fixture runner, using local processes
+in place of Docker and a fixed two-file workspace. It validates both live
+attempts and bounded fresh ready records before publishing either release; its
+exclusive hard links never replace an existing release. Publication across two
+directories is not atomic: a collision after the first link can leave a partial
+release and is a hold, not permission to retry. No release controller is wired
+into the production dispatcher. Each release directory is bound for the lifetime of the
 pair, and the adapter refuses a preexisting release: retry/repair with a fresh
 directory within that bound run is not supported. Do not remove the release
-or change the binding to force a retry. No Docker launch, runner-UID access,
-or full admitted pair lifecycle has been verified for this seam.
+or change the binding to force a retry. No Docker launch or runner-UID access
+has been verified for this seam.
 
 After the outer public wrapper succeeds, runner `bash .../mock.sh >
 /job/out/worker.jsonl 2> /job/out/worker.stderr` invokes the launcher and
 adapter. The controller waits for
 `/job/out/fixture-$PROCTOR_ATTEMPT/ready`, checks the expected job, role and
-actual supervisor attempt, then atomically renames a UTF-8 JSON file into
+actual supervisor attempt, then publishes a UTF-8 JSON file without replacement into
 `/job/fixture-control/release` containing exactly `job_id`, `attempt`, `role`, and
 `nonce` from that ready marker. A mismatch, invalid release, preexisting
 release or timeout fails closed and publishes neither the report nor a result.
@@ -63,4 +69,5 @@ The detached timeout is bounded to 0.05–60 seconds. Before release, the ready
 marker and fixture edit exist, but the runner's JSONL is empty and there is no
 report. Offline tests exercise the actual create arguments at a scripted Docker
 boundary and execute translated wrappers as local children; they do not prove
-container enforcement or an installed host launch.
+container enforcement or an installed host launch. The tmpfs acceptance test
+uses synthetic capacity in the test-only seam; the CLI has no capacity override.

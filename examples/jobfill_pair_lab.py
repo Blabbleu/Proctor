@@ -7,8 +7,10 @@ import io
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import sqlite3
+import stat
 import subprocess
 import sys
 import tempfile
@@ -54,8 +56,88 @@ def queue_snapshot(conn, store, siblings, third, stage, expected_count):
             'claims': claims, 'receipts': receipts, 'debits': debits}
 
 
-def run(root, fail_joined=False, *, fault=False, _test_available_bytes=None):
-    if fault and fail_joined:
+def read_ready(path):
+    directory = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    try:
+        fd = os.open(path.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, dir_fd=directory)
+        try:
+            info = os.fstat(fd)
+            require(stat.S_ISREG(info.st_mode) and info.st_nlink == 1 and info.st_size <= 4096, 'invalid ready file')
+            data = os.read(fd, 4097)
+            require(len(data) <= 4096, 'oversized ready file')
+        finally:
+            os.close(fd)
+    finally:
+        os.close(directory)
+    def unique(pairs):
+        obj = {}
+        for key, value in pairs:
+            require(key not in obj, 'duplicate ready key')
+            obj[key] = value
+        return obj
+    return json.loads(data.decode('utf-8'), object_pairs_hook=unique), info
+
+
+def release_jobfill_pair(conn, gate, adapter, ids, roles, workers, attempts, markers, controls, launched_ns, observed):
+    """Trusted offline controller: validate the complete pair before publishing either release."""
+    records = []
+    require(len(ids) == len(workers) == len(attempts) == len(markers) == len(observed) == 2,
+            'invalid observed pair')
+    for jid, cid, aid, marker, initial in zip(ids, workers, attempts, markers, observed):
+        row = conn.execute('SELECT id,job_id,status,container FROM attempts WHERE id=?', (aid,)).fetchone()
+        job = conn.execute('SELECT current_attempt,phase_container FROM jobs WHERE id=?', (jid,)).fetchone()
+        spec = adapter.created[cid]
+        _, _, labels = adapter.options(spec)
+        name = spec[spec.index('--name') + 1]
+        require(row is not None and tuple(row) == (aid, jid, 'running', name)
+                and job is not None and tuple(job) == (aid, name)
+                and labels['proctor.job'] == jid and labels['proctor.attempt'] == aid
+                and labels['proctor.phase'] == 'worker-r0'
+                and adapter.children[cid].poll() is None, 'original worker identity changed')
+        record, info = read_ready(marker)
+        require(record == initial and set(record) == {'sha256', 'verified_ns', 'pid', 'job_id', 'attempt', 'role', 'nonce'}
+                and record['job_id'] == jid and record['attempt'] == aid and record['role'] == roles[jid]
+                and isinstance(record['nonce'], str) and re.fullmatch('[0-9a-f]{64}', record['nonce'])
+                and record['sha256'] == SKILL_SHA256 and type(record['pid']) is int and record['pid'] > 0
+                and type(record['verified_ns']) is int and launched_ns <= record['verified_ns'] <= time.time_ns()
+                and launched_ns <= info.st_mtime_ns <= time.time_ns(), 'ready identity or freshness mismatch')
+        require(adapter.children[cid].pid in adapter.detached_groups
+                and os.getpgid(record['pid']) == adapter.children[cid].pid,
+                'ready worker process group mismatch')
+        out = gate.jdir(jid) / 'out/worker-r0'
+        output_fd = os.open(out / 'worker.jsonl', os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+        try:
+            output_stat = os.fstat(output_fd)
+            empty_output = stat.S_ISREG(output_stat.st_mode) and output_stat.st_nlink == 1 and output_stat.st_size == 0 and os.read(output_fd, 1) == b''
+        finally:
+            os.close(output_fd)
+        require(empty_output and not os.path.lexists(out / 'report.json')
+                and not os.path.lexists(marker.parent / 'worker.jsonl') and not os.path.lexists(marker.parent / 'report.json')
+                and not os.path.lexists(Path(controls[jid]) / 'release'), 'premature result or release')
+        records.append(record)
+    require(len({r['nonce'] for r in records}) == 2 and len({r['pid'] for r in records}) == 2
+            and all(adapter.children[c].poll() is None for c in workers), 'pair no longer live')
+    # Fully write private temporary files, then link without replacement. Never
+    # overwrite an existing release. A publication collision remains a hold.
+    temps = []
+    try:
+        for jid, record in zip(ids, records):
+            path = Path(controls[jid]) / 'release.tmp'
+            fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+            temps.append(path)
+            with os.fdopen(fd, 'w') as stream:
+                json.dump({k: record[k] for k in ('job_id', 'attempt', 'role', 'nonce')}, stream)
+        require(all(adapter.children[c].poll() is None for c in workers), 'pair exited before release')
+        for jid, path in zip(ids, temps):
+            os.link(path, Path(controls[jid]) / 'release', follow_symlinks=False)
+    finally:
+        for path in temps:
+            path.unlink(missing_ok=True)
+    return {'ready': records, 'both_alive': True, 'no_results_before_release': True}
+
+
+def run(root, fail_joined=False, *, fault=False, jobfill=False, _test_available_bytes=None):
+    if fault and (fail_joined or jobfill):
         raise ValueError('fault and fail-joined are separate modes')
     # Direct all module globals to this disposable private fixture before import.
     # Git honors many redirection variables, including ones unknown to this lab.
@@ -151,12 +233,19 @@ def run(root, fail_joined=False, *, fault=False, _test_available_bytes=None):
         identities = {jid: {'job': jid, 'project': 'example', 'source': str(source), 'base': base, 'branch': 'main'} for jid in ids}
         store = root / 'private'
         store.mkdir(mode=0o700)
+        controls = None
+        if jobfill:
+            controls = {}
+            for jid in ids:
+                control = root / ('control-' + jid)
+                control.mkdir(mode=0o700)
+                controls[jid] = str(control)
         xfer = root / 'xfer'
         xfer.mkdir(mode=0o700)
         gs = (source / '.git').stat()
         source_identity = {'path': str(source), 'dev': st.st_dev, 'ino': st.st_ino, 'common_dir': str(source / '.git'), 'common_dev': gs.st_dev, 'common_ino': gs.st_ino, 'xfer': str(xfer)}
         def make_gate(c, s):
-            obj = RunningPairSupervisor(c, s, store, identities, common.load_project, ids, PairProof(definition, project, base, ids), mock_skill_worker=True, handoff_digest=digest)
+            obj = RunningPairSupervisor(c, s, store, identities, common.load_project, ids, PairProof(definition, project, base, ids), mock_skill_worker=True, handoff_digest=digest, jobfill_release_dirs=controls)
             obj.startup_inventory = lambda known: set()  # no Docker daemon exists in this lab
             obj.settings = settings
             require(obj.startup_reconcile(), 'startup inventory failed')
@@ -210,11 +299,13 @@ def run(root, fail_joined=False, *, fault=False, _test_available_bytes=None):
             for cid in adapter.starts:
                 child = adapter.children[cid]
                 require(child.wait(timeout=20) == 0, 'baseline process failed: ' + child.communicate()[1].decode(errors='replace'))
+            worker_launch_ns = time.time_ns()
             gate.tick()
             workers = adapter.starts[2:]
             require(len(workers) == 2, 'workers not launched')
             deadline = time.monotonic() + 15
-            markers = [gate.jdir(jid) / 'out/worker-r0/ready' for jid in ids]
+            attempts = [db.job(conn, jid)['current_attempt'] for jid in ids]
+            markers = [gate.jdir(jid) / 'out/worker-r0' / (('fixture-' + aid + '/ready') if jobfill else 'ready') for jid, aid in zip(ids, attempts)]
             while not all(p.exists() for p in markers) and time.monotonic() < deadline:
                 require(all(adapter.children[c].poll() is None for c in workers), 'worker exited before barrier')
                 time.sleep(.02)
@@ -225,8 +316,8 @@ def run(root, fail_joined=False, *, fault=False, _test_available_bytes=None):
             require(len(set(pids)) == 2, 'worker pids not distinct')
             if not fault:
                 observe('barrier')
-            skill_evidence = [json.loads(p.read_text()) for p in markers]
-            require(all(record['sha256'] == SKILL_SHA256 and record['pid'] == pid
+            skill_evidence = [read_ready(p)[0] if jobfill else json.loads(p.read_text()) for p in markers]
+            require(all(record['sha256'] == SKILL_SHA256 and (jobfill or record['pid'] == pid)
                         and record['verified_ns'] <= barrier_observed_ns
                         for record, pid in zip(skill_evidence, pids)), 'skill verification evidence mismatch')
             def public_skill_records():
@@ -321,9 +412,14 @@ def run(root, fail_joined=False, *, fault=False, _test_available_bytes=None):
                                        'measurements': measurements, 'claims': claims}}
             barrier_release_ns = time.time_ns()
             barrier_release_monotonic_ns = time.monotonic_ns()
+            jobfill_barrier = None
+            if jobfill:
+                jobfill_barrier = release_jobfill_pair(conn, gate, adapter, ids, roles, workers,
+                                                       attempts, markers, controls, worker_launch_ns, skill_evidence)
             for cid in workers:
-                adapter.children[cid].stdin.write(b'release\n')
-                adapter.children[cid].stdin.flush()
+                if not jobfill:
+                    adapter.children[cid].stdin.write(b'release\n')
+                    adapter.children[cid].stdin.flush()
                 require(adapter.children[cid].wait(timeout=15) == 0, 'worker failed')
             gate.tick()
             observe('validation-launched')
@@ -426,6 +522,7 @@ def run(root, fail_joined=False, *, fault=False, _test_available_bytes=None):
                         'fixture_skill': {'trusted_sha256': SKILL_SHA256, 'workers': skill_evidence},
                         'public_skill': public_skill,
                         'registered_check': checks, 'sibling_checks': sibling_checks,
+                        **({'jobfill_barrier': jobfill_barrier} if jobfill else {}),
                         'serial_queue': {'first': first, 'repeat': repeat, 'snapshots': snapshots}, 'trusted_launch': trusted,
                         'fixture_sha256': {name: hashlib.sha256(BASE_FILES[name].encode()).hexdigest() for name in BASE_FILES},
                         'output_sha256': {name: hashlib.sha256(OUTPUTS[name].encode()).hexdigest() for name in OUTPUTS},
@@ -450,8 +547,9 @@ def main():
     parser.add_argument('--evidence', type=Path)
     parser.add_argument('--fail-joined', action='store_true', help='exercise actual failing registered joined check')
     parser.add_argument('--fault', action='store_true', help='reopen live pair and cancel one; emit fault evidence only')
+    parser.add_argument('--jobfill', action='store_true', help='use the detached fixture release barrier')
     args = parser.parse_args()
-    if args.fault and (args.receipt is not None or args.fail_joined):
+    if args.fault and (args.receipt is not None or args.fail_joined or args.jobfill):
         parser.error('--fault cannot be combined with --receipt or --fail-joined')
     if not args.fault and args.receipt is None:
         parser.error('--receipt is required outside fault mode')
@@ -461,7 +559,7 @@ def main():
         if path is not None and (path.exists() or path.is_symlink()):
             parser.error('output already exists')
     with tempfile.TemporaryDirectory(prefix='jobfill-pair-') as tmp:
-        receipt, evidence = run(Path(tmp), args.fail_joined, fault=args.fault)
+        receipt, evidence = run(Path(tmp), args.fail_joined, fault=args.fault, jobfill=args.jobfill)
     if args.evidence:
         write_new(args.evidence, evidence)
     if args.fault:

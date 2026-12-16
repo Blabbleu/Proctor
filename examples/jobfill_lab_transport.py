@@ -10,6 +10,7 @@ import os
 from pathlib import Path
 import re
 import shlex
+import signal
 import stat
 import subprocess
 import sys
@@ -42,6 +43,7 @@ class LocalTransport:
     def __init__(self, root, roles, outputs):
         self.root, self.roles, self.outputs = root, roles, outputs
         self.created, self.children, self.starts, self.invocations, self.inspections = {}, {}, [], [], []
+        self.detached_groups = set()
         self.skill = root / 'fixture-skill.txt'
         self.skill.write_bytes(SKILL_BYTES)
         self.skill.chmod(0o400)
@@ -57,7 +59,13 @@ class LocalTransport:
     def close(self):
         for child in self.children.values():
             if child.poll() is None:
-                child.terminate()
+                if child.pid in self.detached_groups:
+                    try:
+                        os.killpg(child.pid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+                else:
+                    child.terminate()
         for child in self.children.values():
             try:
                 child.wait(timeout=3)
@@ -178,8 +186,11 @@ class LocalTransport:
                     for dest in ('/job/in', '/opt/proctor/mock/mock.sh', '/opt/proctor/mock/original.sh', '/opt/proctor/mock/skill-verifier.py'):
                         if dest not in mounts or mounts[dest] + ':' + dest + ':ro' not in spec:
                             raise ValueError('missing read-only mock skill mount')
+                    detached = '/job/fixture-control' in mounts
+                    expected_original = (Path(mounts['/job/in']) / 'jobfill-original.sh' if detached
+                                         else ROOT / 'runner/mock/mock.sh')
                     if (Path(mounts['/opt/proctor/mock/skill-verifier.py']).resolve() != ROOT / 'proctor/mock_skill_worker.py'
-                            or Path(mounts['/opt/proctor/mock/original.sh']).resolve() != ROOT / 'runner/mock/mock.sh'):
+                            or Path(mounts['/opt/proctor/mock/original.sh']).resolve() != expected_original):
                         raise ValueError('unexpected mock skill executable')
                     wrapper = Path(mounts['/opt/proctor/mock/mock.sh']).read_text()
                     match = re.fullmatch(r'#!/bin/bash\npython3 /opt/proctor/mock/skill-verifier.py ([0-9a-f]{64}) < /job/in/skill-payload.json > /job/out/skill-evidence.json \|\| exit 78\nexec bash /opt/proctor/mock/original.sh\n', wrapper)
@@ -195,11 +206,34 @@ class LocalTransport:
                                             shlex.quote(str(Path(mounts['/job/in']) / 'skill-payload.json')))
                     verify = verify.replace('/job/out/skill-evidence.json',
                                             shlex.quote(str(Path(out) / 'skill-evidence.json')))
-                    translated.write_text(verify + 'exec "$@"\n')
-                    argv = ['/bin/bash', str(translated), *argv]
-                child = subprocess.Popen(argv,
-                                         cwd=mounts['/work'], env={'PATH': '/usr/bin:/bin'}, stdin=subprocess.PIPE,
-                                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                    if detached:
+                        for dest, filename in (('/opt/proctor/jobfill/jobfill_fixture_runner.sh', 'jobfill_fixture_runner.sh'),
+                                               ('/opt/proctor/jobfill/jobfill_fixture_worker.py', 'jobfill_fixture_worker.py')):
+                            if (dest not in mounts or mounts[dest] + ':' + dest + ':ro' not in spec
+                                    or Path(mounts[dest]).resolve() != ROOT / 'examples' / filename):
+                                raise ValueError('unexpected detached fixture mount')
+                        if mounts['/job/fixture-control'] + ':/job/fixture-control:ro' not in spec:
+                            raise ValueError('fixture control must be read-only')
+                        original = Path(mounts['/opt/proctor/mock/original.sh']).read_text()
+                        for source, target in (('/opt/proctor/jobfill/jobfill_fixture_runner.sh', mounts['/opt/proctor/jobfill/jobfill_fixture_runner.sh']),
+                                               ('/job/fixture-control', mounts['/job/fixture-control']),
+                                               ('/job/out', out), ('/job/in', mounts['/job/in'])):
+                            original = original.replace(source, shlex.quote(target))
+                        translated_original = self.root / ('worker-original-' + cid + '.sh')
+                        translated_original.write_text(original)
+                        translated.write_text(verify + 'exec bash ' + shlex.quote(str(translated_original)) + '\n')
+                        child = subprocess.Popen(['/bin/bash', '-c', 'exec bash "$1" > "$2/worker.jsonl" 2> "$2/worker.stderr"',
+                                                  'fixture', str(translated), out], cwd=mounts['/work'],
+                                                 env={'PATH': '/usr/bin:/bin', 'PROCTOR_ATTEMPT': env['PROCTOR_ATTEMPT']},
+                                                 stdin=subprocess.DEVNULL, start_new_session=True)
+                        self.detached_groups.add(child.pid)
+                    else:
+                        translated.write_text(verify + 'exec "$@"\n')
+                        argv = ['/bin/bash', str(translated), *argv]
+                if '/job/fixture-control' not in mounts:
+                    child = subprocess.Popen(argv,
+                                             cwd=mounts['/work'], env={'PATH': '/usr/bin:/bin'}, stdin=subprocess.PIPE,
+                                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             else:
                 raise ValueError('unexpected phase ' + phase)
             self.children[cid] = child
