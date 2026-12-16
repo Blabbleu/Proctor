@@ -15,7 +15,21 @@ report that must not be treated as collected. Failure emits no result;
 the runner-created stdout file will still exist and be empty. Existing report
 or attempt directory is never replaced. An attempt directory remains after
 failure; reuse is refused, not cleaned up. A new attempt needs a new control
-directory with no `release` and fresh output state.
+directory with no `release` and fresh output state. The inner marker and
+completion files are created exclusively; a late collision fails rather than
+replacing it. Ready is linked without replacement and the temporary name then
+removed. A reader encountering the brief two-link interval rejects it rather
+than accepting an unverified marker; interruption in that interval is a hold.
+
+With the fixture opt-in, the output mount is `2770`, the attempt directory is
+`0750` (normally `2750` inherited from its setgid parent), and ready and report
+are `0640`, independent of a `077` umask. The parent group must actually be the
+service group; permissions alone cannot establish that. The outer runner may
+create files with broader mode bits, but the `2770` output directory prevents
+world traversal. Collected artifacts have their existing supervisor mode and
+require appropriately private ancestors. Control directories remain
+controller-owned, group-readable/searchable but not group-writable; no fixture
+change grants write access to controls.
 
 ## Lab-only launch seam
 
@@ -36,7 +50,11 @@ workflow-bound job and role; the real supervisor supplies `PROCTOR_ATTEMPT`.
 It mounts the fixed adapter and worker under `/opt/proctor/jobfill/`, the fixed
 fixture skill at `/job/in/fixture-skill.txt`, and the job's release directory at
 `/job/fixture-control`, all read-only. The fixture skill is separate from the
-public skill bundle. The lab rejects non-mock or networked workers, unexpected
+public skill bundle. Under the fixture opt-in, the launcher, bundle and fixed
+skill are mode `0640`; the script snapshots are hash-checked against the bound
+sources, with the adapter and verifier `0640` and the directly invoked Python
+worker `0750`. The input directory and its group must be arranged so the worker
+can read these bind-mounted files. The lab rejects non-mock or networked workers, unexpected
 mounts and environment overrides. The run binding records mode, directory
 identity and fixture/wrapper source hashes; reopening with missing or changed
 inputs holds rather than changing mode. These checks assume exclusive trusted

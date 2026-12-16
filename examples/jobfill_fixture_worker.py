@@ -93,6 +93,16 @@ def wait_release(fd, expected, timeout):
     raise ValueError('release timeout')
 
 
+def write_exclusive(path, data):
+    # Create privately before granting read access; never follow or replace an
+    # existing output, including one appearing after the initial preflight.
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_CLOEXEC, 0o600)
+    with os.fdopen(fd, 'w', encoding='utf-8') as stream:
+        stream.write(data)
+        stream.flush()
+        os.fchmod(stream.fileno(), 0o640)
+
+
 def main():
     if len(sys.argv) not in (4, 9) or sys.argv[1] not in ('title', 'company'):
         raise SystemExit('expected role title or company, output directory and skill')
@@ -117,14 +127,15 @@ def main():
             expected = {'job_id': job, 'attempt': attempt, 'role': role, 'nonce': secrets.token_hex(32)}
             ready.update(expected)
         marker = out / 'ready.tmp'
-        marker.write_text(json.dumps(ready))
-        marker.replace(out / 'ready')
+        write_exclusive(marker, json.dumps(ready))
+        os.link(marker, out / 'ready', follow_symlinks=False)
+        marker.unlink()
         if detached:
             wait_release(fd, expected, timeout)
         elif sys.stdin.readline() != 'release\n':
             raise SystemExit('explicit release required')
-        (out / 'worker.jsonl').write_text(json.dumps({'type': 'result', 'subtype': 'mock'}))
-        (out / 'report.json').write_text(json.dumps({'status': 'done'}))
+        write_exclusive(out / 'worker.jsonl', json.dumps({'type': 'result', 'subtype': 'mock'}))
+        write_exclusive(out / 'report.json', json.dumps({'status': 'done'}))
     finally:
         if detached:
             os.close(detached[0])

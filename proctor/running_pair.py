@@ -99,6 +99,7 @@ class RunningPairSupervisor(PairedLabSupervisor):
             # bound launch pin embedded in the read-only wrapper, not this file.
             (inp / 'skill-pin').write_text(pin, encoding='ascii')
             original = Path(__file__).resolve().parents[1] / 'runner/mock/mock.sh'
+            verifier = Path(__file__).with_name('mock_skill_worker.py')
             if self.jobfill_release_dirs is not None:
                 if project['runner'].get('env'):
                     raise ValueError('fixture project runner environment must be empty')
@@ -136,26 +137,46 @@ class RunningPairSupervisor(PairedLabSupervisor):
                             if (bound_control == writable or bound_control in writable.parents
                                     or writable in bound_control.parents):
                                 raise ValueError('fixture control overlaps writable mount')
+                # Hide the entire output tree from other users, including files
+                # opened by runner/run.sh before the fixture wrapper starts.
+                next(Path(src) for src, dst, _ in mounts if dst == '/job/out').chmod(0o2770)
                 (inp / 'fixture-skill.txt').write_bytes(b'Offline fixture instruction: normalize whitespace.\n')
                 original = inp / 'jobfill-original.sh'
                 original.write_text('#!/bin/bash\nexec bash /opt/proctor/jobfill/jobfill_fixture_runner.sh '
                                     f'{role} {jid} /job/out /job/in/fixture-skill.txt '
                                     '/job/fixture-control 60\n', encoding='ascii')
                 source = Path(__file__).resolve().parents[1] / 'examples'
+                # Bind readable snapshots, not checkout modes inherited from a
+                # controller's umask. The source bytes remain bound by the run.
+                for script, file_mode in ((source / 'jobfill_fixture_runner.sh', 0o640),
+                                     (source / 'jobfill_fixture_worker.py', 0o750),
+                                     (verifier, 0o640)):
+                    data = script.read_bytes()
+                    if hashlib.sha256(data).hexdigest() != self._jobfill_initial['source_sha256'][script.name]:
+                        raise ValueError('fixture source changed during launch')
+                    snapshot = inp / script.name
+                    snapshot.write_bytes(data)
+                    snapshot.chmod(file_mode)
+                verifier = inp / verifier.name
                 mounts = [*mounts, (str(control), '/job/fixture-control', 'ro'),
-                          (str(source / 'jobfill_fixture_runner.sh'), '/opt/proctor/jobfill/jobfill_fixture_runner.sh', 'ro'),
-                          (str(source / 'jobfill_fixture_worker.py'), '/opt/proctor/jobfill/jobfill_fixture_worker.py', 'ro')]
+                          (str(inp / 'jobfill_fixture_runner.sh'), '/opt/proctor/jobfill/jobfill_fixture_runner.sh', 'ro'),
+                          (str(inp / 'jobfill_fixture_worker.py'), '/opt/proctor/jobfill/jobfill_fixture_worker.py', 'ro')]
             wrapper = inp / 'mock-skill-wrapper.sh'
             wrapper.write_text(
                 '#!/bin/bash\n'
                 f'python3 /opt/proctor/mock/skill-verifier.py {pin} '
                 '< /job/in/skill-payload.json > /job/out/skill-evidence.json || exit 78\n'
                 'exec bash /opt/proctor/mock/original.sh\n', encoding='ascii')
+            if self.jobfill_release_dirs is not None:
+                # Docker runs the fixture as a distinct UID in the service group.
+                # These are read-only inputs, never writable control files.
+                for path in (inp / 'skill-payload.json', inp / 'skill-pin',
+                             inp / 'fixture-skill.txt', original, wrapper):
+                    path.chmod(0o640)
             mounts = [*mounts,
                       (str(wrapper), '/opt/proctor/mock/mock.sh', 'ro'),
                       (str(original), '/opt/proctor/mock/original.sh', 'ro'),
-                      (str(Path(__file__).with_name('mock_skill_worker.py')),
-                       '/opt/proctor/mock/skill-verifier.py', 'ro')]
+                      (str(verifier), '/opt/proctor/mock/skill-verifier.py', 'ro')]
         return super().launch(job, project, phase, mode, mounts, env,
                               network=network, minutes=minutes,
                               tmpfs_work=tmpfs_work, kind=kind)

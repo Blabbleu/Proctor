@@ -189,7 +189,10 @@ class LocalTransport:
                     detached = '/job/fixture-control' in mounts
                     expected_original = (Path(mounts['/job/in']) / 'jobfill-original.sh' if detached
                                          else ROOT / 'runner/mock/mock.sh')
-                    if (Path(mounts['/opt/proctor/mock/skill-verifier.py']).resolve() != ROOT / 'proctor/mock_skill_worker.py'
+                    expected_verifier = (Path(mounts['/job/in']) / 'mock_skill_worker.py' if detached
+                                         else ROOT / 'proctor/mock_skill_worker.py')
+                    if (Path(mounts['/opt/proctor/mock/skill-verifier.py']).resolve() != expected_verifier
+                            or expected_verifier.read_bytes() != (ROOT / 'proctor/mock_skill_worker.py').read_bytes()
                             or Path(mounts['/opt/proctor/mock/original.sh']).resolve() != expected_original):
                         raise ValueError('unexpected mock skill executable')
                     wrapper = Path(mounts['/opt/proctor/mock/mock.sh']).read_text()
@@ -209,8 +212,10 @@ class LocalTransport:
                     if detached:
                         for dest, filename in (('/opt/proctor/jobfill/jobfill_fixture_runner.sh', 'jobfill_fixture_runner.sh'),
                                                ('/opt/proctor/jobfill/jobfill_fixture_worker.py', 'jobfill_fixture_worker.py')):
+                            snapshot = Path(mounts['/job/in']) / filename
                             if (dest not in mounts or mounts[dest] + ':' + dest + ':ro' not in spec
-                                    or Path(mounts[dest]).resolve() != ROOT / 'examples' / filename):
+                                    or Path(mounts[dest]).resolve() != snapshot
+                                    or snapshot.read_bytes() != (ROOT / 'examples' / filename).read_bytes()):
                                 raise ValueError('unexpected detached fixture mount')
                         if mounts['/job/fixture-control'] + ':/job/fixture-control:ro' not in spec:
                             raise ValueError('fixture control must be read-only')

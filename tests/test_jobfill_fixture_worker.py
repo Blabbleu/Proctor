@@ -1,6 +1,7 @@
 """Actual subprocess contracts for the fixed JobFill fixture worker."""
 import json
 import os
+import stat
 from pathlib import Path
 import shlex
 import subprocess
@@ -65,7 +66,7 @@ class FixtureWorkerTests(unittest.TestCase):
         self.assertFalse((self.out / 'report.json').exists())
         self.assertFalse((self.out / 'worker.jsonl').exists())
 
-    def start_runner_adapter(self, control, role='title', attempt='attempt-1'):
+    def start_runner_adapter(self, control, role='title', attempt='attempt-1', restrictive=False):
         self.assertTrue(RUNNER_ADAPTER.is_file(), 'fixture runner adapter missing')
         self.assertTrue(os.access(RUNNER_ADAPTER, os.X_OK), 'fixture runner adapter must be executable')
         # A fixed launcher plays original.sh; the runner invokes bash with no
@@ -76,9 +77,37 @@ class FixtureWorkerTests(unittest.TestCase):
         script = 'bash "$1" > "$2/worker.jsonl" 2> "$2/worker.stderr"'
         child = subprocess.Popen(['bash', '-c', script, 'runner', str(launcher), str(self.out)],
                                  cwd=self.work, env={'PATH': '/usr/bin:/bin', 'PROCTOR_ATTEMPT': attempt},
-                                 stdin=subprocess.DEVNULL)
+                                 stdin=subprocess.DEVNULL,
+                                 preexec_fn=(lambda: os.umask(0o077)) if restrictive else None)
         self.children.append(child)
         return child
+
+    def test_runner_group_readable_under_restrictive_umask(self):
+        control = self.root / 'control'
+        control.mkdir(mode=0o750)
+        control.chmod(0o750)
+        # Mirror the real launch's setgid output mount so child group ownership
+        # propagates to the adapter's attempt directory and protocol files.
+        self.out.chmod(0o2770)
+        child = self.start_runner_adapter(control, restrictive=True)
+        ready_path = self.adapter_ready(child)
+        self.assertEqual(stat.S_IMODE(ready_path.parent.stat().st_mode), 0o2750)
+        self.assertEqual(ready_path.stat().st_gid, self.out.stat().st_gid)
+        self.assertEqual(stat.S_IMODE(ready_path.stat().st_mode), 0o640)
+        ready = json.loads(ready_path.read_text())
+        release = control / 'release.tmp'
+        release.write_text(json.dumps({k: ready[k] for k in ('job_id', 'attempt', 'role', 'nonce')}))
+        release.chmod(0o640)
+        release.replace(control / 'release')
+        self.assertEqual(stat.S_IMODE((control / 'release').stat().st_mode), 0o640)
+        self.assertEqual(child.wait(timeout=5), 0, (self.out / 'worker.stderr').read_text())
+        self.assertEqual(stat.S_IMODE((self.out / 'report.json').stat().st_mode), 0o640)
+        self.assertEqual(stat.S_IMODE(control.stat().st_mode), 0o750)
+        self.assertEqual(json.loads((self.out / 'report.json').read_text()), {'status': 'done'})
+        art = self.root / 'artifacts'; art.mkdir(mode=0o700)
+        from proctor.supervisor import collect_worker_output
+        self.assertEqual(collect_worker_output(self.out, art, 0, 1)['report.json'], 'collected')
+        self.assertEqual(stat.S_IMODE((art / 'worker-r0.report.json').stat().st_mode), 0o660)
 
     def test_runner_redirection_waits_for_bound_release_then_publishes(self):
         control = self.root / 'control'
@@ -303,6 +332,28 @@ class FixtureWorkerTests(unittest.TestCase):
         self.ready(child)
         self.assertNotEqual(child.wait(timeout=3), 0)
         self.assert_no_completion()
+
+    def test_detached_refuses_outputs_created_after_ready(self):
+        control = self.root / 'control'
+        control.mkdir()
+        for name in ('worker.jsonl', 'report.json'):
+            with self.subTest(name=name):
+                child = self.start_detached(control)
+                self.ready(child)
+                ready = json.loads((self.out / 'ready').read_text())
+                late = self.out / name
+                late.write_text('preserve')
+                release = {k: ready[k] for k in ('job_id', 'attempt', 'role', 'nonce')}
+                (control / 'release.tmp').write_text(json.dumps(release))
+                (control / 'release.tmp').replace(control / 'release')
+                try:
+                    self.assertNotEqual(child.wait(timeout=5), 0)
+                    self.assertEqual(late.read_text(), 'preserve')
+                finally:
+                    for path in self.out.iterdir():
+                        path.unlink()
+                    (control / 'release').unlink()
+                    (self.work / 'title.py').write_bytes(BASE)
 
     def test_detached_refuses_preexisting_release_before_edit(self):
         control = self.root / 'control'
