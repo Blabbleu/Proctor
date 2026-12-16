@@ -50,6 +50,185 @@ class FixtureWorkerTests(unittest.TestCase):
             time.sleep(.01)
         self.assertTrue((self.out / 'ready').exists(), 'child failed to reach ready barrier')
 
+    def start_detached(self, control, *, job='job-1', attempt='attempt-1', timeout='2', role='title'):
+        child = subprocess.Popen([str(WORKER), role, str(self.out), str(self.skill),
+                                  '--detached', str(control), job, attempt, timeout],
+                                 cwd=self.work, env={'PATH': '/usr/bin:/bin'},
+                                 stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                 preexec_fn=lambda: os.close(0))
+        self.children.append(child)
+        return child
+
+    def assert_no_completion(self):
+        self.assertFalse((self.out / 'report.json').exists())
+        self.assertFalse((self.out / 'worker.jsonl').exists())
+
+    def test_detached_worker_requires_matching_release(self):
+        control = self.root / 'control'
+        control.mkdir()
+        child = self.start_detached(control)
+        self.ready(child)
+        # The closed descriptor may be reused for the control directory by os.open.
+        fd0 = Path('/proc', str(child.pid), 'fd', '0')
+        self.assertTrue(not fd0.exists() or fd0.samefile(control), 'unexpected stdin descriptor')
+        ready = json.loads((self.out / 'ready').read_text())
+        self.assertEqual((ready['job_id'], ready['attempt'], ready['role']), ('job-1', 'attempt-1', 'title'))
+        self.assertRegex(ready['nonce'], r'^[0-9a-f]{64}$')
+        self.assertEqual((self.work / 'title.py').read_bytes(), OUTPUT)
+        self.assertIsNone(child.poll())
+        self.assertFalse((self.out / 'report.json').exists())
+        release = {key: ready[key] for key in ('job_id', 'attempt', 'role', 'nonce')}
+        (control / 'release.tmp').write_text(json.dumps(release))
+        (control / 'release.tmp').replace(control / 'release')
+        self.assertEqual(child.wait(timeout=5), 0)
+        self.assertEqual(json.loads((self.out / 'report.json').read_text()), {'status': 'done'})
+        self.assertEqual(json.loads((self.out / 'worker.jsonl').read_text()), {'type': 'result', 'subtype': 'mock'})
+
+    def test_detached_company_role_releases_with_bound_identity(self):
+        control = self.root / 'control'
+        control.mkdir()
+        child = self.start_detached(control, role='company', job='job-2', attempt='2')
+        self.ready(child)
+        ready = json.loads((self.out / 'ready').read_text())
+        self.assertEqual((ready['job_id'], ready['attempt'], ready['role']), ('job-2', '2', 'company'))
+        self.assertEqual((self.work / 'title.py').read_bytes(), BASE)
+        self.assertEqual((self.work / 'company.py').read_bytes(), OUTPUT)
+        release = {key: ready[key] for key in ('job_id', 'attempt', 'role', 'nonce')}
+        (control / 'release.tmp').write_text(json.dumps(release))
+        (control / 'release.tmp').replace(control / 'release')
+        self.assertEqual(child.wait(timeout=5), 0)
+        self.assertEqual(json.loads((self.out / 'report.json').read_text()), {'status': 'done'})
+
+    def test_detached_rejects_bad_releases(self):
+        control = self.root / 'control'
+        control.mkdir()
+        for case in ('job_id', 'attempt', 'role', 'nonce', 'extra', 'missing',
+                     'duplicate', 'invalid_utf8', 'oversize', 'symlink', 'fifo'):
+            with self.subTest(case=case):
+                child = self.start_detached(control)
+                self.ready(child)
+                ready = json.loads((self.out / 'ready').read_text())
+                release = {key: ready[key] for key in ('job_id', 'attempt', 'role', 'nonce')}
+                if case in release:
+                    release[case] = 'wrong'
+                elif case == 'extra':
+                    release['extra'] = 'wrong'
+                elif case == 'missing':
+                    del release['role']
+                if case == 'duplicate':
+                    data = (json.dumps(release)[:-1] + ', "role": "title"}').encode()
+                elif case == 'invalid_utf8':
+                    data = b'\xff'
+                elif case == 'oversize':
+                    data = b' ' * 4097
+                else:
+                    data = json.dumps(release).encode()
+                path = control / 'release'
+                if case == 'symlink':
+                    target = control / 'target'
+                    target.write_bytes(data)
+                    path.symlink_to(target)
+                elif case == 'fifo':
+                    os.mkfifo(path)
+                else:
+                    temp = control / 'release.tmp'
+                    temp.write_bytes(data)
+                    temp.replace(path)
+                self.assertNotEqual(child.wait(timeout=5), 0)
+                self.assert_no_completion()
+                path.unlink()
+                if (control / 'target').exists():
+                    (control / 'target').unlink()
+                (self.out / 'ready').unlink()
+                (self.work / 'title.py').write_bytes(BASE)
+
+    def test_detached_timeout_produces_no_completion(self):
+        control = self.root / 'control'
+        control.mkdir()
+        child = self.start_detached(control, timeout='.15')
+        self.ready(child)
+        self.assertNotEqual(child.wait(timeout=3), 0)
+        self.assert_no_completion()
+
+    def test_detached_refuses_preexisting_release_before_edit(self):
+        control = self.root / 'control'
+        control.mkdir()
+        (control / 'release').write_text('{}')
+        child = self.start_detached(control)
+        self.assertNotEqual(child.wait(timeout=3), 0)
+        self.assertFalse((self.out / 'ready').exists())
+        self.assertEqual((self.work / 'title.py').read_bytes(), BASE)
+        self.assert_no_completion()
+
+    def test_detached_refuses_stale_output_without_overwriting(self):
+        control = self.root / 'control'
+        control.mkdir()
+        for name in ('ready', 'ready.tmp', 'report.json', 'worker.jsonl'):
+            with self.subTest(name=name):
+                stale = self.out / name
+                stale.write_text('stale')
+                child = self.start_detached(control)
+                self.assertNotEqual(child.wait(timeout=3), 0)
+                self.assertEqual(stale.read_text(), 'stale')
+                self.assertEqual((self.work / 'title.py').read_bytes(), BASE)
+                self.assertEqual(sorted(p.name for p in self.out.iterdir()), [name])
+                stale.unlink()
+
+    def test_detached_skill_and_edit_failure_never_publish_ready(self):
+        control = self.root / 'control'
+        control.mkdir()
+        self.skill.write_bytes(b'wrong')
+        child = self.start_detached(control)
+        self.assertNotEqual(child.wait(timeout=3), 0)
+        self.assertFalse((self.out / 'ready').exists())
+        self.assertEqual((self.work / 'title.py').read_bytes(), BASE)
+        self.assert_no_completion()
+        self.skill.write_bytes(SKILL)
+        (self.work / 'title.py').chmod(0o444)
+        try:
+            child = self.start_detached(control)
+            self.assertNotEqual(child.wait(timeout=3), 0)
+            self.assertFalse((self.out / 'ready').exists())
+            self.assertEqual((self.work / 'title.py').read_bytes(), BASE)
+            self.assert_no_completion()
+        finally:
+            (self.work / 'title.py').chmod(0o644)
+
+    def test_detached_nonce_is_fresh_for_same_attempt(self):
+        control = self.root / 'control'
+        control.mkdir()
+        first = self.start_detached(control, timeout='.15')
+        self.ready(first)
+        old = json.loads((self.out / 'ready').read_text())
+        self.assertNotEqual(first.wait(timeout=3), 0)
+        self.assert_no_completion()
+        (self.out / 'ready').unlink()
+        (self.work / 'title.py').write_bytes(BASE)
+        second = self.start_detached(control)
+        self.ready(second)
+        ready = json.loads((self.out / 'ready').read_text())
+        self.assertNotEqual(old['nonce'], ready['nonce'])
+        replay = {key: old[key] for key in ('job_id', 'attempt', 'role', 'nonce')}
+        (control / 'release.tmp').write_text(json.dumps(replay))
+        (control / 'release.tmp').replace(control / 'release')
+        self.assertNotEqual(second.wait(timeout=3), 0)
+        self.assert_no_completion()
+
+    def test_detached_rejects_invalid_timeouts_and_control_alias(self):
+        control = self.root / 'control'
+        control.mkdir()
+        for timeout in ('0', '-1', 'nan', 'inf', '61', 'bad'):
+            with self.subTest(timeout=timeout):
+                child = self.start_detached(control, timeout=timeout)
+                self.assertNotEqual(child.wait(timeout=3), 0)
+                self.assertFalse((self.out / 'ready').exists())
+                self.assertEqual((self.work / 'title.py').read_bytes(), BASE)
+                self.assert_no_completion()
+        child = self.start_detached(self.out)
+        self.assertNotEqual(child.wait(timeout=3), 0)
+        self.assertFalse((self.out / 'ready').exists())
+        self.assert_no_completion()
+
     def test_title_worker_holds_until_explicit_release(self):
         child = self.start('title')
         self.ready(child)
