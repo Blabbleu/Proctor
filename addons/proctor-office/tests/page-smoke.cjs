@@ -23,6 +23,7 @@ const fixtureJob = {
   events: [{ ts: 1, kind: "launch" }],
 };
 async function main() {
+  let missingFloor;
   assert.ok(fs.existsSync(entry), "pixel office desktop entry not implemented");
   const data = process.argv[2]
     ? JSON.parse(fs.readFileSync(process.argv[2]))
@@ -166,6 +167,107 @@ async function main() {
     await local.close();
     console.log('PASS offline onboarding, receipt validation and registration');
 
+    // Exercise both consumers against a synthetic, changing verified console pin.
+    {
+    const scoped = await browser.newPage();
+    const floorRequests=[];
+    // Exercise the actual FastAPI router in-process, without a listening service.
+    missingFloor = JSON.parse(execFileSync(process.env.OFFICE_TEST_PYTHON || 'python3',['-c', `
+import importlib.util, json, sys
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
+spec = importlib.util.spec_from_file_location('office_api', sys.argv[1])
+m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m)
+m.discover = lambda: (None, {'key':'none','status':'not-detected','unit':None})
+app = FastAPI(); app.include_router(m.router)
+r = TestClient(app).get('/floor', params={'instance':'alpha'})
+print(json.dumps({'status':r.status_code,'body':r.json()}))
+`,path.resolve(__dirname,'../dashboard/plugin_api.py')],{encoding:'utf8'}));
+    assert.equal(missingFloor.status,409);
+    assert.equal(missingFloor.body.detail,'Instance changed; reopen the current floor.');
+    let pin='alpha', floorMode='ok', floorGate=null, releaseFloor=null;
+    const instance=key=>({key,unit:key+'.service',status:'running'});
+    const occupant=key=>({...fixtureJob,id:key+'-job',title:key+' occupant'});
+    await scoped.exposeFunction('read',async p=>{
+      if(p==='/console') return {instance:pin==='none'?{key:'none',unit:null,status:'not-detected'}:instance(pin),controls:pin!=='none',projects:[]};
+      if(p.startsWith('/floor')) {
+        const selected=new URL(p,'https://fixture.invalid').searchParams.get('instance');
+        floorRequests.push(selected);
+        const mode=floorMode, gate=floorGate, requested=selected;
+        if(gate) await gate;
+        if(mode==='error') throw Error('synthetic floor error');
+        if(requested!==pin) throw Object.assign(Error('HTTP '+missingFloor.status+' '+missingFloor.body.detail),{status:missingFloor.status});
+        const key=mode==='wrong'?'wrong':requested || 'alpha';
+        return {instance:instance(key),active:[occupant(key)],waiting:[],recent:[],observed_at:1};
+      }
+      if(p.startsWith('/runs?')) return {rows:[],next:null};
+      if(p.startsWith('/approvals?')) return {counts:{pending:0},rows:[],can_decide:false};
+      if(p.startsWith('/storage?')) return {instance:pin,observed_at:Date.now()/1000,status:'unknown',available_bytes:null,threshold_bytes:null,reserved_bytes:null,preview_eligible_bytes:null,last_recovered_bytes:null};
+      throw Error('unexpected fixture request '+p);
+    });
+    await scoped.setContent('<main></main>');
+    await scoped.addScriptTag({content:built.outputFiles[0].text});
+    await scoped.locator('.pc-rail').getByText('alpha occupant').waitFor({state:'attached',timeout:3000});
+    assert.ok(floorRequests.length && floorRequests.every(x=>x==='alpha'),'rail must query the verified instance');
+    await scoped.getByRole('tab',{name:'Signal House'}).click();
+    await scoped.getByRole('button',{name:/Inspect alpha-job/}).waitFor({timeout:3000});
+    assert.ok(floorRequests.length>=2 && floorRequests.every(x=>x==='alpha'),'house must query the verified instance');
+    floorMode='wrong';
+    await scoped.getByRole('button',{name:'Refresh',exact:true}).click();
+    await scoped.getByText('Office unavailable.',{exact:false}).waitFor({timeout:3000});
+    assert.equal(await scoped.getByRole('button',{name:/Inspect (alpha|wrong)-job/}).count(),0,'wrong instance clears occupants');
+    floorMode='ok';
+    await scoped.getByRole('button',{name:'Refresh',exact:true}).click();
+    await scoped.getByRole('button',{name:/Inspect alpha-job/}).waitFor({timeout:3000});
+    pin='none';
+    await scoped.getByRole('button',{name:'Refresh',exact:true}).click();
+    await scoped.getByText('Office unavailable.',{exact:false}).waitFor({timeout:3000});
+    assert.equal(await scoped.getByRole('button',{name:/Inspect alpha-job/}).count(),0,'409 clears house occupants');
+    assert.equal(await scoped.getByText('Controls enabled',{exact:true}).count(),0,'409 locks console controls');
+    await scoped.getByRole('button',{name:'Refresh console'}).click();
+    await scoped.getByText('No local supervisor ledger found.',{exact:false}).waitFor({timeout:3000});
+    pin='alpha';
+    await scoped.getByRole('button',{name:'Refresh console'}).click();
+    await scoped.getByText('alpha.service',{exact:false}).first().waitFor({timeout:3000});
+    await scoped.getByRole('tab',{name:'Signal House'}).click();
+    await scoped.getByRole('button',{name:/Inspect alpha-job/}).waitFor({timeout:3000});
+    floorGate=new Promise(resolve=>{releaseFloor=resolve});
+    const countBefore=floorRequests.length;
+    await scoped.getByRole('button',{name:'Refresh',exact:true}).click();
+    for(let i=0;i<100 && floorRequests.length===countBefore;i++) await scoped.waitForTimeout(20);
+    assert.ok(floorRequests.length>countBefore,'old floor request started');
+    pin='beta';
+    await scoped.getByRole('button',{name:'Refresh console'}).click();
+    await scoped.getByText('beta.service',{exact:false}).first().waitFor({timeout:3000});
+    assert.equal(await scoped.getByRole('button',{name:/Inspect alpha-job/}).count(),0,'instance change clears old occupants');
+    floorGate=null; releaseFloor();
+    await scoped.waitForTimeout(200);
+    assert.equal(await scoped.getByRole('button',{name:/Inspect alpha-job/}).count(),0,'late old response cannot restore occupants');
+    await scoped.getByRole('tab',{name:'Signal House'}).click();
+    await scoped.getByRole('button',{name:/Inspect beta-job/}).waitFor({timeout:3000});
+    assert.ok(floorRequests.includes('beta'),'new selected instance is queried');
+    floorMode='error';
+    await scoped.getByRole('button',{name:'Refresh',exact:true}).click();
+    await scoped.getByText('Office unavailable.',{exact:false}).waitFor({timeout:3000});
+    assert.equal(await scoped.getByRole('button',{name:/Inspect beta-job/}).count(),0,'errors clear occupants');
+    floorMode='wrong';
+    await scoped.getByRole('tab',{name:'Runs'}).click();
+    await scoped.locator('.pc-rail').getByText('Activity unavailable: snapshot does not match this instance.',{exact:true}).waitFor({state:'attached',timeout:3000});
+    assert.equal(await scoped.locator('.pc-rail').getByText(/wrong occupant|beta occupant/).count(),0,'rail rejects mismatched instance');
+    assert.equal(await scoped.getByText('Controls enabled',{exact:true}).count(),0,'rail mismatch locks console controls');
+    pin='none'; floorMode='ok';
+    await scoped.getByRole('button',{name:'Refresh console'}).click();
+    await scoped.getByText('No local supervisor ledger found.',{exact:false}).waitFor({timeout:3000});
+    const noPinCount=floorRequests.length;
+    await scoped.getByRole('tab',{name:'Signal House'}).click();
+    await scoped.waitForTimeout(250);
+    assert.equal(floorRequests.length,noPinCount,'missing pin never queries floor');
+    assert.ok(await scoped.getByRole('button',{name:'Refresh',exact:true}).isDisabled(),'missing pin cannot refresh floor');
+    assert.equal(await scoped.locator('[data-sprite]').count(),0,'missing pin has no occupants');
+    await scoped.close();
+    console.log('PASS floor queries pin both views and reject stale, wrong-instance and error snapshots');
+    }
+
     const page = await browser.newPage({
         viewport: { width: 930, height: 790 },
       }),
@@ -210,6 +312,12 @@ async function main() {
       }
       if(online && p==='/workflows/advance') {workflowPosts.push(o.body); assert.equal(o.method,'POST'); if(workflowMode==='error') throw Error('HTTP 409 conflict'); return {ok:true};}
       if(online && p==='/approvals/decide'){assert.equal(o.method,'POST');assert.equal(o.body.ticket,'owner-only');assert.equal(o.body.card,'c1');assert.equal(o.body.decision,'approve');decided=true;return {recorded:true,card:'c1',decision:'approve'};}
+      if(online && p.startsWith('/floor?')) {
+        const requested=new URL(p,'https://t.invalid').searchParams.get('instance');
+        if(data.instance.key==='none') throw Object.assign(Error('HTTP '+missingFloor.status+' '+missingFloor.body.detail),{status:missingFloor.status});
+        assert.equal(requested,data.instance.key);
+        return data;
+      }
       if(online && p.startsWith("/runs?")) return {rows:[{...fixtureJob,project:"app"}],next:null};
       if(online && p==="/actions/submit") {assert.equal(o.method,"POST");assert.equal(o.body.project,"app");assert.equal(o.body.ticket,"fixture-control");submitted++;return {id:"j1207-123abc",state:"queued"};}
       if(online && p==="/actions/cancel"){assert.equal(o.body.job,"sample-1");assert.equal(o.body.project,"app");cancelled++;return {id:o.body.job,cancel_requested:1};}
@@ -806,6 +914,11 @@ async function main() {
     data.instance = { key: "none", status: "not-detected", unit: null };
     data.active = [];
     await page.getByRole("button", { name: "Refresh", exact:true }).click();
+    await page.getByText('Office unavailable.',{exact:false}).waitFor();
+    assert.equal(await page.getByRole('button',{name:/Inspect J/}).count(),0);
+    await page.getByRole('button',{name:'Refresh console'}).click();
+    await page.getByText('No local supervisor ledger found.',{exact:false}).waitFor();
+    await page.getByRole('tab',{name:'Signal House',exact:true}).click();
     await page
       .getByText("Looking for a local supervisor…", { exact: true })
       .waitFor();

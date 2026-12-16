@@ -1,15 +1,20 @@
-function Office({ ctx, connection, profile }) {
+let officeMountSequence = 0;
+function Office({ ctx, connection, profile, inst, online, onFloorFault }) {
+  const [mount] = useState(() => ++officeMountSequence);
+  const instance = typeof inst?.key === 'string' && inst.key && inst.key !== 'none' ? inst.key : null;
+  const enabled = !!instance && online && connection != null;
   const same = () =>
+    enabled &&
     connection === host.state.connectionId.get() &&
     profile === host.state.profile.get();
   const q = useQuery({
-    queryKey: [ID, connection, profile],
-    enabled: connection != null,
+    queryKey: [ID, 'house-floor', connection, profile, instance, mount, online],
+    enabled,
     queryFn: async () => {
       if (!same()) throw Error("Connection changed");
-      const d = await ctx.rest("/floor", { timeoutMs: 8000 });
+      const d = await ctx.rest("/floor?" + new URLSearchParams({instance}), { timeoutMs: 8000 });
       if (
-        !same() ||
+        !same() || d?.instance?.key !== instance ||
         !Array.isArray(d?.active) ||
         !Array.isArray(d?.recent) ||
         !Array.isArray(d?.waiting)
@@ -22,9 +27,9 @@ function Office({ ctx, connection, profile }) {
     networkMode: "always",
     refetchIntervalInBackground: false,
   });
-  const instance = q.data?.instance?.key;
+  useLayoutEffect(()=>{ if (q.isError) onFloorFault(true); else if (q.isSuccess) onFloorFault(false); },[q.isError, q.isSuccess, onFloorFault]);
   return h(House, {
-    key: instance || "pending",
+    key: JSON.stringify([instance, enabled, q.isError]),
     reader: async (id, before) => {
       if (!same()) throw Error("Connection changed");
       const r = await ctx.rest(
@@ -46,10 +51,10 @@ function Office({ ctx, connection, profile }) {
       return r;
     },
     scope: [connection, profile, instance],
-    live: q.data,
-    stale: q.isError,
-    refresh: () => q.refetch(),
+    live: enabled && !q.isError && q.data?.instance?.key === instance ? q.data : online && inst?.key === 'none' ? {instance:inst,active:[],waiting:[],recent:[]} : null,
+    stale: (!enabled && inst?.key !== 'none') || !online || q.isError,
+    refresh: () => { if (enabled) q.refetch(); },
     busy: q.isFetching,
-    connected: connection != null,
+    connected: enabled,
   });
 }
