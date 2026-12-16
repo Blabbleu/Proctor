@@ -11,6 +11,51 @@ One sidebar entry, **Proctor**, with six views:
 
 The unified package keeps the `proctor-office` ID and `/proctor-office` route so an existing installation upgrades in place. Install `plugin.yaml`, `__init__.py`, `dashboard/` and `desktop/plugin.js` under `$HERMES_HOME/plugins/proctor-office/` on the gateway; enable with `hermes plugins enable proctor-office --no-allow-tool-override`. On a separate Desktop machine install the Desktop-only release from [Blabbleu/proctor-office](https://github.com/Blabbleu/proctor-office) via **Capabilities → Plugins → Install from Git → Desktop**. Updating the gateway does not replace the PC’s local renderer. No new port or supervisor restart.
 
+### Offline bundle staging (no installation)
+
+From a reviewed Proctor checkout, as an ordinary user, choose a **new** bundle
+path in a private directory outside the checkout. For an upgrade, first obtain
+an operator-verified, complete copy of the *currently paired* Office gateway
+package and Desktop renderer in the same `plugin.yaml`, `__init__.py`,
+`dashboard/`, `desktop/plugin.js` layout. This copy must be outside the checkout;
+do not point the command at an active profile. Then run this one command:
+
+```sh
+python3 -B scripts/office_bundle_stage.py --output /path/to/private/new-bundle --previous-office /path/to/private/previous-office
+```
+
+For a clean client omit `--previous-office`. The output contains
+`candidate/proctor-office/` (gateway backend and Desktop renderer), the pinned
+adapter under `candidate/proctor/`, and, when supplied, the paired previous
+Office files under `previous/proctor-office/`. The manifest records hashes,
+original source modes and the stable Office identity `proctor-office`; the
+adapter is a separate CLI plugin, not a second Office navigation entry. The
+renderer bytes are copied unchanged. The previous copy is only as trustworthy
+and correctly paired as the operator's source; identity checks do not establish
+provenance or compatibility. Protect the bundle and its manifest together;
+hashes are not signatures. Private bundle files are mode 0600; `source_modes`
+records the source modes, not the staging modes.
+
+This is **staging, not an installer or rollback operation**. It does not read or
+edit a Hermes profile, enable plugins, change existing permissions, connect to a
+server, install a worker, or invoke Desktop. It refuses an existing output or an
+incomplete/wrong-ID previous package. Use trusted, non-concurrently-changing
+local source and output directories; it is not a defense against a hostile user
+with access to those directories. A fake-client test exercises replacement by
+ID and restoration of both old renderer and backend without altering fixture
+settings or existing file modes; it does not establish real Hermes upgrade,
+atomicity, enablement or rollback behavior.
+
+Before claiming an actual install/upgrade, qualify the reviewed bundle with the
+real, pinned Hermes installer and Desktop in disposable clean and existing
+profiles: compare exact settings and modes before/after, one navigation entry,
+repeated upgrade, and a paired backend/renderer restoration; separately verify
+an authenticated connected instance and wrong-instance holds. Do not equate
+local staging with publication, deployment, or an operational worker. Follow
+the existing install instructions above only after that qualification and
+explicit authorization. Local demo data is synthetic, a saved receipt is an
+unverified snapshot, and the connected experience is a separate live view.
+
 ### Local first-run experiences
 
 **Explore locally**, above the existing workspace, offers a synthetic **Local demo**, a **Saved receipt**, and a return to the **Connected experience**. The connected workspace remains the default. Local modes unmount the connected workspace: they do not upload or persist the selection, query the gateway, or offer live controls. The demo reuses Signal House sample assignments; it is not a real supervisor. Returning to connected mode resumes its normal reads and permissions. Already in-flight connected requests may finish after switching.

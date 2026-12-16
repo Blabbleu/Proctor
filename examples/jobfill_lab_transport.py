@@ -170,17 +170,9 @@ class LocalTransport:
             elif phase == 'worker-r0':
                 role = self.roles[jid]
                 out = mounts['/job/out']
-                script = ("import hashlib,json,os,pathlib,sys,time\n"
-                          "out,role,content,skill,pin=sys.argv[1:]\n"
-                          "digest=hashlib.sha256(pathlib.Path(skill).read_bytes()).hexdigest()\n"
-                          "if digest != pin: raise SystemExit('fixture skill digest mismatch')\n"
-                          "verified=time.time_ns()\n"
-                          "pathlib.Path(role+'.py').write_text(content)\n"
-                          "marker=pathlib.Path(out,'ready.tmp'); marker.write_text(json.dumps({'sha256':digest,'verified_ns':verified,'pid':os.getpid()})); marker.replace(pathlib.Path(out,'ready'))\n"
-                          "if not sys.stdin.readline(): raise SystemExit(1)\n"
-                          "pathlib.Path(out,'worker.jsonl').write_text(json.dumps({'type':'result','subtype':'mock'}))\n"
-                          "pathlib.Path(out,'report.json').write_text(json.dumps({'status':'done'}))\n")
-                argv = ['/usr/bin/python3', '-B', '-c', script, out, role, self.outputs[role], str(self.skill), SKILL_SHA256]
+                if role not in ('title', 'company'):
+                    raise ValueError('unexpected fixed worker role')
+                argv = [str(ROOT / 'examples/jobfill_fixture_worker.py'), role, out, str(self.skill)]
                 if '/opt/proctor/mock/mock.sh' in mounts:
                     spec = self.created[cid]
                     for dest in ('/job/in', '/opt/proctor/mock/mock.sh', '/opt/proctor/mock/original.sh', '/opt/proctor/mock/skill-verifier.py'):

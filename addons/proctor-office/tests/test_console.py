@@ -26,6 +26,71 @@ class Console(unittest.TestCase):
         ctx=patch.object(self.m,'discover',return_value=(self.path,self.inst));ctx.start();self.addCleanup(ctx.stop)
         app=FastAPI();app.include_router(self.m.router);self.client=TestClient(app);self.addCleanup(self.client.close)
 
+    def test_authenticated_connected_view_on_wal_fixture(self):
+        # This is an explicit test-host boundary, not Hermes authentication.
+        # The real router is mounted behind it, as it is behind its host in use.
+        from fastapi.responses import JSONResponse
+        app=FastAPI()
+        @app.middleware('http')
+        async def fixture_auth(request, call_next):
+            if request.headers.get('X-Fixture-Session') != 'connected':
+                return JSONResponse({'detail':'Fixture authentication required'},status_code=401)
+            return await call_next(request)
+        app.include_router(self.m.router)
+        client=TestClient(app);self.addCleanup(client.close)
+        headers={'X-Fixture-Session':'connected'}
+        etc=Path(self.tmp.name)/'etc'
+        for project in ('app','idle'):
+            directory=etc/'projects'/project;directory.mkdir(parents=True)
+            (directory/'project.toml').write_text('id="'+project+'"\nname="'+project.title()+'"\n')
+        layout=(etc,'/nonexistent/fixture-cli','fixture')
+        db=sqlite3.connect(self.path)
+        self.addCleanup(db.close)
+        self.assertEqual(db.execute('PRAGMA journal_mode=WAL').fetchone()[0].lower(),'wal')
+        job='j1207-000032';sha='a'*40
+        db.execute("UPDATE jobs SET state='implementing',candidate_commit=? WHERE id=?",(sha,job))
+        db.execute("INSERT INTO checks(job_id,stage,name,command,required,commit_sha,exit_code,duration,status,ts) VALUES(?,?,?,?,?,?,?,?,?,?)",
+                   (job,'validate-r1','unit','private command',1,sha,0,1.25,'pass',100))
+        db.commit()
+        before=list(db.iterdump())
+        with patch.object(self.m,'installation',return_value=layout):
+            for url in ('/console','/floor','/runs?instance=fixture','/jobs/'+job+'?instance=fixture'):
+                with self.subTest(anonymous=url):
+                    self.assertEqual(client.get(url).status_code,401)
+            response=client.get('/console',headers=headers)
+            self.assertEqual(response.status_code,200,response.text)
+            overview=response.json();self.assertEqual(overview['instance']['key'],'fixture')
+            projects={p['id']:p for p in overview['projects']}
+            self.assertTrue(projects['app']['registered'])
+            self.assertTrue(projects['idle']['registered']);self.assertEqual(projects['idle']['total'],0)
+            self.assertFalse(overview['controls']);self.assertIsNone(overview['ticket'])
+            ids=[];cursor=None
+            while True:
+                params={'instance':'fixture'}
+                if cursor is not None:params['before']=cursor
+                response=client.get('/runs',params=params,headers=headers)
+                self.assertEqual(response.status_code,200,response.text)
+                page=response.json();ids.extend(row['id'] for row in page['rows']);cursor=page['next']
+                if cursor is None:break
+            self.assertEqual(len(ids),54)
+            self.assertEqual(set(ids),{f'j1207-{n:06x}' for n in range(54)})
+            response=client.get('/floor',params={'instance':'fixture'},headers=headers)
+            self.assertEqual(response.status_code,200,response.text)
+            self.assertIn(job,{row['id'] for row in response.json()['active']})
+            response=client.get('/jobs/'+job,params={'instance':'fixture'},headers=headers)
+            self.assertEqual(response.status_code,200,response.text)
+            detail=response.json();self.assertEqual(detail['job']['candidate_commit'],sha)
+            self.assertEqual(detail['checks'],[dict(stage='validate-r1',name='unit',status='pass',required=1,exit_code=0,duration=1.25,commit_sha=sha)])
+            self.assertNotIn('private command',response.text)
+            payload=dict(instance='fixture',project='app',title='Disabled',goal='A valid isolated test goal',accept=['A valid acceptance criterion'],key='12345678-1234-1234-1234-123456789012')
+            self.assertEqual(client.post('/actions/submit',json=payload,headers=headers).status_code,403)
+            for url in ('/runs','/floor','/jobs/'+job):
+                with self.subTest(wrong_instance=url):
+                    self.assertEqual(client.get(url,params={'instance':'wrong'},headers=headers).status_code,409)
+                with self.subTest(stale_instance=url), patch.object(self.m,'discover',return_value=(self.path,dict(self.inst,key='new-instance'))):
+                    self.assertEqual(client.get(url,params={'instance':'fixture'},headers=headers).status_code,409)
+        self.assertEqual(list(db.iterdump()),before)
+
     def test_catalog_history_and_filters(self):
         c=self.client; r=c.get('/console');self.assertEqual(r.status_code,200)
         overview=r.json();self.assertFalse(overview['controls']);self.assertEqual(sum(p['total'] for p in overview['projects']),54)
