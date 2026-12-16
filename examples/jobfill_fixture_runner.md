@@ -17,58 +17,50 @@ or attempt directory is never replaced. An attempt directory remains after
 failure; reuse is refused, not cleaned up. A new attempt needs a new control
 directory with no `release` and fresh output state.
 
-## Future host launch arrangement
+## Lab-only launch seam
 
-No launch integration is supplied or enabled here. A future trusted host must
-explicitly opt in and arrange all mounts and fixed values; current
-`RunningPairSupervisor` mounts the ordinary mock as `original.sh`, **not** this
-adapter. The host must preserve the existing public skill-verifier wrapper at
-`/opt/proctor/mock/mock.sh`: it verifies the pinned public skill payload first,
-writes `/job/out/skill-evidence.json`, exits on failure, then executes
-`bash /opt/proctor/mock/original.sh`. Do not bypass or replace that wrapper.
-For a separately authorized fixture launch, mount a trusted read-only launcher
-at `/opt/proctor/mock/original.sh` instead of the regular mock, with literal,
-independently bound job and role values. For example, for one title job only:
+The default remains the ordinary mock. A trusted, exclusive offline lab caller
+may construct `RunningPairSupervisor` with `mock_skill_worker=True` and
+`jobfill_release_dirs={job_id: absolute_directory, ...}` for exactly the two
+admitted jobs. The pinned workflow roots must have the distinct roles `title`
+and `company`. Each directory must already exist, be canonical, distinct,
+owned by the controller UID and not group/world writable. The caller must
+provide trusted ancestors and arrange worker read/search access; a `0700`
+directory is not readable by a different runner UID. Read-only bind mounts,
+UID separation, kernel isolation and ancestor trust are **not** established by
+the offline tests.
 
-```bash
-#!/bin/bash
-exec bash /opt/proctor/fixture/jobfill_fixture_runner.sh \
-  title job-1 /job/out /opt/proctor/fixture/skill.txt /fixture-control 60
-```
+For worker mode only, the existing public verifier wrapper runs first and
+executes a generated fixed launcher after verification. The launcher uses the
+workflow-bound job and role; the real supervisor supplies `PROCTOR_ATTEMPT`.
+It mounts the fixed adapter and worker under `/opt/proctor/jobfill/`, the fixed
+fixture skill at `/job/in/fixture-skill.txt`, and the job's release directory at
+`/job/fixture-control`, all read-only. The fixture skill is separate from the
+public skill bundle. The lab rejects non-mock or networked workers, unexpected
+mounts and environment overrides. The run binding records mode, directory
+identity and fixture/wrapper source hashes; reopening with missing or changed
+inputs holds rather than changing mode. These checks assume exclusive trusted
+control of the paths, source files, ledger and host while the lab runs; they
+are not a defense against a hostile same-UID process or path replacement race.
 
-The host must substitute the exact real job ID as a fixed literal for that job,
-and use `company` instead of `title` for the other role. Never derive the job
-or role from untrusted workspace content. Mount these trusted files read-only:
-
-* `examples/jobfill_fixture_runner.sh` at
-  `/opt/proctor/fixture/jobfill_fixture_runner.sh`;
-* `examples/jobfill_fixture_worker.py` next to it at
-  `/opt/proctor/fixture/jobfill_fixture_worker.py` (executable);
-* the fixed fixture skill bytes at `/opt/proctor/fixture/skill.txt`: exactly
-  `Offline fixture instruction: normalize whitespace.\n` (including newline).
-  The worker independently checks its built-in SHA-256. This fixture skill is
-  separate from the public skill bundle verified by the outer wrapper.
-
-The normal supervisor must supply the **actual** `PROCTOR_ATTEMPT` environment
-value; the launcher must not set or guess it. Provision `/job/out` writable by
-the worker and initially free of `report.json` and the attempt subdirectory.
-Provision `/fixture-control` as a separate controller-owned directory, not
-under or containing `/work` or `/job/out`; the worker needs read-only access,
-while the controller writes the host side. The output directory and control
-directory must be private, trusted fixture paths, with the expected mount and
-ownership boundaries independently enforced. `/work` must contain the exact
-fixture files expected by the worker. The adapter cannot establish container,
-UID, mount, controller or network isolation.
+No release controller is wired into the demo or production dispatcher. An
+operator-controlled lab must supply the release below and its exact two-file
+fixture workspace. Each release directory is bound for the lifetime of the
+pair, and the adapter refuses a preexisting release: retry/repair with a fresh
+directory within that bound run is not supported. Do not remove the release
+or change the binding to force a retry. No Docker launch, runner-UID access,
+or full admitted pair lifecycle has been verified for this seam.
 
 After the outer public wrapper succeeds, runner `bash .../mock.sh >
 /job/out/worker.jsonl 2> /job/out/worker.stderr` invokes the launcher and
 adapter. The controller waits for
 `/job/out/fixture-$PROCTOR_ATTEMPT/ready`, checks the expected job, role and
 actual supervisor attempt, then atomically renames a UTF-8 JSON file into
-`/fixture-control/release` containing exactly `job_id`, `attempt`, `role`, and
+`/job/fixture-control/release` containing exactly `job_id`, `attempt`, `role`, and
 `nonce` from that ready marker. A mismatch, invalid release, preexisting
 release or timeout fails closed and publishes neither the report nor a result.
 The detached timeout is bounded to 0.05–60 seconds. Before release, the ready
 marker and fixture edit exist, but the runner's JSONL is empty and there is no
-report. This is an offline subprocess contract, not proof of a live host launch
-or public-wrapper-to-controller integration.
+report. Offline tests exercise the actual create arguments at a scripted Docker
+boundary and execute translated wrappers as local children; they do not prove
+container enforcement or an installed host launch.
