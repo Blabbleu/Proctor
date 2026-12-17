@@ -15,10 +15,71 @@ def enough_real_disk():
 
 
 class ServiceBoundaryTests(unittest.TestCase):
-    def invoke(self, script):
+    def invoke(self, script, timeout=90):
         proc = subprocess.run([sys.executable, '-B', '-c', script, str(ROOT / 'examples')],
-                              text=True, capture_output=True, timeout=90, env=os.environ.copy())
+                              text=True, capture_output=True, timeout=timeout, env=os.environ.copy())
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+
+    def test_fast_sibling_preflight_rejects_bad_evidence(self):
+        self.invoke('''
+import json, sqlite3, sys
+from types import SimpleNamespace
+from unittest import mock
+sys.path.insert(0, sys.argv[1])
+import hosted_jobfill_pair as hosted
+from proctor import db, supervisor
+from proctor.running_pair import RunningPairSupervisor
+
+for ids, pid, maximum_inspects in ((['a'*63, 'b'*64], 0, 0),
+                                   (['a'*64, 'B'*64], 0, 0),
+                                   (['a'*64, 'g'*64], 0, 0),
+                                   (['a'*64, 'a'*64], 0, 0),
+                                   (['a'*64, 'b'*64], 42, 1)):
+    conn = sqlite3.connect(':memory:')
+    conn.row_factory = sqlite3.Row
+    conn.execute('CREATE TABLE attempts (id TEXT, job_id TEXT, status TEXT, container TEXT, kind TEXT)')
+    conn.execute('CREATE TABLE detached_launches (attempt_id TEXT, container_id TEXT, retiring INTEGER, daemon_id TEXT)')
+    rows = {}
+    for i, cid in enumerate(ids):
+        jid, aid, name = 'job'+str(i), 'attempt'+str(i), 'container'+str(i)
+        rows[jid] = dict(id=jid, state='implementing', step='worker', round=0,
+                         cancel_requested=0, harness='mock', current_attempt=aid, phase_container=name)
+        conn.execute('INSERT INTO attempts VALUES (?,?,?,?,?)', (aid, jid, 'running', name, 'initial'))
+        conn.execute('INSERT INTO detached_launches VALUES (?,?,?,?)', (aid, cid, 0, 'daemon'))
+    gate = RunningPairSupervisor.__new__(RunningPairSupervisor)
+    ctx = {'jobs': list(rows)}
+    gate.conn, gate.pair, gate.startup_ready = conn, tuple(rows), True
+    gate._hosted_context, gate._hosted_transition = ctx, 'launch'
+    gate.tick = mock.Mock()
+    gate.enable_sibling_join_evidence = mock.Mock()
+    calls = []
+    def docker(*args, **kwargs):
+        calls.append(args)
+        if args[0] == 'info':
+            return SimpleNamespace(returncode=0, stdout='daemon')
+        assert args[0] == 'inspect'
+        i = len([x for x in calls if x[0] == 'inspect']) - 1
+        state = dict(Status='exited', Running=False, Paused=False, Restarting=False,
+                     Dead=False, ExitCode=0, Pid=pid)
+        labels = {'proctor.job': 'job'+str(i), 'proctor.attempt': 'attempt'+str(i),
+                  'proctor.phase': 'worker-r0'}
+        return SimpleNamespace(returncode=0, stdout='\\t'.join((ids[i], '/container'+str(i),
+                                   json.dumps(state), json.dumps(labels))))
+    with mock.patch.object(db, 'job', side_effect=lambda conn, jid: rows[jid]), \\
+         mock.patch.object(supervisor, 'docker', side_effect=docker):
+        try:
+            hosted.advance_sibling_checks(gate, ctx, phase='launch',
+                disposable_ack='I own this disposable Docker daemon')
+        except RuntimeError:
+            pass
+        else:
+            raise AssertionError('invalid evidence accepted')
+    assert len([x for x in calls if x[0] == 'inspect']) <= maximum_inspects, calls
+    gate.tick.assert_not_called()
+    gate.enable_sibling_join_evidence.assert_not_called()
+    assert gate._hosted_transition == 'held'
+    conn.close()
+''')
 
     def test_fast_inventory_safety_and_ack(self):
         self.invoke('''
@@ -250,9 +311,34 @@ with tempfile.TemporaryDirectory() as d:
                 assert all((Path(gate.jobfill_release_dirs[jid])/'release').exists() for jid in ctx['jobs'])
                 for cid in adapter.starts[2:]:
                     assert adapter.children[cid].wait(timeout=20)==0
+                hosted.advance_sibling_checks(gate, ctx, phase='launch', disposable_ack='I own this disposable Docker daemon')
+                rows=[db.job(gate.conn,jid) for jid in ctx['jobs']]
+                candidates=[row['candidate_commit'] for row in rows]
+                assert all(candidates) and len(set(candidates))==2
+                assert len(adapter.starts)==6
+                for cid in adapter.starts[4:6]:
+                    assert adapter.children[cid].wait(timeout=20)==0
+                hosted.advance_sibling_checks(gate, ctx, phase='collect', disposable_ack='I own this disposable Docker daemon')
+                for row in rows:
+                    checks=[tuple(r) for r in gate.conn.execute("SELECT name,commit_sha,exit_code,status,required FROM checks WHERE job_id=? AND stage='validate-r0'",(row['id'],))]
+                    assert checks==[('registered',row['candidate_commit'],0,'pass',1)], checks
+                    mirror=gate.job_mirror(row)
+                    for name in ('title','company'):
+                        content=lab.command('git','--git-dir',str(mirror),'show',row['candidate_commit']+':'+name+'.py').decode()
+                        assert content==(lab.OUTPUTS[name] if roles[row['id']]==name else lab.BASE_FILES[name])
+                    changed=lab.command('git','--git-dir',str(mirror),'diff','--name-only',ctx['base'],row['candidate_commit']).decode().splitlines()
+                    assert changed==[roles[row['id']]+'.py'], changed
+                from proctor.supervisor import Blocked
+                try:
+                    gate.verify_sibling_join_evidence(list(reversed(ctx['jobs'])))
+                except Blocked:
+                    pass
+                else:
+                    raise AssertionError('wrong sibling order accepted')
+                assert gate.verify_sibling_join_evidence(ctx['jobs']) is True
     finally:
         adapter.close()
-''')
+''', timeout=180)
 
     @unittest.skipUnless(enough_real_disk(), 'requires 25 GiB real available disk')
     def test_second_transfer_payload_drift_holds_before_either_launch(self):

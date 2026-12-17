@@ -70,7 +70,17 @@ exited successfully, the caller can pass it to the existing
 `tick_jobfill_pair_docker(gate, wait_seconds=15)` while still inside the context.
 That function verifies and collects both baseline reports, launches workers and
 performs the existing release barrier; it does not join or produce a receipt.
-The caller is responsible for bounded observation and process/container cleanup.
+After both workers exit successfully, `advance_sibling_checks(gate, context,
+phase='launch', disposable_ack='I own this disposable Docker daemon')` checks
+both bound exit claims and runs one tick to freeze candidates and launch their
+checks. After both validation containers exit successfully, call it again with
+`phase='collect'`; one tick collects the checks and verifies sibling join
+evidence. Each transition is one-shot, checks daemon identity, and holds on
+failed preflight or incomplete progress; it does not wait for children, retry,
+recover, join or publish a receipt. Both calls require the same gate and context
+within `baseline_reopen`. They assume exclusive trusted access, not an adversarial
+concurrent writer or a daemon-authentication mechanism. The caller is responsible
+for bounded observation and process/container cleanup.
 
 `prepare` pins a synthetic runner UID distinct from the service UID and
 `harness.claude_binary = "/bin/false"` before admission, and keeps runner job

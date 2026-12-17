@@ -11,6 +11,7 @@ import io
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import sqlite3
 import stat
@@ -292,7 +293,86 @@ def baseline_reopen(context, *, disposable_ack=None):
         if any(row is None or row['state'] != 'preparing' or row['step'] != 'baseline'
                or not row['current_attempt'] or not row['phase_container'] for row in rows):
             raise RuntimeError('pair held before both baseline launches')
+        gate._hosted_context = context
+        gate._hosted_transition = 'launch'
         yield gate
     finally:
+        if 'gate' in locals():
+            gate._hosted_transition = 'closed'
         conn.close()
         side.close()
+
+
+def advance_sibling_checks(gate, context, *, phase, disposable_ack=None):
+    """Run exactly one pair tick after both bound children exited successfully.
+
+    Only the exact supervisor yielded by baseline_reopen is accepted. A failed
+    preflight or partial tick is a hold, not a retry or recovery interface.
+    """
+    if type(disposable_ack) is not str or disposable_ack != 'I own this disposable Docker daemon':
+        raise ValueError('explicit disposable Docker daemon acknowledgement required')
+    from proctor import db, supervisor
+    from proctor.running_pair import RunningPairSupervisor
+    if (type(gate) is not RunningPairSupervisor or gate.startup_ready is not True
+            or getattr(gate, '_hosted_context', None) is not context
+            or phase not in ('launch', 'collect')
+            or getattr(gate, '_hosted_transition', None) != phase
+            or tuple(gate.pair) != tuple(context['jobs'])):
+        raise ValueError('unbound or out-of-order pair transition')
+    gate._hosted_transition = 'held'
+    rows = [db.job(gate.conn, jid) for jid in gate.pair]
+    expected = ('implementing', 'worker', 'worker-r0') if phase == 'launch' else ('validating', 'validate', 'validate-r0')
+    daemon = supervisor.docker_daemon_id()
+    if not daemon:
+        raise RuntimeError('daemon identity unavailable')
+    pending = []
+    for row in rows:
+        if (row is None or (row['state'], row['step']) != expected[:2]
+                or row['round'] != 0 or row['cancel_requested'] or row['harness'] != 'mock'):
+            raise RuntimeError('pair transition state unavailable')
+        attempt = gate.conn.execute('SELECT id,job_id,status,container,kind FROM attempts WHERE id=?',
+                                    (row['current_attempt'],)).fetchone()
+        claim = gate.conn.execute('SELECT container_id,retiring,daemon_id FROM detached_launches WHERE attempt_id=?',
+                                  (row['current_attempt'],)).fetchone()
+        if (attempt is None or claim is None or attempt['job_id'] != row['id']
+                or attempt['status'] != 'running' or attempt['kind'] != ('initial' if phase == 'launch' else expected[2])
+                or attempt['container'] != row['phase_container'] or claim[1:] != (0, daemon)
+                or not isinstance(claim[0], str) or not re.fullmatch(r'[0-9a-f]{64}', claim[0])):
+            raise RuntimeError('pair attempt or claim unavailable')
+        pending.append((row, attempt, claim))
+    if len({claim[0] for _, _, claim in pending}) != 2 or len(pending) != 2:
+        raise RuntimeError('pair container identities invalid')
+    snapshots = []
+    for row, attempt, claim in pending:
+        observed = supervisor.docker('inspect', '--type', 'container', '--format',
+            '{{.Id}}\t{{.Name}}\t{{json .State}}\t{{json .Config.Labels}}', claim[0], timeout=5)
+        try:
+            cid, name, raw_state, raw_labels = observed.stdout.strip().split('\t')
+            state, labels = json.loads(raw_state), json.loads(raw_labels)
+            valid = (observed.returncode == 0 and cid == claim[0] and name == '/' + attempt['container']
+                     and supervisor.exit_observed(state) and state['ExitCode'] == 0
+                     and labels['proctor.job'] == row['id'] and labels['proctor.attempt'] == attempt['id']
+                     and labels['proctor.phase'] == expected[2])
+        except (ValueError, TypeError, KeyError, AttributeError):
+            valid = False
+        if not valid:
+            raise RuntimeError('pair exit unverified')
+        snapshots.append((dict(row), tuple(attempt), tuple(claim)))
+    if supervisor.docker_daemon_id() != daemon:
+        raise RuntimeError('daemon identity changed')
+    for row, attempt, claim in snapshots:
+        current = db.job(gate.conn, row['id'])
+        a = gate.conn.execute('SELECT id,job_id,status,container,kind FROM attempts WHERE id=?', (row['current_attempt'],)).fetchone()
+        c = gate.conn.execute('SELECT container_id,retiring,daemon_id FROM detached_launches WHERE attempt_id=?', (row['current_attempt'],)).fetchone()
+        if current is None or dict(current) != row or a is None or tuple(a) != attempt or c is None or tuple(c) != claim:
+            raise RuntimeError('pair changed during preflight')
+    if phase == 'launch':
+        gate.enable_sibling_join_evidence(context['jobs'])
+    gate.tick()
+    rows = [db.job(gate.conn, jid) for jid in gate.pair]
+    target = ('validating', 'validate') if phase == 'launch' else ('publishing', 'publish')
+    if any(row is None or (row['state'], row['step']) != target or row['cancel_requested'] for row in rows):
+        raise RuntimeError('pair transition incomplete')
+    if phase == 'collect':
+        gate.verify_sibling_join_evidence(context['jobs'])
+    gate._hosted_transition = 'collect' if phase == 'launch' else 'done'
