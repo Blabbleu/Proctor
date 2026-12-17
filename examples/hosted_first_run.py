@@ -74,6 +74,147 @@ def activate_staged(current, candidate, etc, state, prior, expected, backups, se
 ACTIVATION_NOTE = 'Disposable activation lifecycle acknowledgement'
 
 
+def validate_limited_backup(limited, current, state):
+    """Require a separately supplied, empty private filesystem destination."""
+    import stat
+    limited = Path(limited)
+    if not limited.is_absolute() or limited.resolve() != limited:
+        raise ValueError("limited backup must be an absolute direct path")
+    for ancestor in limited.parents:
+        parent_st = ancestor.lstat()
+        if (not stat.S_ISDIR(parent_st.st_mode) or parent_st.st_uid not in (0, os.geteuid())
+                or parent_st.st_mode & 0o022):
+            raise ValueError("limited backup ancestor is not trusted")
+    st = limited.lstat()
+    if (not stat.S_ISDIR(st.st_mode) or st.st_uid != os.geteuid()
+            or stat.S_IMODE(st.st_mode) != 0o700 or os.listxattr(limited)):
+        raise ValueError("limited backup must be private and owned by the operator")
+    if any(limited.iterdir()):
+        raise ValueError("limited backup must be empty")
+    fs = os.statvfs(limited)
+    fsid = getattr(fs, "f_fsid", None)
+    if type(fsid) is not int:
+        raise ValueError("limited backup filesystem identity unknown")
+    for path in (Path(current), Path(state)):
+        other = path.stat()
+        other_id = getattr(os.statvfs(path), "f_fsid", None)
+        if type(other_id) is not int or st.st_dev == other.st_dev or fsid == other_id:
+            raise ValueError("limited backup filesystem must be distinct")
+    return st.st_dev, st.st_ino, fsid
+
+
+def require_measured_backup_shortfall(plan, limited, identity):
+    """Refuse unknown, inconsistent or non-backup capacity observations."""
+    try:
+        storage = plan["storage"]
+        if plan["status"] != "deferred" or plan["busy"] or storage["sufficient"] is not False:
+            raise ValueError()
+        filesystems = storage["filesystems"]
+        if not isinstance(filesystems, list) or not filesystems:
+            raise ValueError()
+        matches = [fs for fs in filesystems if str(limited) in fs["paths"]]
+        if len(matches) != 1:
+            raise ValueError()
+        fs = matches[0]
+        if (fs["paths"] != [str(limited)] or fs["device"] != identity[0]
+                or fs["filesystem_id"] != identity[2] or fs["sufficient"] is not False):
+            raise ValueError()
+        fields = ("device", "filesystem_id", "needed", "reserve", "available",
+                  "inodes", "inode_reserve", "available_inodes")
+        if any(type(fs[k]) is not int or fs[k] < 0 for k in fields):
+            raise ValueError()
+        if not all(fs[k] > 0 for k in ("needed", "reserve", "inodes", "inode_reserve")):
+            raise ValueError()
+        shortfall = max(fs["needed"] + fs["reserve"] - fs["available"], 0)
+        inode_shortfall = max(fs["inodes"] + fs["inode_reserve"] - fs["available_inodes"], 0)
+        if not (shortfall or inode_shortfall):
+            raise ValueError()
+        return shortfall, inode_shortfall
+    except (KeyError, TypeError, ValueError, OverflowError) as exc:
+        raise ValueError("measured backup shortfall unavailable or inconsistent") from exc
+
+
+def observe_low_space_reversal(current, previous, etc, state, prior, expected,
+                               backups, services, limited):
+    """Observe actual planner and activation refusal without a service stop."""
+    import hashlib
+    import stat
+    from proctor import db, project_update
+
+    current, previous, etc, state, backups, limited = map(Path, (current, previous, etc, state, backups, limited))
+    ledger = state / "db/proctor.db"
+    children = list(services.processes)
+    identity = validate_limited_backup(limited, current, state)
+
+    def tree(root):
+        result = []
+        def visit(path):
+            st = path.lstat()
+            if stat.S_ISDIR(st.st_mode):
+                digest = None
+            elif stat.S_ISREG(st.st_mode):
+                digest = hashlib.sha256(path.read_bytes()).hexdigest()
+            else:
+                raise RuntimeError("unsupported rehearsal entry")
+            result.append((str(path.relative_to(root)), st.st_dev, st.st_ino, st.st_mode, st.st_size, digest))
+            if stat.S_ISDIR(st.st_mode):
+                for child in sorted(path.iterdir()):
+                    visit(child)
+        visit(root)
+        return result
+
+    def snapshot():
+        st = ledger.stat()
+        if (len(services.processes) != len(children) or
+                any(a is not b for a, b in zip(services.processes, children)) or not services.healthy()):
+            raise RuntimeError("low-space rehearsal services changed")
+        conn = db.connect_readonly(ledger)
+        try:
+            rows = project_update.contents(conn)
+        finally:
+            conn.close()
+        return ((st.st_dev, st.st_ino), rows, tree(state / "orch"), tree(current),
+                tree(previous), tree(backups), tree(limited))
+
+    before = snapshot()
+    if project_update.payload(current) != expected or project_update.payload(previous) != prior:
+        raise RuntimeError("low-space rehearsal release changed")
+    real_plan = project_update.plan
+    measured = []
+    def guarded_plan(*args, **kwargs):
+        result = real_plan(*args, **kwargs)
+        if result.get("current") != expected or result.get("target") != prior:
+            raise ValueError("low-space rehearsal release mismatch")
+        shortfall = require_measured_backup_shortfall(result, limited, identity)
+        if validate_limited_backup(limited, current, state) != identity:
+            raise ValueError("limited backup identity changed")
+        measured.append(shortfall)
+        return result
+    try:
+        guarded_plan(current, previous, etc, state, prior, limited)
+        if snapshot() != before:
+            raise RuntimeError("low-space plan changed state")
+        # The real activation re-plans; guard that fresh reading before it can
+        # create a directory, fence a ledger, stop a process, or exchange files.
+        project_update.plan = guarded_plan
+        try:
+            try:
+                project_update.activate(current, previous, etc, state, expected, prior, limited, services)
+            except project_update.StorageDeferred:
+                if len(measured) < 2:
+                    raise RuntimeError("low-space activation replan missing")
+            else:
+                raise RuntimeError("low-space activation did not defer")
+        finally:
+            project_update.plan = real_plan
+    finally:
+        if (snapshot() != before or validate_limited_backup(limited, current, state) != identity
+                or project_update.payload(current) != expected or project_update.payload(previous) != prior):
+            raise RuntimeError("low-space rehearsal changed state")
+    byte_shortfall, inode_shortfall = measured[-1]
+    print(f"Low-space reversal deferred: shortfall bytes={byte_shortfall} inodes={inode_shortfall}; private services unchanged", file=sys.stderr, flush=True)
+
+
 def observe_busy_reversal(current, previous, etc, state, prior, expected, backups, services, jid):
     """Read-only observation; a missed busy window is a hold, not a pass."""
     import hashlib
@@ -135,7 +276,7 @@ def observe_busy_reversal(current, previous, etc, state, prior, expected, backup
 
 
 def checked_activation_lifecycle(current, candidate, etc, state, prior, expected, backups,
-                                 services, job, revalidate, acknowledge=None):
+                                 services, job, revalidate, acknowledge=None, limited_backup=None):
     """Exercise both releases against the same ledger before returning a receipt."""
     from proctor import db, project_update
     from proctor.ledger_contract import parse_planner_state
@@ -235,6 +376,9 @@ def checked_activation_lifecycle(current, candidate, etc, state, prior, expected
     def check_history():
         if history(first['job_id']) != first_history:
             raise RuntimeError('first job history changed')
+    if limited_backup is not None:
+        observe_low_space_reversal(current, Path(forward['previous']), etc, state,
+                                   prior, expected, backups, services, limited_backup)
     reverse = activate_staged(current, Path(forward['previous']), etc, state, expected, prior, backups, services)
     if reverse.get('status') != 'updated' or snapshot() != before:
         raise RuntimeError('reversal changed ledger or failed')
@@ -605,7 +749,7 @@ def verify_created_snapshot(conn, jid, cid, item):
     return attempt['id']
 
 
-def run_host(receipt_path, rehearse_start_crash=False, staged_release=None, prior_package=None, prior_release=None):
+def run_host(receipt_path, rehearse_start_crash=False, staged_release=None, prior_package=None, prior_release=None, limited_backup=None):
     """Run the real supervisor and broker on a disposable registry, with optional fault injection."""
     if (prior_package is None) != (prior_release is None) or (prior_package is not None and staged_release is None):
         raise ValueError('activation requires both prior pins and a staged target')
@@ -830,7 +974,8 @@ claude_binary = "/bin/false"
                         if json.loads(result.stdout) != {'job': original['job_id'], 'outcome': 'noted'}:
                             raise RuntimeError('planner CLI acknowledgement mismatch')
                     receipt = checked_activation_lifecycle(runtime / 'proctor', candidate / 'proctor', etc, state,
-                        prior_release, staged_release, root / 'backups', services, execute_job, revalidate, acknowledge)
+                        prior_release, staged_release, root / 'backups', services, execute_job, revalidate, acknowledge,
+                        **({'limited_backup': limited_backup} if limited_backup is not None else {}))
                     activation_done = True
             except BaseException:
                 for name, stream in (('supervisor', log), ('broker', broker_log)):
@@ -886,6 +1031,7 @@ def main():
     parser.add_argument('--staged-release', metavar='SHA256', help='start a private staged runtime pinned to this flat Python release digest')
     parser.add_argument('--activate-from-package', type=Path, help='reviewed prior flat proctor package (absolute path)')
     parser.add_argument('--activate-from-release', metavar='SHA256', help='approved prior package digest')
+    parser.add_argument('--low-space-backup', type=Path, help='private empty limited backup directory on a separate filesystem')
     args = parser.parse_args()
     if not args.i_understand_this_host_is_disposable:
         parser.error('explicit disposable host acknowledgement required')
@@ -897,6 +1043,8 @@ def main():
         parser.error('receipt destination already exists')
     if (args.activate_from_package is None) != (args.activate_from_release is None) or (args.activate_from_package is not None and args.staged_release is None):
         parser.error('activation requires prior package, prior release, and staged release')
+    if args.low_space_backup is not None and (args.activate_from_package is None or not args.low_space_backup.is_absolute()):
+        parser.error('low-space backup requires activation and an absolute path')
     if args.activate_from_package is not None:
         try:
             validate_activation_inputs(args.activate_from_package, args.activate_from_release, args.staged_release)
@@ -908,7 +1056,8 @@ def main():
         run_host(args.receipt.absolute(), staged_release=args.staged_release)
     else:
         run_host(args.receipt.absolute(), staged_release=args.staged_release,
-                 prior_package=args.activate_from_package, prior_release=args.activate_from_release)
+                 prior_package=args.activate_from_package, prior_release=args.activate_from_release,
+                 **({'limited_backup': args.low_space_backup} if args.low_space_backup is not None else {}))
 
 
 if __name__ == '__main__':

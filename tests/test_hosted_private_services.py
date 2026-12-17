@@ -21,6 +21,220 @@ def synthetic_observed_job(job):
     return run
 
 
+class LimitedBackupValidationTest(unittest.TestCase):
+    def test_rejects_nonprivate_nonempty_and_same_filesystem(self):
+        with tempfile.TemporaryDirectory(dir=Path.home()) as tmp:
+            root = Path(tmp)
+            limited = root / "limited"
+            limited.mkdir(mode=0o700)
+            # An empty private directory on the same filesystem is not a rehearsal.
+            with self.assertRaisesRegex(ValueError, "filesystem"):
+                hosted.validate_limited_backup(limited, root, root)
+            (limited / "entry").write_text("x")
+            with self.assertRaisesRegex(ValueError, "empty"):
+                hosted.validate_limited_backup(limited, root, root)
+            (limited / "entry").unlink()
+            limited.chmod(0o755)
+            with self.assertRaisesRegex(ValueError, "private"):
+                hosted.validate_limited_backup(limited, root, root)
+
+
+    def test_rejects_writable_ancestor(self):
+        with tempfile.TemporaryDirectory(dir=Path.home()) as tmp:
+            root = Path(tmp)
+            limited = root / "limited"
+            limited.mkdir(mode=0o700)
+            root.chmod(0o777)
+            with self.assertRaisesRegex(ValueError, "ancestor"):
+                hosted.validate_limited_backup(limited, root, root)
+
+
+class MeasuredShortfallTest(unittest.TestCase):
+    def test_requires_a_valid_measured_backup_shortfall(self):
+        import copy
+        fs = {"paths": ["/limited"], "device": 7, "filesystem_id": 9,
+              "needed": 100, "reserve": 64, "available": 10,
+              "inodes": 8, "inode_reserve": 128, "available_inodes": 1000,
+              "sufficient": False}
+        plan = {"status": "deferred", "busy": {}, "storage": {"sufficient": False, "filesystems": [fs]}}
+        hosted.require_measured_backup_shortfall(plan, Path("/limited"), (7, 123, 9))
+        for field, value in (("available", None), ("available", float("nan")),
+                             ("available", float("inf")), ("available", -1),
+                             ("needed", True), ("reserve", 0), ("device", 8),
+                             ("filesystem_id", None), ("sufficient", True),
+                             ("paths", ["/other"])):
+            with self.subTest(field=field, value=value):
+                bad = copy.deepcopy(plan)
+                bad["storage"]["filesystems"][0][field] = value
+                with self.assertRaises(ValueError):
+                    hosted.require_measured_backup_shortfall(bad, Path("/limited"), (7, 123, 9))
+        for bad in ({"status": "deferred", "storage": {"sufficient": False, "error": "unknown"}},
+                    {"status": "busy", "busy": {"nonterminal_jobs": 1}, "storage": plan["storage"]}):
+            with self.assertRaises(ValueError):
+                hosted.require_measured_backup_shortfall(bad, Path("/limited"), (7, 123, 9))
+        enough = copy.deepcopy(plan)
+        enough["storage"]["filesystems"][0]["available"] = 164
+        with self.assertRaises(ValueError):
+            hosted.require_measured_backup_shortfall(enough, Path("/limited"), (7, 123, 9))
+
+
+class LowSpaceObservationTest(unittest.TestCase):
+    def test_immediate_storage_deferred_without_replan_is_not_evidence(self):
+        from proctor import project_update
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            current, previous, backups, limited, etc, state = (root / n for n in ("current", "previous", "backups", "limited", "etc", "state"))
+            for path in (current, previous, backups, limited, etc, state / "db", state / "orch"):
+                path.mkdir(parents=True)
+            (state / "db/proctor.db").touch()
+            st = limited.stat()
+            identity = (st.st_dev, st.st_ino, 99)
+            fs = {"paths": [str(limited)], "device": st.st_dev, "filesystem_id": 99,
+                  "needed": 100, "reserve": 64, "available": 10, "inodes": 8,
+                  "inode_reserve": 128, "available_inodes": 1000, "sufficient": False}
+            report = {"status": "deferred", "current": "new", "target": "old", "busy": {},
+                      "storage": {"sufficient": False, "filesystems": [fs]}}
+            service = mock.Mock(healthy=mock.Mock(return_value=True), processes=[object(), object()])
+            with mock.patch.object(hosted, "validate_limited_backup", return_value=identity), \
+                 mock.patch.object(project_update, "payload", side_effect=lambda p: "new" if p == current else "old"), \
+                 mock.patch.object(project_update, "plan", return_value=report), \
+                 mock.patch.object(project_update, "activate", side_effect=project_update.StorageDeferred("unexpected")), \
+                 mock.patch.object(db, "connect_readonly"), \
+                 mock.patch.object(project_update, "contents", return_value={}):
+                with self.assertRaisesRegex(RuntimeError, "replan"):
+                    hosted.observe_low_space_reversal(current, previous, etc, state, "old", "new", backups, service, limited)
+            service.stop.assert_not_called()
+            service.start.assert_not_called()
+
+    def test_real_activate_defers_without_stopping_or_writing(self):
+        from proctor import project_update
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            current, previous = root / "current", root / "previous"
+            backups, limited, etc, state = (root / n for n in ("backups", "limited", "etc", "state"))
+            for path in (current, previous, backups, limited, etc, state / "db", state / "orch/p"):
+                path.mkdir(parents=True)
+            for path in (current, previous, backups):
+                (path / "entry").write_bytes(b"unchanged")
+            planner = state / "orch/p/state.json"
+            planner.write_bytes(b"planner")
+            conn = db.connect(state / "db/proctor.db")
+            db.init(conn)
+            conn.close()
+            service = mock.Mock(healthy=mock.Mock(return_value=True), processes=[object(), object()])
+            st = limited.stat()
+            identity = (st.st_dev, st.st_ino, 99)
+            fs = {"paths": [str(limited)], "device": st.st_dev, "filesystem_id": 99,
+                  "needed": 100, "reserve": 64, "available": 10, "inodes": 8,
+                  "inode_reserve": 128, "available_inodes": 1000, "sufficient": False}
+            report = {"status": "deferred", "current": "new", "target": "old", "busy": {},
+                      "storage": {"sufficient": False, "filesystems": [fs]}}
+            import contextlib
+            import io
+            stdout, stderr = io.StringIO(), io.StringIO()
+            with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr), \
+                 mock.patch.object(hosted, "validate_limited_backup", return_value=identity), \
+                 mock.patch.object(project_update, "payload", side_effect=lambda p: "new" if p == current else "old"), \
+                 mock.patch.object(project_update, "plan", return_value=report) as plan, \
+                 mock.patch.object(project_update, "activate", wraps=project_update.activate) as activate:
+                hosted.observe_low_space_reversal(current, previous, etc, state, "old", "new", backups, service, limited)
+            self.assertEqual(stdout.getvalue(), "")
+            self.assertIn("bytes=154", stderr.getvalue())
+            self.assertIn("inodes=0", stderr.getvalue())
+            self.assertNotIn(str(limited), stderr.getvalue())
+            self.assertEqual(plan.call_count, 2)
+            activate.assert_called_once()
+            service.stop.assert_not_called()
+            service.start.assert_not_called()
+            service.idle.assert_not_called()
+            self.assertEqual(planner.read_bytes(), b"planner")
+            self.assertEqual(list(limited.iterdir()), [])
+            # Changing availability is acceptable if the fresh plan still defers.
+            fresh_fs = dict(fs, available=11)
+            fresh = dict(report, storage={"sufficient": False, "filesystems": [fresh_fs]})
+            stderr = io.StringIO()
+            with contextlib.redirect_stderr(stderr), \
+                 mock.patch.object(hosted, "validate_limited_backup", return_value=identity), \
+                 mock.patch.object(project_update, "payload", side_effect=lambda p: "new" if p == current else "old"), \
+                 mock.patch.object(project_update, "plan", side_effect=[report, fresh]):
+                hosted.observe_low_space_reversal(current, previous, etc, state, "old", "new", backups, service, limited)
+            self.assertIn("bytes=153", stderr.getvalue())
+            # A changed second reading must not let the real activator proceed.
+            enough = dict(report, status="compatible", storage={"sufficient": True, "filesystems": []})
+            with mock.patch.object(hosted, "validate_limited_backup", return_value=identity), \
+                 mock.patch.object(project_update, "payload", side_effect=lambda p: "new" if p == current else "old"), \
+                 mock.patch.object(project_update, "plan", side_effect=[report, enough]):
+                with self.assertRaisesRegex(ValueError, "shortfall"):
+                    hosted.observe_low_space_reversal(current, previous, etc, state, "old", "new", backups, service, limited)
+            service.stop.assert_not_called()
+            service.start.assert_not_called()
+            self.assertEqual(list(limited.iterdir()), [])
+            def corrupt(*args):
+                planner.write_bytes(b"changed")
+                return report
+            with mock.patch.object(hosted, "validate_limited_backup", return_value=identity), \
+                 mock.patch.object(project_update, "payload", side_effect=lambda p: "new" if p == current else "old"), \
+                 mock.patch.object(project_update, "plan", side_effect=corrupt):
+                with self.assertRaisesRegex(RuntimeError, "changed state"):
+                    hosted.observe_low_space_reversal(current, previous, etc, state, "old", "new", backups, service, limited)
+            service.stop.assert_not_called()
+
+
+    def test_real_planner_and_activation_with_mocked_capacity_readings(self):
+        from proctor import project_update
+        from proctor.release import release_id
+        from types import SimpleNamespace
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            current, previous = root / "current/proctor", root / "previous/proctor"
+            current.parent.mkdir()
+            previous.parent.mkdir()
+            shutil.copytree(hosted.ROOT / "proctor", current, ignore=shutil.ignore_patterns("__pycache__"))
+            shutil.copytree(current, previous)
+            with (previous / "commands.py").open("ab") as out:
+                out.write(b"\n# prior synthetic package\n")
+            expected, prior = release_id(current), release_id(previous)
+            backups, limited, etc, state = (root / n for n in ("backups", "limited", "etc", "state"))
+            for path in (backups, limited, etc / "projects/proctor-sample", state / "db", state / "orch"):
+                path.mkdir(parents=True)
+            (etc / "projects/proctor-sample/project.toml").write_text(hosted.project_config(root / "source"))
+            (etc / "settings.toml").write_text("[budget]\nper_task_usd=0\n")
+            conn = db.connect(state / "db/proctor.db")
+            db.init(conn)
+            conn.close()
+            service = mock.Mock(healthy=mock.Mock(return_value=True), processes=[object(), object()])
+            st = limited.stat()
+            actual_statvfs = os.statvfs
+            def readings(path):
+                fs = actual_statvfs(path)
+                names = ("f_frsize", "f_blocks", "f_files", "f_bavail", "f_favail", "f_fsid")
+                result = {name: getattr(fs, name) for name in names}
+                if Path(path) == limited:
+                    result.update(f_fsid=fs.f_fsid + 1, f_bavail=0)
+                return SimpleNamespace(**result)
+            identity = (st.st_dev, st.st_ino, actual_statvfs(limited).f_fsid + 1)
+            with mock.patch.object(hosted, "validate_limited_backup", return_value=identity), \
+                 mock.patch.object(project_update.os, "statvfs", side_effect=readings):
+                hosted.observe_low_space_reversal(current, previous, etc, state, prior, expected, backups, service, limited)
+            service.stop.assert_not_called()
+            service.start.assert_not_called()
+            self.assertEqual(list(limited.iterdir()), [])
+
+
+class LowSpaceCliTest(unittest.TestCase):
+    def test_cli_requires_activation_and_passes_explicit_directory(self):
+        import sys
+        base = ["hosted", "--i-understand-this-host-is-disposable", "--receipt", "/missing-receipt", "--low-space-backup", "/limited"]
+        with mock.patch.object(sys, "argv", base), mock.patch.object(hosted.os, "geteuid", return_value=0):
+            with self.assertRaises(SystemExit):
+                hosted.main()
+        args = base + ["--staged-release", "a" * 64, "--activate-from-package", "/prior/proctor", "--activate-from-release", "b" * 64]
+        with mock.patch.object(sys, "argv", args), mock.patch.object(hosted.os, "geteuid", return_value=0), \
+             mock.patch.object(hosted, "validate_activation_inputs"), mock.patch.object(hosted, "run_host") as run:
+            hosted.main()
+        self.assertEqual(run.call_args.kwargs["limited_backup"], Path("/limited"))
+
+
 class ReceiptPublicationTest(unittest.TestCase):
     def setUp(self):
         self.temp = self.enterContext(tempfile.TemporaryDirectory())
@@ -566,7 +780,7 @@ time.sleep(300)  # remain healthy until the test stops the synthetic service
             run()
         self.assertEqual(calls, [('activate', 'old', 'new'), ('activate', 'old', 'new'), ('job', 'new')])
 
-    def lifecycle_policy_fixture(self, drift):
+    def lifecycle_policy_fixture(self, drift, limited=None):
         acknowledge = self.synthetic_acknowledger()
         projects = self.root / 'etc/projects'
         idle = projects / 'idle-project'
@@ -611,8 +825,21 @@ time.sleep(300)  # remain healthy until the test stops the synthetic service
                     mock.patch.object(hosted, 'verify_attempt_releases'):
                 return hosted.checked_activation_lifecycle(current, self.root / 'candidate',
                     self.root / 'etc', self.root / 'state', 'old', 'new', self.root / 'backups',
-                    service, synthetic_observed_job(job), revalidate, acknowledge)
+                    service, synthetic_observed_job(job), revalidate, acknowledge, **({"limited_backup": limited} if limited else {}))
         return run, calls
+
+    def test_low_space_rehearsal_is_opt_in_after_ack_before_reverse(self):
+        limited = self.root / "limited"
+        run, calls = self.lifecycle_policy_fixture(None, limited)
+        def rehearsal(*args):
+            self.assertEqual(calls, [("activate", "old", "new"), ("activate", "old", "new"), ("job", "new")])
+            self.assertTrue((self.root / "state/orch/proctor-sample/state.json").exists())
+            self.assertEqual(args[-1], limited)
+            calls.append(("rehearsal",))
+        with mock.patch.object(hosted, "observe_low_space_reversal", side_effect=rehearsal, create=True) as probe:
+            self.assertEqual(run(), {"job_id": "j0101-abcdef"})
+            probe.assert_called_once()
+        self.assertEqual(calls[3:5], [("rehearsal",), ("activate", "new", "old")])
 
     def test_lifecycle_refuses_changed_installed_reader_before_first_job(self):
         run, calls = self.lifecycle_policy_fixture('forward_reader')
@@ -629,7 +856,9 @@ time.sleep(300)  # remain healthy until the test stops the synthetic service
 
     def test_lifecycle_unchanged_effective_policy_returns_receipt(self):
         run, calls = self.lifecycle_policy_fixture(None)
-        self.assertEqual(run(), {'job_id': 'j0101-abcdef'})
+        with mock.patch.object(hosted, "observe_low_space_reversal") as probe:
+            self.assertEqual(run(), {'job_id': 'j0101-abcdef'})
+            probe.assert_not_called()
         self.assertEqual(calls, [('activate', 'old', 'new'), ('activate', 'old', 'new'),
                                  ('job', 'new'), ('activate', 'new', 'old'), ('job', 'old'),
                                  ('revalidate', 'new')])
