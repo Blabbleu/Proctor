@@ -31,6 +31,54 @@ require appropriately private ancestors. Control directories remain
 controller-owned, group-readable/searchable but not group-writable; no fixture
 change grants write access to controls.
 
+## Service-side intake through the first broker boundary
+
+`examples/hosted_jobfill_pair.py` exposes Python functions for a trusted,
+non-root, exclusive disposable lab, separate from the ordinary CLI. In a fresh
+interpreter call `prepare(Path(absolute_empty_private_directory))`, then
+`first_broker(context, disposable_ack='I own this disposable Docker daemon')`
+with the returned in-memory context. The exact acknowledgement is mandatory
+before any broker-entry side effect; it is not daemon authentication. `prepare` sets the
+process HOME, temporary, settings and state paths before the first Proctor
+import; it requires an empty canonical `0700` root owned by the caller. It
+creates only the fixed two-file source, loads actual fixture TOML settings,
+admits the two workflow roots through `orch.cmd_submit` with real statvfs
+capacity and persistent 6 GiB claims, and stages the pinned mock handoff. The
+25 GiB start and 10 GiB floor are the capacity policy defaults. Its two returned
+measurements are separate samples immediately before each submission, not a
+capture of the internal reservation call's exact sample. `reopen(context)`
+reopens SQLite and revalidates the handoff, accounting and claims against the
+current settings and project. The context is trusted controller data, not an
+external authorization or a durable recovery protocol.
+
+`first_broker` reopens that handoff, constructs the real
+`RunningPairSupervisor`, performs real startup inventory and one pair tick,
+and invokes only the bounded `offline_pair` broker on the exact two sync
+requests. It verifies the stored transfer evidence and stops with both requests
+completed. It does **not** consume those transfers through a second supervisor
+tick, launch baselines, call `tick_jobfill_pair_docker`, release workers, join,
+or produce a receipt. The next unimplemented boundary is to reconstruct and
+revalidate the bound controller, consume both sync transfers, and obtain verified
+exited baseline containers before the existing Docker barrier can be called.
+There is no supported resume/retry API: leave any interrupted or held lab
+untouched for operator reconciliation, including a partially completed transfer.
+
+The caller must own a dedicated disposable daemon and exclude all other ledger,
+filesystem, source and daemon writers. This entry uses the real supervisor's
+read-only inventory but treats any Proctor-labeled container, malformed response
+or unavailable inventory as a hold; it never invokes orphan removal. This does
+not establish daemon exclusivity: never point it at a shared or installed daemon.
+The function sets no service up and provides no sandbox.
+The fixture's `0700` ancestors and private HOME are not arranged for a distinct
+runner UID; Docker mount readability, group membership, runner configuration,
+image trust and kernel isolation require separate design and verification before
+any later Docker launch. The focused offline tests use a scripted **inventory
+response only**, with genuine admission, settings, disk measurements, pair
+supervisor, Git bundles and bounded broker. They neither invoke Docker nor
+establish behavior of a real daemon or installed service. An unavailable daemon,
+changed settings, missing claim or replayed handoff is held; no repair is
+attempted. Ordinary `jobfill_pair_lab.py` behavior remains unchanged.
+
 ## Lab-only launch seam
 
 The default remains the ordinary mock. A trusted, exclusive offline lab caller
