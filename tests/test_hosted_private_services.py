@@ -132,15 +132,19 @@ class LowSpaceObservationTest(unittest.TestCase):
             import contextlib
             import io
             stdout, stderr = io.StringIO(), io.StringIO()
+            plans = []
             with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr), \
                  mock.patch.object(hosted, "validate_limited_backup", return_value=identity), \
                  mock.patch.object(project_update, "payload", side_effect=lambda p: "new" if p == current else "old"), \
                  mock.patch.object(project_update, "plan", return_value=report) as plan, \
                  mock.patch.object(project_update, "activate", wraps=project_update.activate) as activate:
-                hosted.observe_low_space_reversal(current, previous, etc, state, "old", "new", backups, service, limited)
+                hosted.observe_low_space_reversal(current, previous, etc, state, "old", "new", backups, service, limited, plan_evidence=plans)
             self.assertEqual(stdout.getvalue(), "")
-            self.assertIn("bytes=154", stderr.getvalue())
-            self.assertIn("inodes=0", stderr.getvalue())
+            self.assertEqual(stderr.getvalue(), "")
+            self.assertEqual(len(plans), 2)
+            self.assertEqual(plans[-1]["backup_shortfall"], {"bytes": 154, "inodes": 0})
+            self.assertIsNot(plans[0], report)
+            self.assertNotIn("backup_shortfall", report)
             self.assertNotIn(str(limited), stderr.getvalue())
             self.assertEqual(plan.call_count, 2)
             activate.assert_called_once()
@@ -152,13 +156,28 @@ class LowSpaceObservationTest(unittest.TestCase):
             # Changing availability is acceptable if the fresh plan still defers.
             fresh_fs = dict(fs, available=11)
             fresh = dict(report, storage={"sufficient": False, "filesystems": [fresh_fs]})
+            for collector in (None, []):
+                stderr = io.StringIO()
+                with contextlib.redirect_stderr(stderr), \
+                     mock.patch.object(hosted, "validate_limited_backup", return_value=identity), \
+                     mock.patch.object(project_update, "payload", side_effect=lambda p: "new" if p == current else "old"), \
+                     mock.patch.object(project_update, "plan", side_effect=[report, fresh]):
+                    hosted.observe_low_space_reversal(current, previous, etc, state, "old", "new", backups, service, limited, plan_evidence=collector)
+                if collector is None:
+                    self.assertIn("bytes=153", stderr.getvalue())
+                    self.assertIn("inodes=0", stderr.getvalue())
+                else:
+                    self.assertEqual(stderr.getvalue(), "")
+                    self.assertEqual([p["backup_shortfall"] for p in collector],
+                                     [{"bytes": 154, "inodes": 0}, {"bytes": 153, "inodes": 0}])
             stderr = io.StringIO()
             with contextlib.redirect_stderr(stderr), \
                  mock.patch.object(hosted, "validate_limited_backup", return_value=identity), \
                  mock.patch.object(project_update, "payload", side_effect=lambda p: "new" if p == current else "old"), \
-                 mock.patch.object(project_update, "plan", side_effect=[report, fresh]):
+                 mock.patch.object(project_update, "plan", return_value=report):
                 hosted.observe_low_space_reversal(current, previous, etc, state, "old", "new", backups, service, limited)
-            self.assertIn("bytes=153", stderr.getvalue())
+            self.assertIn("bytes=154", stderr.getvalue())
+            self.assertIn("inodes=0", stderr.getvalue())
             # A changed second reading must not let the real activator proceed.
             enough = dict(report, status="compatible", storage={"sufficient": True, "filesystems": []})
             with mock.patch.object(hosted, "validate_limited_backup", return_value=identity), \
@@ -245,7 +264,7 @@ class ReceiptPublicationTest(unittest.TestCase):
         (self.prior_package / 'cli.py').write_text('# private receipt fixture\n')
         from proctor.release import release_id
         self.prior_release = release_id(self.prior_package)
-        self.receipt = {'job_id': 'j0101-abcdef', 'passed': True}
+        self.receipt = {'schema': 1, 'project': 'proctor-sample', 'job_id': 'j0101-abcdef', 'candidate_sha': 'a'*40, 'check': 'sample', 'passed': True}
         self.workspaces = []
         self.cleanup_error = False
         self.fail_job = False
@@ -319,9 +338,15 @@ class ReceiptPublicationTest(unittest.TestCase):
             runtime = root / 'runtime'
             (runtime / 'proctor').mkdir(parents=True)
             return runtime
-        def lifecycle(*args):
+        def lifecycle(*args, **kwargs):
             if outer.fail_job:
                 raise RuntimeError('post-switch job failed')
+            if kwargs.get("evidence") is not None:
+                kwargs["evidence"].update({"jobs": [outer.receipt, dict(outer.receipt, job_id="j0101-123456")],
+                    "forward_release_sha256": "a"*64, "reversal_release_sha256": outer.prior_release,
+                    "policy_sha256": "c"*64, "forward": "updated", "repeat": "current",
+                    "busy": "observed", "reversal": "updated", "limited_backup": "not_requested",
+                    "plans": {"forward": {"storage": {"ledger_bytes": 42, "paths": ["/secret/path"], "arbitrary": "SECRET"}}}})
             return outer.receipt
         with ExitStack() as stack:
             for patcher in (
@@ -350,10 +375,144 @@ class ReceiptPublicationTest(unittest.TestCase):
             ):
                 stack.enter_context(patcher)
             if self.mode == 'activation':
-                hosted.run_host(self.destination, staged_release='new', prior_package=self.prior_package,
+                hosted.run_host(self.destination, staged_release='a'*64, prior_package=self.prior_package,
                                 prior_release=self.prior_release)
             else:
                 hosted.run_host(self.destination, rehearse_start_crash=self.mode == 'crash')
+
+    def test_activation_evidence_publication_and_redaction(self):
+        import io
+        from contextlib import redirect_stdout, redirect_stderr
+        out, err = io.StringIO(), io.StringIO()
+        def inspect(workspace):
+            self.assertNotIn("ACTIVATION_EVIDENCE ", err.getvalue())
+            self.assertFalse(self.destination.exists())
+        self.before_cleanup = inspect
+        original_link = self.link_hook
+        def publish(source, destination):
+            self.assertFalse(self.destination.exists())
+            self.assertNotIn("ACTIVATION_EVIDENCE ", err.getvalue())
+            original_link(source, destination)
+            self.assertNotIn("ACTIVATION_EVIDENCE ", err.getvalue())
+        self.link_hook = publish
+        with redirect_stdout(out), redirect_stderr(err):
+            self.run_fixture()
+        self.assertEqual(json.loads(out.getvalue()), self.receipt)
+        lines = [line for line in err.getvalue().splitlines() if line.startswith("ACTIVATION_EVIDENCE ")]
+        self.assertEqual(len(lines), 1)
+        evidence = json.loads(lines[0].split(" ", 1)[1])
+        self.assertEqual([job["job_id"] for job in evidence["jobs"]], ["j0101-abcdef", "j0101-123456"])
+        self.assertEqual(evidence["jobs"][0]["candidate_sha"], "a"*40)
+        self.assertEqual(evidence["jobs"][0]["check"], "sample")
+        self.assertEqual(evidence["policy_sha256"], "c"*64)
+        self.assertEqual(evidence["forward_release_sha256"], "a"*64)
+        self.assertEqual(evidence["reversal_release_sha256"], self.prior_release)
+        self.assertEqual([evidence[x] for x in ("forward", "repeat", "busy", "reversal", "limited_backup")],
+                         ["updated", "current", "observed", "updated", "not_requested"])
+        self.assertEqual(evidence["plans"]["forward"][0]["ledger_bytes"], 42)
+        self.assertNotIn("SECRET", lines[0])
+        self.assertNotIn("/secret/path", lines[0])
+
+    def test_activation_evidence_rejects_invalid_identity_and_digests(self):
+        from copy import deepcopy
+        base = {"jobs": [dict(self.receipt), dict(self.receipt, job_id="j0101-123456")],
+                "forward_release_sha256": "a"*64, "reversal_release_sha256": "b"*64,
+                "policy_sha256": "c"*64, "forward": "updated", "repeat": "current",
+                "busy": "observed", "reversal": "updated", "limited_backup": "not_requested", "plans": {}}
+        self.assertEqual(hosted.activation_evidence(base)["limited_backup"], "not_requested")
+        with self.assertRaises(ValueError):
+            hosted.activation_evidence(dict(base, limited_backup="observed"))
+        for mutation in (lambda d: d["jobs"].append(d["jobs"][0]),
+                         lambda d: d["jobs"][1].update(job_id=d["jobs"][0]["job_id"]),
+                         lambda d: d["jobs"][0].update(candidate_sha="/private/path"),
+                         lambda d: d["jobs"][0].update(check="SECRET"),
+                         lambda d: d.update(policy_sha256="SECRET"),
+                         lambda d: d.update(limited_backup="SECRET")):
+            value = deepcopy(base)
+            mutation(value)
+            with self.assertRaises(ValueError):
+                hosted.activation_evidence(value)
+
+    def test_activation_evidence_rejects_incomplete_or_unrequested_observations(self):
+        from copy import deepcopy
+        base = {"jobs": [dict(self.receipt), dict(self.receipt, job_id="j0101-123456")],
+                "forward_release_sha256": "a"*64, "reversal_release_sha256": "b"*64,
+                "policy_sha256": "c"*64, "forward": "updated", "repeat": "current",
+                "busy": "observed", "reversal": "updated", "limited_backup": "observed"}
+        good = {"backup_shortfall": {"bytes": 0, "inodes": 1}}
+        bad_samples = [None, [], [good], [good, {}], [good, None],
+                       [good, {"backup_shortfall": None}],
+                       [good, {"backup_shortfall": {"bytes": 1}}],
+                       [good, {"backup_shortfall": {"bytes": 0, "inodes": 0}}]]
+        for value in (True, -1, 1.0, "1", None):
+            for field in ("bytes", "inodes"):
+                invalid = deepcopy(good)
+                invalid["backup_shortfall"][field] = value
+                bad_samples.append([good, invalid])
+        for observations in bad_samples:
+            with self.subTest(observations=observations):
+                with self.assertRaises(ValueError):
+                    hosted.activation_evidence(dict(base, plans={"limited_backup": observations}))
+        with self.assertRaises(ValueError):
+            hosted.activation_evidence(dict(base, plans={}))
+        for observations in ([good], [good, good], {}, None):
+            with self.subTest(unrequested=observations):
+                with self.assertRaises(ValueError):
+                    hosted.activation_evidence(dict(base, limited_backup="not_requested",
+                                                    plans={"limited_backup": observations}))
+        result = hosted.activation_evidence(dict(base, plans={"limited_backup": [good, good]}))
+        self.assertEqual(result["plans"]["limited_backup"][0]["backup_shortfall"], good["backup_shortfall"])
+
+    def test_activation_evidence_allows_only_measured_fields(self):
+        job = dict(self.receipt, secret="SECRET /private/job")
+        raw = {"jobs": [job, dict(job, job_id="j0101-123456")],
+               "forward_release_sha256": "a"*64, "reversal_release_sha256": "b"*64,
+               "policy_sha256": "c"*64, "forward": "updated", "repeat": "current",
+               "busy": "observed", "reversal": "updated", "limited_backup": "observed",
+               "plans": {"limited_backup": [
+                   {"backup_shortfall": {"bytes": 154, "inodes": 0, "private": "SECRET /private/backup"}, "storage": {"ledger_bytes": 12, "wal_bytes": True, "error": "SECRET",
+                     "filesystems": [{"paths": ["/private/backup"], "device": 44,
+                       "filesystem_id": 77, "needed": 100, "reserve": 64, "available": 10,
+                       "inodes": 8, "inode_reserve": 128, "available_inodes": 1000,
+                       "unknown": "SECRET"}]}},
+                   {"backup_shortfall": {"bytes": 153, "inodes": 0}, "storage": {"filesystems": [{"available": 11}]}}]}}
+        evidence = hosted.activation_evidence(raw)
+        samples = evidence["plans"]["limited_backup"]
+        self.assertEqual(len(samples), 2)
+        self.assertEqual([p["backup_shortfall"] for p in samples], [{"bytes": 154, "inodes": 0}, {"bytes": 153, "inodes": 0}])
+        self.assertEqual(samples[0]["filesystems"][0]["available"], 10)
+        self.assertEqual(samples[1]["filesystems"][0]["available"], 11)
+        self.assertEqual(samples[0]["ledger_bytes"], 12)
+        self.assertNotIn("wal_bytes", samples[0])
+        self.assertNotIn("SECRET", json.dumps(evidence))
+        self.assertNotIn("/private", json.dumps(evidence))
+        self.assertNotIn("device", json.dumps(evidence))
+        self.assertNotIn("filesystem_id", json.dumps(evidence))
+
+    def test_activation_evidence_absent_on_failures_and_other_modes(self):
+        import io
+        from contextlib import redirect_stdout, redirect_stderr
+        for case in ("job", "container", "workspace", "collision", "write", "serialization", "default", "crash"):
+            with self.subTest(case=case):
+                self.setUp()
+                self.fail_job = case == "job"
+                self.container_error = case == "container"
+                self.cleanup_error = case == "workspace"
+                self.mode = case if case in ("default", "crash") else "activation"
+                if case == "collision":
+                    self.before_cleanup = lambda workspace: self.destination.write_text("winner")
+                if case == "write":
+                    self.fdopen_hook = lambda *args: (_ for _ in ()).throw(OSError("write failure"))
+                if case == "serialization":
+                    self.receipt["unserializable"] = object()
+                err = io.StringIO()
+                with redirect_stdout(io.StringIO()), redirect_stderr(err):
+                    if case in ("default", "crash"):
+                        self.run_fixture()
+                    else:
+                        with self.assertRaises((RuntimeError, OSError, TypeError)):
+                            self.run_fixture()
+                self.assertNotIn("ACTIVATION_EVIDENCE ", err.getvalue())
 
     def test_receipt_invisible_during_workspace_cleanup(self):
         def inspect(workspace):
@@ -427,7 +586,7 @@ class ReceiptPublicationTest(unittest.TestCase):
         self.assertEqual(self.destination.read_bytes(), b'other writer')
 
     def test_serialization_error_leaves_no_partial_receipt(self):
-        self.receipt = {'job_id': 'j0101-abcdef', 'unserializable': object()}
+        self.receipt['unserializable'] = object()
         with self.assertRaises(TypeError):
             self.run_fixture()
         self.assertFalse(self.destination.exists())
@@ -881,7 +1040,7 @@ time.sleep(300)  # remain healthy until the test stops the synthetic service
                 observe(jid)
             self.conn.execute("UPDATE jobs SET state='ready_for_review' WHERE id=?", (jid,))
             events.append(('job', expected, jid))
-            return {'job_id': jid}
+            return {'job_id': jid, 'candidate_sha': 'a'*40, 'check': 'sample', 'passed': True}
         def acknowledge(receipt):
             env = dict(os.environ, PROCTOR_ETC=str(etc), PROCTOR_STATE=str(state))
             result = subprocess.run(['/usr/bin/python3', '-B', str(current / 'cli.py'),
@@ -898,9 +1057,24 @@ time.sleep(300)  # remain healthy until the test stops the synthetic service
             self.assertIsNotNone(self.conn.execute('SELECT id FROM jobs WHERE id=?', (receipt['job_id'],)).fetchone())
             events.append(('revalidate', expected, receipt['job_id']))
             return receipt
+        evidence = {}
         receipt = hosted.checked_activation_lifecycle(current, candidate, etc, state, old, new,
-                                                      self.root / 'backups', service, job, revalidate, acknowledge)
-        self.assertEqual(receipt['job_id'], 'j0101-abcdef')
+                                                      self.root / "backups", service, job, revalidate, acknowledge,
+                                                      evidence=evidence)
+        self.assertEqual(receipt["job_id"], "j0101-abcdef")
+        self.assertEqual([item["job_id"] for item in evidence["jobs"]], ids)
+        self.assertEqual(evidence["forward_release_sha256"], new)
+        self.assertEqual(evidence["reversal_release_sha256"], old)
+        self.assertEqual(evidence["limited_backup"], "not_requested")
+        for phase in ("forward", "repeat", "busy", "reversal"):
+            self.assertEqual(len(evidence["plans"][phase]), 1)
+            self.assertIn("storage", evidence["plans"][phase][0])
+        self.assertEqual(evidence["plans"]["limited_backup"], [])
+        output = hosted.activation_evidence(evidence)
+        self.assertEqual([item["job_id"] for item in output["jobs"]], ids)
+        self.assertEqual(output["plans"]["forward"][0]["ledger_bytes"],
+                         evidence["plans"]["forward"][0]["storage"]["ledger_bytes"])
+        self.assertNotIn(str(self.root), json.dumps(output))
         self.assertEqual((state / 'orch/proctor-sample/state.json').read_bytes(), state_bytes[0])
         self.assertEqual(release_id(current), old)
         self.assertEqual(events, [('job', new, ids[0]), ('job', old, ids[1]),
