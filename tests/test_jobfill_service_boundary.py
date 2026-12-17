@@ -29,6 +29,137 @@ def enough_real_disk():
 
 
 class ServiceBoundaryTests(unittest.TestCase):
+    def test_fast_hosted_blocking_reviewed_image_boundary(self):
+        self.invoke('''
+import subprocess, sys
+from unittest import mock
+sys.path.insert(0,sys.argv[1])
+import hosted_jobfill_pair as hosted
+from proctor import db, supervisor
+from proctor.running_pair import RunningPairSupervisor
+image='sha256:'+'a'*64
+other='sha256:'+'b'*64
+settings={'runner':{'uid':12345,'reviewed_image_id':image}}
+project={'id':'example','runner':{'tmp_size':'1m','memory':'1g','cpus':1,'pids':32}}
+job={'id':'j-one','project':'example','image':image}
+gate=RunningPairSupervisor.__new__(RunningPairSupervisor)
+gate.settings=settings; gate.conn=object()
+hosted._retain_hosted_pair(gate, reviewed_image_id=image)
+current=dict(job)
+calls=[]
+def docker(*args, **kwargs):
+    calls.append(args)
+    if args[:2]==('image','inspect'):
+        return subprocess.CompletedProcess(args,0,image+'\\n','')
+    return subprocess.CompletedProcess(args,0,'ok','')
+with mock.patch.object(supervisor,'proctor_gid',return_value=123), \\
+     mock.patch.object(supervisor,'docker',side_effect=docker), \\
+     mock.patch.object(db,'job',side_effect=lambda conn,jid: dict(current)), \\
+     mock.patch.object(gate,'_identity') as identity, mock.patch.object(gate,'job_mirror') as mirror:
+    for mode in ('clone','export'):
+        rc,msg=gate.run_blocking(job,project,mode,mode,[],{},network='none',tmpfs_work=True)
+        assert (rc,msg)==(0,'ok')
+        run=calls[-1]
+        assert run[0]=='run' and '--pull=never' in run and '--rm' in run
+        assert run[-4:]==(image,'bash','/opt/proctor/run.sh',mode), run
+        assert run[run.index('--network')+1]=='none'
+        assert '--cap-drop' in run and '--read-only' in run and '--tmpfs' in run
+    assert identity.call_count >= 2 and mirror.call_count >= 2
+    assert not any(a[0]=='rm' for a in calls), calls
+    for mode,network in (('worker','none'),('clone','bridge')):
+        calls.clear()
+        try: gate.run_blocking(job,project,'clone',mode,[],{},network=network)
+        except (ValueError, RuntimeError, supervisor.Blocked): pass
+        else: raise AssertionError('unexpected mode/network accepted')
+        assert not calls, calls
+    for arg_image,db_image in ((other,image),(image,other),(None,image)):
+        calls.clear(); current['image']=db_image
+        bad=dict(job,image=arg_image)
+        try: gate.run_blocking(bad,project,'clone','clone',[],{})
+        except (ValueError, RuntimeError, supervisor.Blocked): pass
+        else: raise AssertionError('image drift accepted')
+        assert not any(a[0]=='run' for a in calls), calls
+    current['image']=image
+    for drift in ('job','argument','settings','runner','project_policy','project','store'):
+        calls.clear()
+        identity.reset_mock(); mirror.reset_mock()
+        def changing(*args,**kwargs):
+            calls.append(args)
+            if args[:2]==('image','inspect'):
+                if drift=='job': current['image']=other
+                if drift=='argument': job['image']=other
+                if drift=='settings': settings['runner']['reviewed_image_id']=other
+                if drift=='runner': settings['runner']['uid']=54321
+                if drift=='project_policy': project['runner']['memory']='8g'
+                if drift=='project': identity.side_effect=ValueError('project drift')
+                if drift=='store': mirror.side_effect=ValueError('private store drift')
+                return subprocess.CompletedProcess(args,0,image+'\\n','')
+            raise AssertionError('run after inspection drift')
+        with mock.patch.object(supervisor,'docker',side_effect=changing):
+            try: gate.run_blocking(job,project,'clone','clone',[],{})
+            except (ValueError, RuntimeError, supervisor.Blocked): pass
+            else: raise AssertionError('late drift accepted')
+        assert len(calls)==1 and calls[0][:2]==('image','inspect'), calls
+        current['image']=image; job['image']=image; settings['runner']['reviewed_image_id']=image
+        settings['runner']['uid']=12345; project['runner']['memory']='1g'
+        identity.side_effect=None; mirror.side_effect=None
+    for output in (other+'\\n', '', image+'\\nextra'):
+        with mock.patch.object(supervisor,'docker',return_value=subprocess.CompletedProcess([],0,output,'')) as daemon:
+            try: gate.run_blocking(job,project,'clone','clone',[],{})
+            except ValueError: pass
+            else: raise AssertionError('bad inspect accepted')
+            assert daemon.call_count==1
+''')
+
+    def test_fast_hosted_blocking_real_lab_identity(self):
+        self.invoke('''
+import subprocess, sys
+from unittest import mock
+sys.path.insert(0,sys.argv[1])
+import hosted_jobfill_pair as hosted
+from proctor import db, private_git_lab, supervisor
+from proctor.running_pair import RunningPairSupervisor
+image='sha256:'+'a'*64
+base='a'*40
+identity={'job':'j-one','project':'example','source':'/fixture/source','base':base,'branch':'main'}
+job={'id':'j-one','project':'example','image':image,'base_branch':'main','base_commit':base,'idem_key':'key','state':'preparing'}
+project={'id':'example','base_branch':'main','source':{'path':'/fixture/source'},
+         'runner':{'tmp_size':'1m','memory':'1g','cpus':1,'pids':32}}
+gate=RunningPairSupervisor.__new__(RunningPairSupervisor)
+gate.settings={'runner':{'uid':12345,'reviewed_image_id':image}}
+gate.conn=object(); gate.side_ledger=object(); gate.root='/fixture/private'
+gate.identities={'j-one':identity}; gate.project_loader=lambda pid: project
+hosted._retain_hosted_pair(gate,reviewed_image_id=image)
+calls=[]
+def docker(*args,**kwargs):
+    calls.append(args)
+    if args[:2]==('image','inspect'):
+        return subprocess.CompletedProcess(args,0,image+'\\n','')
+    return subprocess.CompletedProcess(args,3,'failed',' diagnostic')
+with mock.patch.object(supervisor,'proctor_gid',return_value=123), \\
+     mock.patch.object(supervisor,'docker',side_effect=docker), \\
+     mock.patch.object(db,'job',side_effect=lambda conn,jid: dict(job)), \\
+     mock.patch.object(private_git_lab,'resolve',return_value='/fixture/private/j-one/mirror.git') as resolve:
+    rc,msg=gate.run_blocking(job,project,'export-r0','export',[('/fixture/work','/w','ro')],{'HOME':'/tmp'},timeout=300)
+    assert (rc,msg)==(3,'failed diagnostic')
+    assert resolve.call_count==2
+    assert all(c.args==(gate.side_ledger,gate.root,identity) for c in resolve.call_args_list)
+    run=calls[-1]
+    assert '-v' in run and '/fixture/work:/w:ro' in run and 'HOME=/tmp' in run
+    assert run[-4:]==(image,'bash','/opt/proctor/run.sh','export')
+    calls.clear()
+    bad=dict(project,source={'path':'/wrong'})
+    try: gate.run_blocking(job,bad,'clone','clone',[],{})
+    except supervisor.Blocked: pass
+    else: raise AssertionError('project drift accepted')
+    assert not calls
+    with mock.patch.object(private_git_lab,'resolve',side_effect=private_git_lab.PrivateGitError('missing')):
+        try: gate.run_blocking(job,project,'clone','clone',[],{})
+        except supervisor.Blocked: pass
+        else: raise AssertionError('missing private store accepted')
+        assert not calls
+''')
+
     def test_fast_driver_reviewed_pin_before_prepare(self):
         self.invoke('''
 import subprocess, sys
@@ -1346,6 +1477,21 @@ with preserved_failure_fixture() as directory:
         assert len(adapter.starts)==7 and len(set(adapter.starts))==7
         runs=[a for a in adapter.calls if a[0]=='run']
         assert sorted(a[-1] for a in runs)==['clone','clone','export','export'], runs
+        assert not any(a[0] in ('build','pull','tag') for a in adapter.calls), adapter.calls
+        assert not any(a[0]=='rm' and '-f' in a for a in adapter.calls), adapter.calls
+        seen_blocking=[]
+        for a in runs:
+            assert a[-4:]==(image,'bash','/opt/proctor/run.sh',a[-1]), a
+            assert '--pull=never' in a and '--rm' in a, a
+            assert a[a.index('--network')+1]=='none', a
+            assert a[a.index('--user')+1] == str(424241 if os.geteuid()!=424241 else 424242)+':'+str(os.getegid()), a
+            assert '--cap-drop' in a and a[a.index('--cap-drop')+1]=='ALL', a
+            assert '--read-only' in a and '--security-opt' in a and 'no-new-privileges' in a, a
+            assert '--memory' in a and '--memory-swap' in a and '--cpus' in a and '--pids-limit' in a, a
+            _,_,labels=adapter.options(a)
+            assert labels['proctor.blocking']=='1' and labels['proctor.job'] in ctx['jobs'], a
+            seen_blocking.append((labels['proctor.job'],a[-1]))
+        assert sorted(seen_blocking)==sorted((jid,mode) for jid in ctx['jobs'] for mode in ('clone','export')), seen_blocking
         assert not any(a[0]=='run' and ('rm' in a or 'rm -rf' in ' '.join(a)) for a in adapter.calls)
         uid=424241 if os.geteuid()!=424241 else 424242
         assert all(spec[spec.index('--user')+1] == str(uid)+':'+str(os.getegid()) for spec in adapter.created.values())

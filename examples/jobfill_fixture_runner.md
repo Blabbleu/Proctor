@@ -98,14 +98,25 @@ inspects and selects only that ID, rather than a project tag or build. The
 joined validator receives the same selector. Trust in image contents is an
 external prerequisite; an image ID is not a review or daemon authentication.
 
+For the pinned hosted pair gate only, blocking clone/export first check the
+argument and freshly read job image against the reviewed ID, verify the lab
+project identity, private mirror and effective runner pin, inspect that exact
+local image, then repeat those checks after inspection and reject changes to the
+project or effective settings during inspection. They use the supervisor's
+normal runner arguments, only the `clone` or `export` mode with network `none`,
+`--pull=never`, and `--rm`; they do not force-remove a prior container by name
+or build/tag a fallback. A name collision or unavailable image is a hold. This
+assumes exclusive trusted control; checks are not atomic against concurrent
+writers or daemon replacement. Unpinned legacy fixture gates and ordinary
+Proctor are unchanged.
+
 **Enforcement remains incomplete. Do not treat this as qualification to run the
-Docker fixture.** The supervisor also uses persisted `job.image` at blocking
-clone/export and detached baseline, worker and validation launch sites; those
-sites and joined-job image continuity have not all been bound or verified here.
-`ensure_base`, other lab/ordinary supervisor entry points, daemon replacement,
-and full launch-intent and reopened job-image drift remain outside this change.
-The non-Docker fixture APIs still allow an unpinned legacy context. Test every
-execution boundary and prove absence of build/pull before enabling real use.
+Docker fixture.** Detached baseline, worker and validation launches and joined-job
+image continuity have not all been bound or verified here. `ensure_base`, other
+lab/ordinary supervisor entry points, daemon replacement, and full launch-intent
+and reopened job-image drift remain outside this change. The non-Docker fixture
+APIs still allow an unpinned legacy context. Test every execution boundary and
+prove absence of build/pull before enabling real use.
 
 The hosted pair gate retains each sibling's `work` and `home` through terminal
 review and never automatically releases them after join. It refuses pre-existing

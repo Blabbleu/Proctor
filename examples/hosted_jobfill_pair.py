@@ -294,6 +294,39 @@ def _bind_reviewed_project_image(gate, image):
     gate.ensure_project_image = MethodType(ensure_project_image, gate)
 
 
+def _bind_reviewed_blocking(gate, image):
+    """Restrict only hosted blocking clone/export to the reviewed local image."""
+    from types import MethodType
+    from proctor import db, supervisor
+
+    def run_blocking(self, job, project, phase, mode, mounts, env, network='none', timeout=600, tmpfs_work=False):
+        def verify():
+            _check_reviewed_pin({'reviewed_image_id': image}, self.settings)
+            current = db.job(self.conn, job['id'])
+            if current is None or job['image'] != image or current['image'] != image:
+                raise ValueError('hosted blocking runner image changed')
+            self._identity(job, project)
+            self.job_mirror(job)
+        if mode not in ('clone', 'export') or network != 'none':
+            raise ValueError('hosted blocking mode or network forbidden')
+        verify()
+        policy = supervisor._policy_digest(project, self.settings)
+        _reviewed_image_preflight(image, supervisor.docker)
+        verify()
+        if supervisor._policy_digest(project, self.settings) != policy:
+            raise ValueError('hosted blocking policy changed')
+        name = f"proctor-{job['id']}-{phase}"
+        args = supervisor.run_args(self.settings, project, name,
+            {'proctor.job': job['id'], 'proctor.phase': phase, 'proctor.blocking': '1'},
+            mounts, env, network, image, tmpfs_work=tmpfs_work)
+        args[1:1] = ['--rm', '--pull=never']
+        args += ['bash', '/opt/proctor/run.sh', mode]
+        result = supervisor.docker(*args, timeout=timeout)
+        return result.returncode, (result.stdout + result.stderr)[-2000:]
+
+    gate.run_blocking = MethodType(run_blocking, gate)
+
+
 def _retain_hosted_pair(gate, *, reviewed_image_id=None):
     """Install fixture-only retention on the exact barrier-compatible gate."""
     from types import MethodType
@@ -324,6 +357,7 @@ def _retain_hosted_pair(gate, *, reviewed_image_id=None):
         setattr(gate, method.__name__, MethodType(method, gate))
     if reviewed_image_id is not None:
         _bind_reviewed_project_image(gate, reviewed_image_id)
+        _bind_reviewed_blocking(gate, reviewed_image_id)
     return gate
 
 
