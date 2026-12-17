@@ -40,7 +40,8 @@ function Workspace({ ctx, connection, profile, rest, q, mount }) {
     [paging, setPaging] = useState({key:'', pages:[]}),
     [id, inspect] = useState(null),
     [form, setForm] = useState(false),
-    [notice, say] = useState("");
+    [notice, say] = useState(""),
+    [floorFault, setFloorFault] = useState(false);
   const [clock, setClock] = useState(Date.now()), [debouncedTerm, setDebouncedTerm] = useState(term);
   useLayoutEffect(() => { const timer = setTimeout(() => setDebouncedTerm(term), 250); return () => clearTimeout(timer); }, [term]);
   useLayoutEffect(() => { const timer = setInterval(() => setClock(Date.now()), 30000); return () => clearInterval(timer); }, []);
@@ -100,7 +101,7 @@ function Workspace({ ctx, connection, profile, rest, q, mount }) {
           (v.status!=='unknown' && (v.available_bytes===null || v.threshold_bytes===null || (v.available_bytes<v.threshold_bytes)!==(v.status==='low')))) throw Error('Invalid storage reading');
       return v;
     },refetchInterval:10000,retry:false,networkMode:'always'});
-  const writable = !!data?.controls && !q.isError && inst?.status === "running";
+  const writable = !!data?.controls && !q.isError && !floorFault && inst?.status === "running";
   const body = { instance: inst?.key, ticket: data?.ticket };
   const refresh = () => {
     q.refetch();
@@ -166,9 +167,9 @@ function Workspace({ ctx, connection, profile, rest, q, mount }) {
         ),
       ),
       tab === "Signal House"
-        ? h(Office, { ctx, connection, profile })
+        ? h(Office, { key:JSON.stringify([inst?.key,!q.isError]), ctx, connection, profile, inst, online:!!data && !q.isError, onFloorFault:setFloorFault })
         : tab === "Workflows"
-          ? h('div',{className:'pc-content'},h(WorkflowsView,{key:JSON.stringify([...scope,!!data && !q.isError]),rest,inst,scope,mount,online:!!data && !q.isError}))
+          ? h('div',{className:'pc-content'},h(WorkflowsView,{key:JSON.stringify([...scope,!!data && !q.isError && !floorFault]),rest,inst,scope,mount,online:!!data && !q.isError && !floorFault}))
         : !data
           ? q.isError ? h('div',{className:'pc-note',role:'alert'}, readDiagnostic(q.error,profile),' ',btn('Retry console',()=>q.refetch()))
             : connection == null ? h('p',{role:'status'},'Connect to a gateway to view Proctor.')
@@ -205,7 +206,7 @@ function Workspace({ ctx, connection, profile, rest, q, mount }) {
                     rest,
                     scope,
                     inst,
-                    online: !q.isError,
+                    online: !q.isError && !floorFault,
                   })
                 : tab === "Projects"
                   ? sel ? h('div',null,
@@ -217,7 +218,7 @@ function Workspace({ ctx, connection, profile, rest, q, mount }) {
                     ? h(UsageView, { projects, choose })
                     : h(RunsView, { sel, projects, say, setForm, form, inspect, setP, setState, pageTo, setTerm, data, project, state, term, debouncedTerm, id, rest, body, writable, rows, scope, done, inst, pages, choose }),
               ),
-              h(ConsoleRail, {rest, scope, inst, projects, online:!q.isError}),
+              h(ConsoleRail, {key:JSON.stringify([inst?.key,!q.isError]), rest, scope, inst, projects, mount, online:!q.isError, onFloorFault:setFloorFault}),
             ),
     ),
   );
@@ -311,14 +312,24 @@ function WorkflowsView({rest, inst, scope, mount, online}) {
   );
 }
 
-function ConsoleRail({rest, scope, inst, projects, online}) {
-  const enabled=!!inst && inst.key !== 'none';
-  const floor=useQuery({queryKey:[ID,'rail-floor',...scope],enabled,queryFn:()=>rest('/floor'),refetchInterval:10000,retry:false,networkMode:'always'});
+let railMountSequence = 0;
+class FloorInstanceMismatch extends Error {}
+function ConsoleRail({rest, scope, inst, projects, mount, online, onFloorFault}) {
+  const [railMount] = useState(() => ++railMountSequence);
+  const enabled=online && typeof inst?.key === 'string' && !!inst.key && inst.key !== 'none';
+  const floor=useQuery({queryKey:[ID,'rail-floor',...scope,mount,railMount,online],enabled,queryFn:async()=>{
+    if (!enabled) throw Error('Instance unavailable');
+    const d=await rest('/floor?'+new URLSearchParams({instance:inst.key}));
+    if (d?.instance?.key !== inst.key) throw new FloorInstanceMismatch('Floor instance mismatch');
+    if (!Array.isArray(d.active) || !Array.isArray(d.waiting) || !Array.isArray(d.recent)) throw Error('Floor unavailable');
+    return d;
+  },refetchInterval:10000,retry:false,networkMode:'always'});
+  useLayoutEffect(()=>{ if (floor.isError) onFloorFault(true); else if (floor.isSuccess) onFloorFault(false); },[floor.isError, floor.isSuccess, onFloorFault]);
   const approval=useQuery({queryKey:[ID,'approvals',...scope,'pending',null],enabled,queryFn:()=>rest('/approvals?'+new URLSearchParams({instance:inst.key,group:'pending'})),refetchInterval:8000,retry:false,networkMode:'always'});
   const matching = !!floor.data && floor.data.instance?.key === inst?.key && !floor.isError && online;
   const isLive = matching && inst?.status === 'running' && floor.data.instance?.status === 'running';
   const live = matching ? (floor.data.active || []).filter(r=>activeStates.includes(r.state)) : [];
-  const activity = !online || floor.isError || !enabled ? 'Activity unavailable' : !floor.data ? 'Loading activity…' : !matching ? 'Activity unavailable: snapshot does not match this instance.' : live.length ? null : isLive ? 'No active work in the live snapshot.' : 'No active work in the stored snapshot.';
+  const activity = !online || !enabled ? 'Activity unavailable' : floor.error instanceof FloorInstanceMismatch ? 'Activity unavailable: snapshot does not match this instance.' : floor.isError ? 'Activity unavailable' : !floor.data ? 'Loading activity…' : !matching ? 'Activity unavailable: snapshot does not match this instance.' : live.length ? null : isLive ? 'No active work in the live snapshot.' : 'No active work in the stored snapshot.';
   const recorded=projects.filter(p=>p.cost_usd!=null);
   const cost=recorded.length ? recorded.reduce((n,p)=>n+p.cost_usd,0) : null;
   return h('aside',{className:'pc-rail','aria-label':'Console context'},
