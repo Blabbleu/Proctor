@@ -339,7 +339,7 @@ time.sleep(10)
         etc, state = self.root / 'etc', self.root / 'state'
         project = etc / 'projects/proctor-sample'
         project.mkdir(parents=True)
-        (project / 'project.toml').write_text(hosted.project_config(self.root / 'source'))
+        (project / 'project.toml').write_text(hosted.project_config(self.root / 'source', activation=True))
         (etc / 'settings.toml').write_text('[budget]\nper_task_usd=0\n')
         (state / 'run').mkdir()
         (state / 'orch').mkdir()
@@ -347,29 +347,97 @@ time.sleep(10)
         service = self.service()
         service.start()
         events, ids = [], []
+        state_bytes = []
         identity = self.ledger.stat().st_ino
         def job(expected):
             self.assertEqual(release_id(current), expected)
+            if ids:
+                self.assertEqual((state / 'orch/proctor-sample/state.json').read_bytes(), state_bytes[0])
             jid = 'j0101-abcdef' if not ids else 'j0101-123456'
             ids.append(jid)
             self.conn.execute("INSERT INTO jobs(id,project,title,goal,acceptance,harness,state,created_at) VALUES(?,?,?,?,?,?,?,?)",
                               (jid, 'proctor-sample', 't', 'g', '[]', 'mock', 'ready_for_review', 0))
             events.append(('job', expected, jid))
             return {'job_id': jid}
+        def acknowledge(receipt):
+            env = dict(os.environ, PROCTOR_ETC=str(etc), PROCTOR_STATE=str(state))
+            result = subprocess.run(['/usr/bin/python3', '-B', str(current / 'cli.py'),
+                                     '--json', 'orch', 'handled', receipt['job_id'], '--outcome', 'noted',
+                                     '--note', hosted.ACTIVATION_NOTE], cwd=self.runtime, env=env,
+                                    capture_output=True, text=True, timeout=30, check=True)
+            self.assertEqual(json.loads(result.stdout), {'job': receipt['job_id'], 'outcome': 'noted'})
+            state_bytes.append((state / 'orch/proctor-sample/state.json').read_bytes())
+            handled = json.loads(state_bytes[0])['handled'][receipt['job_id']]
+            self.assertEqual((handled['outcome'], handled['note'], handled['title']),
+                             ('noted', hosted.ACTIVATION_NOTE, 't'))
         def revalidate(receipt, expected):
             self.assertEqual(self.ledger.stat().st_ino, identity)
             self.assertIsNotNone(self.conn.execute('SELECT id FROM jobs WHERE id=?', (receipt['job_id'],)).fetchone())
             events.append(('revalidate', expected, receipt['job_id']))
             return receipt
         receipt = hosted.checked_activation_lifecycle(current, candidate, etc, state, old, new,
-                                                      self.root / 'backups', service, job, revalidate)
+                                                      self.root / 'backups', service, job, revalidate, acknowledge)
         self.assertEqual(receipt['job_id'], 'j0101-abcdef')
+        self.assertEqual((state / 'orch/proctor-sample/state.json').read_bytes(), state_bytes[0])
         self.assertEqual(release_id(current), old)
         self.assertEqual(events, [('job', new, ids[0]), ('job', old, ids[1]),
                                   ('revalidate', new, ids[0])])
         self.assertEqual(len(self.spawned), 6)
 
+    def test_lifecycle_refuses_missing_planner_acknowledgement(self):
+        # Synthetic jobs isolate the lifecycle contract; no planner decision is made.
+        service = mock.Mock()
+        service.healthy.return_value = True
+        service.processes = [object(), object()]
+        activations = iter([{'status': 'updated', 'previous': str(self.root / 'prior')},
+                            {'status': 'current'},
+                            {'status': 'updated'}])
+        jobs = iter([{'job_id': 'j0101-abcdef'}, {'job_id': 'j0101-123456'}])
+        with mock.patch.object(hosted, 'activate_staged', side_effect=lambda *args: next(activations)):
+            with self.assertRaises((RuntimeError, ValueError)):
+                hosted.checked_activation_lifecycle(
+                    self.runtime / 'proctor', self.root / 'candidate', self.root / 'etc',
+                    self.root / 'state', 'old', 'new', self.root / 'backups', service,
+                    lambda release: next(jobs), lambda receipt, release: receipt)
+
+    def test_actual_handled_cli_refuses_disabled_orchestrator(self):
+        # Explicitly synthetic terminal history; this is not a worker execution.
+        etc, state = self.root / 'etc', self.root / 'state'
+        project = etc / 'projects/proctor-sample'
+        project.mkdir(parents=True)
+        (project / 'project.toml').write_text(hosted.project_config(self.root / 'source'))
+        (etc / 'settings.toml').write_text('[budget]\nper_task_usd=0\n')
+        self.conn.execute("INSERT INTO jobs(id,project,title,goal,acceptance,harness,state,created_at) VALUES(?,?,?,?,?,?,?,?)",
+                          ('j0101-abcdef', 'proctor-sample', 'synthetic first job', 'g', '[]', 'mock', 'ready_for_review', 0))
+        env = dict(os.environ, PROCTOR_ETC=str(etc), PROCTOR_STATE=str(state))
+        result = subprocess.run(['/usr/bin/python3', '-B', str(self.runtime / 'proctor/cli.py'),
+                                 '--json', 'orch', 'handled', 'j0101-abcdef', '--outcome', 'noted',
+                                 '--note', 'synthetic acknowledgement'], cwd=self.runtime, env=env,
+                                capture_output=True, text=True, timeout=30)
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertIn('orchestrator', result.stderr + result.stdout)
+        self.assertIn('enabled = false', result.stderr + result.stdout)
+        self.assertFalse((state / 'orch/proctor-sample/state.json').exists())
+
+    def synthetic_acknowledger(self):
+        etc, state = self.root / 'etc', self.root / 'state'
+        project = etc / 'projects/proctor-sample'
+        project.mkdir(parents=True, exist_ok=True)
+        (project / 'project.toml').write_text(hosted.project_config(self.root / 'source', activation=True))
+        (etc / 'settings.toml').write_text('[budget]\nper_task_usd=0\n')
+        self.conn.execute("INSERT OR IGNORE INTO jobs(id,project,title,goal,acceptance,harness,state,created_at) VALUES(?,?,?,?,?,?,?,?)",
+                          ('j0101-abcdef', 'proctor-sample', 't', 'g', '[]', 'mock', 'ready_for_review', 0))
+        def acknowledge(receipt):
+            result = subprocess.run(['/usr/bin/python3', '-B', str(self.runtime / 'proctor/cli.py'),
+                                     '--json', 'orch', 'handled', receipt['job_id'], '--outcome', 'noted',
+                                     '--note', hosted.ACTIVATION_NOTE], cwd=self.runtime,
+                                    env=dict(os.environ, PROCTOR_ETC=str(etc), PROCTOR_STATE=str(state)),
+                                    capture_output=True, text=True, timeout=30, check=True)
+            self.assertEqual(json.loads(result.stdout), {'job': receipt['job_id'], 'outcome': 'noted'})
+        return acknowledge
+
     def test_lifecycle_failures_stop_before_success(self):
+        acknowledge = self.synthetic_acknowledger()
         for failure in ('first', 'second', 'duplicate', 'revalidate'):
             with self.subTest(failure=failure):
                 service = mock.Mock()
@@ -395,13 +463,14 @@ time.sleep(10)
                     with self.assertRaises((RuntimeError, ValueError)):
                         hosted.checked_activation_lifecycle(self.runtime / 'proctor', self.root / 'candidate',
                             self.root / 'etc', self.root / 'state', 'old', 'new', self.root / 'backups',
-                            service, job, revalidate)
+                            service, job, revalidate, acknowledge)
                 if failure == 'first':
                     self.assertNotIn(('activate', 'new', 'old'), calls)
                 if failure in ('second', 'duplicate'):
                     self.assertNotIn(('revalidate', 'new'), calls)
 
     def test_reversal_refuses_changed_ledger(self):
+        acknowledge = self.synthetic_acknowledger()
         service = mock.Mock()
         service.healthy.return_value = True
         service.processes = [object(), object()]
@@ -419,7 +488,7 @@ time.sleep(10)
             with self.assertRaisesRegex(RuntimeError, 'ledger'):
                 hosted.checked_activation_lifecycle(self.runtime / 'proctor', self.root / 'candidate',
                     self.root / 'etc', self.root / 'state', 'old', 'new', self.root / 'backups',
-                    service, job, mock.Mock())
+                    service, job, mock.Mock(), acknowledge)
         self.assertEqual(job.call_count, 1)
 
     def test_cleanup_tracks_both_jobs_and_checks_for_unknown_containers(self):

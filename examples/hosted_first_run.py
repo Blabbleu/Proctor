@@ -71,8 +71,11 @@ def activate_staged(current, candidate, etc, state, prior, expected, backups, se
     return project_update.activate(current, candidate, etc, state, active, expected, backups, services)
 
 
+ACTIVATION_NOTE = 'Disposable activation lifecycle acknowledgement'
+
+
 def checked_activation_lifecycle(current, candidate, etc, state, prior, expected, backups,
-                                 services, job, revalidate):
+                                 services, job, revalidate, acknowledge=None):
     """Exercise both releases against the same ledger before returning a receipt."""
     from proctor import db, project_update
     ledger = Path(state) / 'db/proctor.db'
@@ -95,12 +98,33 @@ def checked_activation_lifecycle(current, candidate, etc, state, prior, expected
     if repeat.get('status') != 'current' or services.processes != children or not services.healthy():
         raise RuntimeError('activation repeat was not a no-op')
     first = job(expected)
+    if acknowledge is None:
+        raise RuntimeError('planner acknowledgement required')
+    acknowledge(first)
+    planner_state = Path(state) / 'orch/proctor-sample/state.json'
+    try:
+        planner_bytes = planner_state.read_bytes()
+        handled = json.loads(planner_bytes)['handled'][first['job_id']]
+        conn = db.connect_readonly(ledger)
+        try:
+            row = conn.execute('SELECT project,title FROM jobs WHERE id=?', (first['job_id'],)).fetchone()
+        finally:
+            conn.close()
+        if (not row or row['project'] != 'proctor-sample' or handled['outcome'] != 'noted'
+                or handled['note'] != ACTIVATION_NOTE or handled['title'] != row['title']):
+            raise ValueError('planner acknowledgement mismatch')
+    except (OSError, KeyError, TypeError, ValueError) as exc:
+        raise RuntimeError('planner acknowledgement invalid') from exc
     services.idle()
     before = snapshot()
     reverse = activate_staged(current, Path(forward['previous']), etc, state, expected, prior, backups, services)
     if reverse.get('status') != 'updated' or snapshot() != before:
         raise RuntimeError('reversal changed ledger or failed')
+    if planner_state.read_bytes() != planner_bytes:
+        raise RuntimeError('reversal changed planner state')
     second = job(prior)
+    if planner_state.read_bytes() != planner_bytes:
+        raise RuntimeError('second job changed planner state')
     if first['job_id'] == second['job_id']:
         raise ValueError('reversal job must be distinct')
     if revalidate(first, expected) != first:
@@ -208,7 +232,7 @@ def cleanup_accounts(created, cmd):
         cmd(*operation, stdout=subprocess.DEVNULL)
 
 
-def project_config(source):
+def project_config(source, activation=False):
     # The registered check runs in the supervisor's baseline and candidate containers.
     check = "python3 -c \"import pathlib,runpy; p=pathlib.Path('tests/test_proctor_mock.py'); p.exists() and runpy.run_path(str(p))['test_proctor_mock_regression']()\""
     return f'''id = "proctor-sample"
@@ -235,7 +259,7 @@ local_branch = false
 remote_push = false
 draft_pr = false
 [orchestrator]
-enabled = false
+enabled = {str(activation).lower()}
 merge = "none"
 push = false
 '''
@@ -522,7 +546,7 @@ def run_host(receipt_path, rehearse_start_crash=False, staged_release=None, prio
             etc = root / 'etc'
             project = etc / 'projects' / 'proctor-sample'
             project.mkdir(parents=True)
-            (project / 'project.toml').write_text(project_config(source))
+            (project / 'project.toml').write_text(project_config(source, activation=prior_package is not None))
             shutil.copyfile(ROOT / 'config/projects/example/Dockerfile', project / 'Dockerfile')
             (etc / 'settings.toml').write_text('''timezone = "UTC"
 [budget]
@@ -666,8 +690,15 @@ claude_binary = "/bin/false"
                             return verified_receipt(conn, original['job_id'], state / 'repos' / 'proctor-sample.git', expected_release=expected_release)
                         finally:
                             conn.close()
+                    def acknowledge(original):
+                        result = cmd('runuser', '-u', 'proctor', '--', '/usr/bin/python3', '-B',
+                                     str(runtime / 'proctor/cli.py'), '--json', 'orch', 'handled',
+                                     original['job_id'], '--outcome', 'noted', '--note', ACTIVATION_NOTE,
+                                     cwd=runtime, env=env, capture_output=True)
+                        if json.loads(result.stdout) != {'job': original['job_id'], 'outcome': 'noted'}:
+                            raise RuntimeError('planner CLI acknowledgement mismatch')
                     receipt = checked_activation_lifecycle(runtime / 'proctor', candidate / 'proctor', etc, state,
-                        prior_release, staged_release, root / 'backups', services, execute_job, revalidate)
+                        prior_release, staged_release, root / 'backups', services, execute_job, revalidate, acknowledge)
                     activation_done = True
             except BaseException:
                 for name, stream in (('supervisor', log), ('broker', broker_log)):
