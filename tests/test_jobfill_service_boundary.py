@@ -28,7 +28,228 @@ def enough_real_disk():
     return s.f_bavail * s.f_frsize >= 25 * 1024 ** 3
 
 
+def fast_mount_fixture():
+    """A real private bundle import and safe inputs for scripted Docker edges."""
+    import sqlite3
+    from types import SimpleNamespace
+    from proctor import private_git_lab
+    import hosted_jobfill_pair as hosted
+    tmp = tempfile.TemporaryDirectory()
+    root = Path(tmp.name)
+    source = root / 'source'
+    source.mkdir()
+    def git(*args):
+        return subprocess.check_output(['/usr/bin/git', '-C', str(source), *args], stderr=subprocess.PIPE, text=True).strip()
+    git('init', '-q', '-b', 'main')
+    git('config', 'user.name', 'Fixture')
+    git('config', 'user.email', 'fixture@example.invalid')
+    (source / 'fixture').write_text('fixture\n')
+    git('add', 'fixture')
+    git('commit', '-qm', 'fixture')
+    base = git('rev-parse', 'HEAD')
+    bundle = root / 'source.bundle'
+    git('bundle', 'create', str(bundle), 'refs/heads/main')
+    store = root / 'private'
+    store.mkdir(mode=0o700)
+    side = sqlite3.connect(':memory:', isolation_level=None)
+    private_git_lab.init_ledger(side)
+    identity = {'job':'j-one', 'project':'example', 'source':str(source), 'base':base, 'branch':'main'}
+    mirror = hosted._hosted_import_bundle(side, store, bundle, identity)
+    inp = root / 'in'
+    inp.mkdir(mode=0o750)
+    inp.chmod(0o750)
+    for name in ('checks.json', 'export-exclude.txt'):
+        p = inp / name
+        p.write_text('{}\n' if name == 'checks.json' else '/.proctor-*\n')
+        p.chmod(0o640)
+    work = root / 'work'
+    work.mkdir()
+    return SimpleNamespace(tmp=tmp, root=root, source=source, base=base, store=store, side=side,
+                           identity=identity, mirror=mirror, inp=inp, work=work)
+
+
 class ServiceBoundaryTests(unittest.TestCase):
+    def test_fast_hosted_check_prewrite_refuses_existing_stage(self):
+        self.invoke('''
+import sys, tempfile
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+import hosted_jobfill_pair as hosted
+from proctor.running_pair import RunningPairSupervisor
+from proctor.supervisor import Blocked
+with tempfile.TemporaryDirectory() as tmp:
+    root = Path(tmp)
+    gate = RunningPairSupervisor.__new__(RunningPairSupervisor)
+    gate.jdir = lambda jid: root / jid
+    hosted._bind_hosted_storage(gate)
+    jd = gate.jdir('j-one')
+    stage = jd / 'in-stage' / 'baseline'
+    stage.mkdir(parents=True)
+    evidence = stage / 'checks.json'
+    evidence.write_text('old evidence')
+    job = dict(id='j-one', base_commit='a', candidate_commit='b', round=0, attempt_seq=0, meta='{}')
+    project = dict(prepare=[], checks=[], roles={})
+    try:
+        gate.checks_spec(job, project, 'baseline')
+    except (Blocked, ValueError):
+        pass
+    else:
+        raise AssertionError('existing stage accepted')
+    assert evidence.read_text() == 'old evidence'
+    assert not (jd / 'out').exists()
+''')
+
+    def test_fast_hosted_check_prewrite_real_launch_paths(self):
+        self.invoke('''
+import os, sys, tempfile
+from pathlib import Path
+from unittest import mock
+sys.path.insert(0, sys.argv[1])
+import hosted_jobfill_pair as hosted
+from proctor import supervisor
+from proctor.lab_supervisor import LabSupervisor
+from proctor.running_pair import RunningPairSupervisor
+with tempfile.TemporaryDirectory() as tmp:
+    supervisor.STATE = Path(tmp)
+    project = dict(prepare=[], checks=[dict(name='unit', command='true', timeout=1)], roles={})
+    def job(jid):
+        return dict(id=jid, base_commit='a', candidate_commit='b', round=0, attempt_seq=0,
+                    meta='{}', step='baseline', harness='mock')
+    def gate(cls, jid):
+        g = cls.__new__(cls)
+        g.mock_skill_worker = False
+        hosted._bind_hosted_storage(g)
+        g.mkdir(g.jdir(jid) / 'in')
+        g._identity = lambda *a: None
+        g.job_mirror = lambda *a: Path(tmp) / 'mirror'
+        g._guard_pinned_check = lambda *a: None
+        g.upd = lambda *a, **k: None
+        return g
+    captured=[]
+    def launch(self, job, project, phase, mode, mounts, env, **kw):
+        captured.append(mounts)
+        return 'launched'
+    with mock.patch.object(LabSupervisor, 'launch', launch):
+        sibling = gate(RunningPairSupervisor, 'sibling')
+        j=job('sibling')
+        assert sibling.launch_checks(j, project, 'baseline', 'a') == 'launched'
+        sibling.mkdir(sibling.jdir('second') / 'in')
+        second = job('second')
+        assert sibling.launch_checks(second, project, 'baseline', 'a') == 'launched'
+        baseline = sibling.jdir('sibling') / 'in' / 'checks-baseline.json'
+        old = baseline.read_bytes()
+        assert sibling.launch_checks(j, project, 'validate-r0', 'b') == 'launched'
+        assert sibling.launch_checks(second, project, 'validate-r0', 'b') == 'launched'
+        assert baseline.read_bytes() == old
+        joined = gate(hosted._joined_validator_class(), 'joined')
+        assert joined.launch_checks(job('joined'), project, 'validate-r0', 'b') == 'launched'
+        joined._hosted_collect = {}
+        try: joined.launch_checks(job('joined'), project, 'validate-r1', 'b')
+        except RuntimeError as exc: assert 'retry forbidden' in str(exc)
+        else: raise AssertionError('joined collection gate bypassed')
+    assert len(captured) == 5
+    for mounts in captured:
+        inp = Path(next(m[0] for m in mounts if m[1] == '/job/in'))
+        assert inp.name.endswith('-hosted') and not inp.stat().st_mode & 0o022
+        assert (inp / 'checks.json').is_file()
+''')
+
+    def test_fast_hosted_check_prewrite_refusals(self):
+        self.invoke('''
+import os, sys, tempfile
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+import hosted_jobfill_pair as hosted
+from proctor import supervisor
+from proctor.running_pair import RunningPairSupervisor
+from proctor.supervisor import Blocked
+project = dict(prepare=[], checks=[], roles={})
+job = dict(id='j', base_commit='a', candidate_commit='b', round=0, attempt_seq=0, meta='{}')
+cases = ('stage', 'hosted', 'output', 'spec', 'pin', 'alias', 'stage-dangling',
+         'parent-link', 'parent-writable', 'alias-hardlink', 'alias-changed', 'alias-replaced',
+         'alias-missing', 'alias-writable', 'alias-symlink')
+for case in cases:
+    with tempfile.TemporaryDirectory() as tmp:
+        supervisor.STATE=Path(tmp)
+        g=RunningPairSupervisor.__new__(RunningPairSupervisor)
+        hosted._bind_hosted_storage(g)
+        jd=g.jdir('j'); g.mkdir(jd/'in')
+        if case.startswith('alias-'):
+            g.checks_spec(job,project,'baseline')
+            alias=jd/'in/checks.json'
+            if case == 'alias-hardlink': os.link(alias, jd/'linked-evidence')
+            elif case == 'alias-changed': alias.write_text('altered')
+            elif case == 'alias-replaced':
+                data=alias.read_bytes(); alias.rename(jd/'old-alias'); alias.write_bytes(data)
+            elif case == 'alias-writable': alias.chmod(0o660)
+            elif case == 'alias-symlink':
+                alias.rename(jd/'old-alias'); alias.symlink_to(jd/'old-alias')
+            else: alias.unlink()
+        else:
+            paths={'stage':'in-stage/validate-r0', 'hosted':'in-stage/validate-r0-hosted',
+                   'output':'out/validate-r0', 'spec':'in/checks-validate-r0.json',
+                   'pin':'check-pins/validate-r0.json', 'alias':'in/checks.json',
+                   'stage-dangling':'in-stage/validate-r0', 'parent-link':'in-stage',
+                   'parent-writable':'in-stage'}
+            target=jd/paths[case]; target.parent.mkdir(parents=True,exist_ok=True)
+            if case in ('stage-dangling','parent-link'):
+                target.symlink_to(jd/'missing')
+            elif case == 'parent-writable':
+                target.mkdir(); target.chmod(0o777)
+            else: target.write_text('evidence')
+        before={str(p.relative_to(jd)): (os.readlink(p) if p.is_symlink() else p.read_bytes())
+                for p in jd.rglob('*') if p.is_symlink() or p.is_file()}
+        try: g.launch_checks(job,project,'validate-r0','b')
+        except Blocked: pass
+        else: raise AssertionError('accepted '+case)
+        after={str(p.relative_to(jd)): (os.readlink(p) if p.is_symlink() else p.read_bytes())
+               for p in jd.rglob('*') if p.is_symlink() or p.is_file()}
+        assert before == after, case
+''')
+
+    def test_fast_hosted_check_mount_refuses_writable_directory(self):
+        self.invoke('''
+import sys, tempfile
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+import hosted_jobfill_pair as hosted
+with tempfile.TemporaryDirectory() as tmp:
+    p=Path(tmp); f=p/'checks.json'; f.write_text('{}'); f.chmod(0o640)
+    for mode in (0o770, 0o752):
+        p.chmod(mode)
+        try: hosted._hosted_input_preflight(p,'checks.json')
+        except ValueError: pass
+        else: raise AssertionError('writable check mount accepted')
+    p.chmod(0o750); hosted._hosted_input_preflight(p,'checks.json')
+''')
+
+    def test_fast_detached_mount_faults_raise_launch_invariant(self):
+        self.invoke('''
+import sys
+from pathlib import Path
+from types import SimpleNamespace
+sys.path.insert(0,sys.argv[1])
+sys.path.insert(0,str(Path(sys.argv[1]).parent/'tests'))
+import hosted_jobfill_pair as hosted
+from test_jobfill_service_boundary import fast_mount_fixture
+f=fast_mount_fixture()
+image='sha256:'+'a'*64
+gate=SimpleNamespace(settings={'runner':{'reviewed_image_id':image}})
+hosted._bind_reviewed_detached(gate,image)
+job={'image':image}; project={}
+def args(): return ['create','-v',str(f.inp)+':/job/in:ro',image,'bash','/opt/proctor/run.sh','worker']
+for bad in (['create',image,'bash','/opt/proctor/run.sh','worker'],
+            ['create','-v','malformed',image,'bash','/opt/proctor/run.sh','worker']):
+    try: gate._lab_detached_prepare(job,project,bad)
+    except hosted._HostedLaunchInvariant: pass
+    else: raise AssertionError('missing or malformed mount accepted')
+a=args(); verify=gate._lab_detached_prepare(job,project,a)
+(f.inp/'export-exclude.txt').chmod(0o600)
+try: verify(job,a)
+except hosted._HostedLaunchInvariant: pass
+else: raise AssertionError('unsafe mount accepted at verify')
+''')
+
     def test_fast_driver_guard_logs_unrelated_error_and_holds_uncertain_launch(self):
         self.invoke('''
 import sqlite3, subprocess, sys
@@ -37,12 +258,35 @@ sys.path.insert(0,sys.argv[1])
 import hosted_jobfill_pair as hosted
 from proctor import db, supervisor
 from proctor.running_pair import RunningPairSupervisor
+from pathlib import Path
+sys.path.insert(0,str(Path(sys.argv[1]).parent/'tests'))
+from test_jobfill_service_boundary import fast_mount_fixture
+f=fast_mount_fixture()
 image='sha256:'+'a'*64
 conn=sqlite3.connect(':memory:',isolation_level=None); conn.row_factory=sqlite3.Row; db.init(conn)
 conn.execute("INSERT INTO jobs(id,project,title,goal,acceptance,harness,state,created_at,notify,step,attempt_seq,deadline,image) VALUES ('j-one','example','t','g','[]','mock','preparing',1,0,'baseline',0,9999999999,?)",(image,))
 gate=RunningPairSupervisor.__new__(RunningPairSupervisor); gate.conn=conn; gate.mock_skill_worker=False
 gate.settings={'runner':{'uid':12345,'reviewed_image_id':image}}
 hosted._retain_hosted_pair(gate,reviewed_image_id=image)
+try:
+    gate.guard(db.job(conn,'j-one'), lambda current: gate._lab_detached_prepare(
+        current, {}, ['create',image,'bash','/opt/proctor/run.sh','worker']))
+except hosted._HostedLaunchInvariant:
+    pass
+else:
+    raise AssertionError('guard swallowed a missing mount invariant')
+assert conn.execute('SELECT count(*) FROM attempts').fetchone()[0]==0
+assert conn.execute("SELECT count(*) FROM events WHERE kind='error'").fetchone()[0]==0
+args=['create','-v',str(f.inp)+':/job/in:ro',image,'bash','/opt/proctor/run.sh','worker']
+verify=gate._lab_detached_prepare(db.job(conn,'j-one'),{},args)
+(f.inp/'export-exclude.txt').chmod(0o600)
+try:
+    gate.guard(db.job(conn,'j-one'),lambda current: verify(current,args))
+except hosted._HostedLaunchInvariant:
+    pass
+else:
+    raise AssertionError('guard swallowed an unsafe mount invariant')
+(f.inp/'export-exclude.txt').chmod(0o640)
 def unrelated(job): raise ValueError('unrelated evidence')
 with mock.patch.object(supervisor.log,'exception') as logged:
     assert gate.guard(db.job(conn,'j-one'),unrelated) is None
@@ -59,7 +303,7 @@ with mock.patch.object(supervisor,'docker_daemon_id',return_value='daemon'), \\
      mock.patch.object(supervisor,'proctor_gid',return_value=123), \\
      mock.patch.object(supervisor,'record_attempt'), mock.patch.object(supervisor.log,'exception') as logged:
     job=db.job(conn,'j-one')
-    gate.guard(job,lambda current: gate.launch(current,project,'baseline','checks',[],{}))
+    gate.guard(job,lambda current: gate.launch(current,project,'baseline','checks',[(str(f.mirror),'/mirror','ro'),(str(f.inp),'/job/in','ro')],{}))
     assert logged.call_count==1
     try: hosted._driver_snapshot(gate,['j-one'],'baseline','daemon')
     except RuntimeError: pass
@@ -80,6 +324,10 @@ sys.path.insert(0,sys.argv[1])
 import hosted_jobfill_pair as hosted
 from proctor import db, supervisor
 from proctor.running_pair import RunningPairSupervisor
+from pathlib import Path
+sys.path.insert(0,str(Path(sys.argv[1]).parent/'tests'))
+from test_jobfill_service_boundary import fast_mount_fixture
+f=fast_mount_fixture()
 image='sha256:'+'a'*64; other='sha256:'+'b'*64
 for drift in (True, False):
     conn=sqlite3.connect(':memory:',isolation_level=None); conn.row_factory=sqlite3.Row; db.init(conn)
@@ -101,7 +349,7 @@ for drift in (True, False):
          mock.patch.object(supervisor,'record_attempt'):
         job=db.job(conn,'j-one')
         try:
-            launch=lambda current: gate.launch(current,project,'worker-r0','worker',[],{})
+            launch=lambda current: gate.launch(current,project,'worker-r0','worker',[(str(f.inp),'/job/in','ro')],{})
             result=gate.guard(job,launch) if drift else launch(job)
         except (ValueError,RuntimeError,supervisor.Blocked) as exc:
             if not drift: raise
@@ -128,6 +376,11 @@ sys.path.insert(0,sys.argv[1])
 import hosted_jobfill_pair as hosted
 from proctor import db, supervisor
 from proctor.running_pair import RunningPairSupervisor
+from pathlib import Path
+sys.path.insert(0,str(Path(sys.argv[1]).parent/'tests'))
+from test_jobfill_service_boundary import fast_mount_fixture
+f=fast_mount_fixture()
+mounts=[(str(f.mirror),'/mirror','ro'),(str(f.inp),'/job/in','ro')]
 image='sha256:'+'a'*64
 other='sha256:'+'b'*64
 settings={'runner':{'uid':12345,'reviewed_image_id':image}}
@@ -148,7 +401,7 @@ with mock.patch.object(supervisor,'proctor_gid',return_value=123), \\
      mock.patch.object(db,'job',side_effect=lambda conn,jid: dict(current)), \\
      mock.patch.object(gate,'_identity') as identity, mock.patch.object(gate,'job_mirror') as mirror:
     for mode in ('clone','export'):
-        rc,msg=gate.run_blocking(job,project,mode,mode,[],{},network='none',tmpfs_work=True)
+        rc,msg=gate.run_blocking(job,project,mode,mode,mounts,{},network='none',tmpfs_work=True)
         assert (rc,msg)==(0,'ok')
         run=calls[-1]
         assert run[0]=='run' and '--pull=never' in run and '--rm' in run
@@ -159,14 +412,14 @@ with mock.patch.object(supervisor,'proctor_gid',return_value=123), \\
     assert not any(a[0]=='rm' for a in calls), calls
     for mode,network in (('worker','none'),('clone','bridge')):
         calls.clear()
-        try: gate.run_blocking(job,project,'clone',mode,[],{},network=network)
+        try: gate.run_blocking(job,project,'clone',mode,mounts,{},network=network)
         except (ValueError, RuntimeError, supervisor.Blocked): pass
         else: raise AssertionError('unexpected mode/network accepted')
         assert not calls, calls
     for arg_image,db_image in ((other,image),(image,other),(None,image)):
         calls.clear(); current['image']=db_image
         bad=dict(job,image=arg_image)
-        try: gate.run_blocking(bad,project,'clone','clone',[],{})
+        try: gate.run_blocking(bad,project,'clone','clone',mounts,{})
         except (ValueError, RuntimeError, supervisor.Blocked): pass
         else: raise AssertionError('image drift accepted')
         assert not any(a[0]=='run' for a in calls), calls
@@ -187,7 +440,7 @@ with mock.patch.object(supervisor,'proctor_gid',return_value=123), \\
                 return subprocess.CompletedProcess(args,0,image+'\\n','')
             raise AssertionError('run after inspection drift')
         with mock.patch.object(supervisor,'docker',side_effect=changing):
-            try: gate.run_blocking(job,project,'clone','clone',[],{})
+            try: gate.run_blocking(job,project,'clone','clone',mounts,{})
             except (ValueError, RuntimeError, supervisor.Blocked): pass
             else: raise AssertionError('late drift accepted')
         assert len(calls)==1 and calls[0][:2]==('image','inspect'), calls
@@ -196,7 +449,7 @@ with mock.patch.object(supervisor,'proctor_gid',return_value=123), \\
         identity.side_effect=None; mirror.side_effect=None
     for output in (other+'\\n', '', image+'\\nextra'):
         with mock.patch.object(supervisor,'docker',return_value=subprocess.CompletedProcess([],0,output,'')) as daemon:
-            try: gate.run_blocking(job,project,'clone','clone',[],{})
+            try: gate.run_blocking(job,project,'clone','clone',mounts,{})
             except ValueError: pass
             else: raise AssertionError('bad inspect accepted')
             assert daemon.call_count==1
@@ -210,15 +463,19 @@ sys.path.insert(0,sys.argv[1])
 import hosted_jobfill_pair as hosted
 from proctor import db, private_git_lab, supervisor
 from proctor.running_pair import RunningPairSupervisor
+from pathlib import Path
+sys.path.insert(0,str(Path(sys.argv[1]).parent/'tests'))
+from test_jobfill_service_boundary import fast_mount_fixture
+f=fast_mount_fixture()
 image='sha256:'+'a'*64
-base='a'*40
-identity={'job':'j-one','project':'example','source':'/fixture/source','base':base,'branch':'main'}
+base=f.base
+identity=f.identity
 job={'id':'j-one','project':'example','image':image,'base_branch':'main','base_commit':base,'idem_key':'key','state':'preparing'}
-project={'id':'example','base_branch':'main','source':{'path':'/fixture/source'},
+project={'id':'example','base_branch':'main','source':{'path':str(f.source)},
          'runner':{'tmp_size':'1m','memory':'1g','cpus':1,'pids':32}}
 gate=RunningPairSupervisor.__new__(RunningPairSupervisor)
 gate.settings={'runner':{'uid':12345,'reviewed_image_id':image}}
-gate.conn=object(); gate.side_ledger=object(); gate.root='/fixture/private'
+gate.conn=object(); gate.side_ledger=f.side; gate.root=f.store
 gate.identities={'j-one':identity}; gate.project_loader=lambda pid: project
 hosted._retain_hosted_pair(gate,reviewed_image_id=image)
 calls=[]
@@ -230,22 +487,23 @@ def docker(*args,**kwargs):
 with mock.patch.object(supervisor,'proctor_gid',return_value=123), \\
      mock.patch.object(supervisor,'docker',side_effect=docker), \\
      mock.patch.object(db,'job',side_effect=lambda conn,jid: dict(job)), \\
-     mock.patch.object(private_git_lab,'resolve',return_value='/fixture/private/j-one/mirror.git') as resolve:
-    rc,msg=gate.run_blocking(job,project,'export-r0','export',[('/fixture/work','/w','ro')],{'HOME':'/tmp'},timeout=300)
+     mock.patch.object(private_git_lab,'resolve',wraps=private_git_lab.resolve) as resolve:
+    mounts=[(str(f.work),'/w','ro'),(str(f.mirror),'/mirror','ro'),(str(f.inp),'/job/in','ro')]
+    rc,msg=gate.run_blocking(job,project,'export-r0','export',mounts,{'HOME':'/tmp'},timeout=300)
     assert (rc,msg)==(3,'failed diagnostic')
     assert resolve.call_count==2
     assert all(c.args==(gate.side_ledger,gate.root,identity) for c in resolve.call_args_list)
     run=calls[-1]
-    assert '-v' in run and '/fixture/work:/w:ro' in run and 'HOME=/tmp' in run
+    assert '-v' in run and str(f.work)+':/w:ro' in run and 'HOME=/tmp' in run
     assert run[-4:]==(image,'bash','/opt/proctor/run.sh','export')
     calls.clear()
     bad=dict(project,source={'path':'/wrong'})
-    try: gate.run_blocking(job,bad,'clone','clone',[],{})
+    try: gate.run_blocking(job,bad,'clone','clone',mounts,{})
     except supervisor.Blocked: pass
     else: raise AssertionError('project drift accepted')
     assert not calls
     with mock.patch.object(private_git_lab,'resolve',side_effect=private_git_lab.PrivateGitError('missing')):
-        try: gate.run_blocking(job,project,'clone','clone',[],{})
+        try: gate.run_blocking(job,project,'clone','clone',mounts,{})
         except supervisor.Blocked: pass
         else: raise AssertionError('missing private store accepted')
         assert not calls
@@ -328,8 +586,8 @@ image='sha256:'+'a'*64
 other='sha256:'+'b'*64
 gate=RunningPairSupervisor.__new__(RunningPairSupervisor)
 gate.settings={'runner':{'reviewed_image_id':image}}
+hosted._retain_hosted_pair(gate, reviewed_image_id=image)
 with mock.patch.object(gate, '_identity') as identity, mock.patch.object(gate, 'job_mirror') as mirror:
-    hosted._retain_hosted_pair(gate, reviewed_image_id=image)
     with mock.patch.object(supervisor, 'docker', return_value=subprocess.CompletedProcess([],0,image+'\\n','')) as docker:
         assert gate.ensure_project_image({'id':'one'}, {'id':'example'})==image
         identity.assert_called_once(); mirror.assert_called_once()
@@ -1576,6 +1834,30 @@ class Scripted(LocalTransport):
 
     def __call__(self,*args,**kwargs):
         self.calls.append(args)
+        if args[0] in ('run', 'create'):
+            mode=args[-1]
+            mounts={}
+            for i, arg in enumerate(args[:-1]):
+                if arg == '-v':
+                    source,target,access=args[i+1].rsplit(':',2)
+                    mounts[target]=(Path(source),access)
+            if mode in ('clone','export','checks'):
+                mirror,access=mounts['/mirror']
+                assert access=='ro' and mirror.parent.stat().st_mode & 0o077 == 0
+                for current,dirs,files in os.walk(mirror,followlinks=False):
+                    for path in [Path(current), *(Path(current)/n for n in dirs+files)]:
+                        st=path.lstat(); m=st.st_mode
+                        assert st.st_uid==os.geteuid() and st.st_gid==os.getegid(), path
+                        assert m & 0o040 and not m & 0o027, (path,oct(m))
+                        if path.is_dir(): assert m & 0o010, path
+                        else: assert path.is_file() and not path.is_symlink() and st.st_nlink==1, path
+            if mode in ('checks','export','worker'):
+                inp,access=mounts['/job/in']
+                assert access=='ro'
+                path=inp/('checks.json' if mode=='checks' else 'export-exclude.txt')
+                st=path.lstat()
+                assert st.st_uid==os.geteuid() and st.st_gid==os.getegid()
+                assert st.st_mode & 0o040 and not st.st_mode & 0o027 and st.st_nlink==1, (path,oct(st.st_mode))
         if args[:2] == ('image','inspect'):
             assert args == ('image','inspect','--format','{{.Id}}',image)
             return subprocess.CompletedProcess(args,0,image+'\\n','')
@@ -1629,7 +1911,10 @@ with preserved_failure_fixture() as directory:
         stack.enter_context(mock.patch.object(hosted,'_join_verified_pair',side_effect=join))
         result=None
         try:
+            os.umask(0o077)
             result=hosted.run_docker_once(root,disposable_ack='I own this disposable Docker daemon',reviewed_image_id=image,wait_seconds=30)
+            previous=os.umask(0o077)
+            assert previous==0o077, oct(previous)
         except Exception as exc:
             from proctor.supervisor import Blocked
             if not fail_joined or not isinstance(exc, Blocked):

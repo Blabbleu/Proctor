@@ -110,13 +110,32 @@ assumes exclusive trusted control; checks are not atomic against concurrent
 writers or daemon replacement. Unpinned legacy fixture gates and ordinary
 Proctor are unchanged.
 
-**Enforcement remains incomplete. Do not treat this as qualification to run the
-Docker fixture.** Detached baseline, worker and validation launches and joined-job
-image continuity have not all been bound or verified here. `ensure_base`, other
-lab/ordinary supervisor entry points, daemon replacement, and full launch-intent
-and reopened job-image drift remain outside this change. The non-Docker fixture
-APIs still allow an unpinned legacy context. Test every execution boundary and
-prove absence of build/pull before enabling real use.
+**Not qualified for real Docker use.** The one-shot path binds blocking and
+detached launches, including the joined checker, to the reviewed image ID and
+checks it again on reopening. Scripted tests exercise those arguments and the
+private bind inputs, but do not authenticate a daemon or establish kernel
+isolation. The fixture temporarily uses umask `027` in its fresh, single-threaded
+process and restores the caller's mask; private host ancestors remain private.
+Its direct mirror mounts are inspected for controller ownership, service GID,
+secure types and group-readable/searchable modes; each mounted check input is a
+new group-readable file in a directory that is not group/world writable. Before
+hosted sibling or joined check launch, the fixture holds if the target stage,
+hosted mount destination, output, stage spec or check pin already exists,
+including dangling links, or if a check parent is unsafe. The shared `checks.json`
+alias must be absent for the first check and must thereafter match the safe
+single-link inode and bytes saved by this same gate's prior check; this permits
+baseline followed by validation,
+but not arbitrary pre-existing evidence. Check-parent creation is hardened only
+on this hosted gate; writable per-stage output remains unchanged. A hold requires
+operator reconciliation and does not remove old evidence. No real separate-UID
+read is proven. The inherited supervisor still uses path-based writes and chmods,
+so the fixture requires exclusive trusted control of those paths; it does not
+prove race safety against concurrent path replacement or support multiple writers.
+Unpinned legacy fixture APIs,
+`ensure_base`, other lab/ordinary entry points, daemon replacement and the full
+launch-intent/recovery protocol remain outside this qualification. Do not infer
+real mount access, daemon access or absence of build/pull outside the scripted
+hosted path from these tests.
 
 The hosted pair gate retains each sibling's `work` and `home` through terminal
 review and never automatically releases them after join. It refuses pre-existing

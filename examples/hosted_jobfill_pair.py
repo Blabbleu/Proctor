@@ -282,6 +282,187 @@ def first_broker(context, *, disposable_ack=None):
         side.close()
 
 
+def _hosted_import_bundle(conn, root, bundle, identity):
+    """Create only this hosted fixture's private Git store for its service GID."""
+    from proctor import private_git_lab
+    old = os.umask(0o027)
+    try:
+        return private_git_lab.import_bundle(conn, root, bundle, identity)
+    finally:
+        os.umask(old)
+
+
+def _hosted_mirror_preflight(mirror):
+    """Inspect the mounted tree only; never repair or follow its entries."""
+    from proctor import private_git_lab
+    mirror = private_git_lab._path(mirror)
+    def check(path):
+        st = os.lstat(path)
+        directory = stat.S_ISDIR(st.st_mode)
+        if (st.st_uid != os.geteuid() or st.st_gid != os.getegid()
+                or st.st_mode & 0o027 or not st.st_mode & 0o040
+                or (directory and not st.st_mode & 0o010)
+                or (not directory and (not stat.S_ISREG(st.st_mode) or st.st_nlink != 1))):
+            raise ValueError('unsafe hosted mirror entry')
+        return directory
+    if not check(mirror):
+        raise ValueError('hosted mirror is not a directory')
+    def error(exc):
+        raise ValueError('cannot inspect hosted mirror') from exc
+    for current, dirs, files in os.walk(mirror, followlinks=False, onerror=error):
+        for name in dirs + files:
+            check(Path(current) / name)
+
+
+def _hosted_input_preflight(directory, name):
+    from proctor import private_git_lab
+    directory = private_git_lab._path(directory)
+    ds = os.lstat(directory)
+    fs = os.lstat(directory / name)
+    if (not stat.S_ISDIR(ds.st_mode) or ds.st_uid != os.geteuid() or ds.st_gid != os.getegid()
+            or (name == 'checks.json' and ds.st_mode & 0o022)
+            or ds.st_mode & 0o050 != 0o050 or not stat.S_ISREG(fs.st_mode)
+            or fs.st_uid != os.geteuid() or fs.st_gid != os.getegid() or fs.st_nlink != 1
+            or fs.st_mode & 0o027 or not fs.st_mode & 0o040):
+        raise ValueError('unsafe hosted input')
+
+
+def _hosted_check_mounts(args, mode):
+    mounts = {}
+    for index, arg in enumerate(args[:-1]):
+        if arg == '-v':
+            source, target, access = args[index + 1].rsplit(':', 2)
+            if target in mounts:
+                raise ValueError('duplicate hosted mount')
+            mounts[target] = (source, access)
+    if mode in ('clone', 'export', 'checks'):
+        source, access = mounts['/mirror']
+        if access != 'ro':
+            raise ValueError('hosted mirror must be read-only')
+        _hosted_mirror_preflight(source)
+    if mode in ('export', 'worker', 'checks'):
+        source, access = mounts['/job/in']
+        if access != 'ro':
+            raise ValueError('hosted inputs must be read-only')
+        _hosted_input_preflight(source, 'checks.json' if mode == 'checks' else 'export-exclude.txt')
+
+
+def _bind_hosted_storage(gate):
+    from types import MethodType
+    from proctor import private_git_lab
+    from proctor.lab_supervisor import LabSupervisor
+    from proctor.supervisor import Blocked, Supervisor, STATE
+    from proctor.common import read_regular_bytes
+
+    # These parent directories protect check evidence, unlike the writable
+    # per-stage output and worker directories. Keep this fixture-local.
+    def mkdir(self, p, mode=0o2775):
+        p = Path(p)
+        try:
+            parts = p.relative_to(STATE / 'jobs').parts
+        except ValueError:
+            parts = ()
+        if parts:
+            jd = STATE / 'jobs' / parts[0]
+            if not os.path.lexists(jd):
+                jd.mkdir(mode=0o750, parents=True)
+            if len(parts) >= 2 and parts[1] in ('in', 'out', 'in-stage'):
+                parent = jd / parts[1]
+                if not os.path.lexists(parent):
+                    parent.mkdir(mode=0o750)
+                if len(parts) == 2 or (parts[1] == 'in-stage' and len(parts) == 3):
+                    mode = 0o750
+        return Supervisor.mkdir(self, p, mode)
+
+    aliases = {}
+    def preflight(self, job, stage):
+        try:
+            if not isinstance(stage, str) or not stage or Path(stage).name != stage or stage in ('.', '..'):
+                raise ValueError('invalid check stage')
+            jd = private_git_lab._path(self.jdir(job['id']))
+            for path in (jd, jd / 'in', jd / 'out', jd / 'in-stage', jd / 'check-pins'):
+                if os.path.lexists(path):
+                    st = os.lstat(path)
+                    if (not stat.S_ISDIR(st.st_mode) or st.st_uid != os.geteuid()
+                            or st.st_gid != os.getegid() or st.st_mode & 0o022):
+                        raise ValueError('unsafe check parent')
+            for path in (jd / 'in-stage' / stage, jd / 'in-stage' / (stage + '-hosted'),
+                         jd / 'out' / stage, jd / 'in' / ('checks-' + stage + '.json'),
+                         jd / 'check-pins' / (stage + '.json')):
+                if os.path.lexists(path):
+                    raise ValueError('existing check evidence')
+            alias = jd / 'in' / 'checks.json'
+            prior = aliases.get(job['id'])
+            if prior is None:
+                if os.path.lexists(alias):
+                    raise ValueError('unexpected check alias')
+            else:
+                st = os.lstat(alias)
+                if (not stat.S_ISREG(st.st_mode) or st.st_nlink != 1
+                        or st.st_uid != os.geteuid() or st.st_gid != os.getegid()
+                        or st.st_mode & 0o027 or not st.st_mode & 0o040
+                        or (st.st_dev, st.st_ino) != prior[:2]
+                        or read_regular_bytes(alias, 2_000_000) != prior[2]):
+                    raise ValueError('prior check alias changed')
+        except (OSError, ValueError) as exc:
+            raise Blocked('blocked_environment', 'hosted check evidence needs reconciliation') from exc
+
+    def launch_checks(self, job, project, stage, commit):
+        preflight(self, job, stage)
+        return type(self).launch_checks(self, job, project, stage, commit)
+
+    def checks_spec(self, job, project, stage):
+        preflight(self, job, stage)
+        result = Supervisor.checks_spec(self, job, project, stage)
+        alias = self.jdir(job['id']) / 'in' / 'checks.json'
+        os.chmod(alias, 0o640)
+        st = os.lstat(alias)
+        aliases[job['id']] = (st.st_dev, st.st_ino, read_regular_bytes(alias, 2_000_000))
+        return result
+
+    def job_mirror(self, job):
+        identity = self._identity(job)
+        mirror = private_git_lab._path(Path(self.root) / identity['job'] / 'mirror.git')
+        _hosted_mirror_preflight(mirror)
+        return LabSupervisor.job_mirror(self, job)
+    def import_mirror(self, job, project, res):
+        old = os.umask(0o027)
+        try:
+            return LabSupervisor.import_mirror(self, job, project, res)
+        finally:
+            os.umask(old)
+    def launch(self, job, project, phase, mode, mounts, env, **kwargs):
+        if mode == 'checks':
+            from proctor.common import read_regular_bytes
+            matches = [m for m in mounts if m[1] == '/job/in' and m[2] == 'ro']
+            if len(matches) != 1:
+                raise ValueError('hosted check input mount invalid')
+            source = private_git_lab._path(Path(matches[0][0]) / 'checks.json')
+            st = os.lstat(source)
+            if (not stat.S_ISREG(st.st_mode) or st.st_nlink != 1
+                    or st.st_uid != os.geteuid() or st.st_gid != os.getegid()):
+                raise ValueError('unsafe hosted check source')
+            data = read_regular_bytes(source, 2_000_000)
+            destination = source.parent.parent / (source.parent.name + '-hosted')
+            old = os.umask(0o027)
+            try:
+                destination.mkdir(mode=0o750)
+                fd = os.open(destination / 'checks.json', os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o640)
+                with os.fdopen(fd, 'wb') as out:
+                    out.write(data)
+            finally:
+                os.umask(old)
+            mounts = [(str(destination), target, access) if (src, target, access) == matches[0]
+                      else (src, target, access) for src, target, access in mounts]
+        return type(self).launch(self, job, project, phase, mode, mounts, env, **kwargs)
+    gate.mkdir = MethodType(mkdir, gate)
+    gate.launch_checks = MethodType(launch_checks, gate)
+    gate.checks_spec = MethodType(checks_spec, gate)
+    gate.job_mirror = MethodType(job_mirror, gate)
+    gate.import_mirror = MethodType(import_mirror, gate)
+    gate.launch = MethodType(launch, gate)
+
+
 def _bind_reviewed_project_image(gate, image):
     """Select only the reviewed project image on this hosted supervisor."""
     from types import MethodType
@@ -321,6 +502,7 @@ def _bind_reviewed_blocking(gate, image):
             mounts, env, network, image, tmpfs_work=tmpfs_work)
         args[1:1] = ['--rm', '--pull=never']
         args += ['bash', '/opt/proctor/run.sh', mode]
+        _hosted_check_mounts(args, mode)
         result = supervisor.docker(*args, timeout=timeout)
         return result.returncode, (result.stdout + result.stderr)[-2000:]
 
@@ -355,15 +537,24 @@ def _bind_reviewed_detached(gate, image):
         except ValueError as exc:
             raise _HostedLaunchInvariant(str(exc)) from exc
 
+    def check_mounts(args, mode):
+        try:
+            _hosted_check_mounts(args, mode)
+        except (OSError, ValueError, KeyError, TypeError, IndexError) as exc:
+            raise _HostedLaunchInvariant('hosted detached mounts unavailable or unsafe') from exc
+
     def prepare(job, project, args):
         check_pin()
-        if job['image'] != image or args[-4] != image or args[0] != 'create':
+        if len(args) < 4 or job['image'] != image or args[-4] != image or args[0] != 'create':
             raise _HostedLaunchInvariant('hosted detached runner image changed')
         args.insert(1, '--pull=never')
+        mode = args[-1]
+        check_mounts(args, mode)
         expected = tuple(args)
         policy = supervisor._policy_digest(project, gate.settings)
         def verify(current, actual):
             check_pin()
+            check_mounts(actual, mode)
             if (current is None or current['image'] != image or job['image'] != image
                     or tuple(actual) != expected or actual.count('--pull=never') != 1
                     or supervisor._policy_digest(project, gate.settings) != policy):
@@ -402,6 +593,7 @@ def _retain_hosted_pair(gate, *, reviewed_image_id=None):
     for method in (root_rm, step_sync, launch_worker, drop_snapshot, cleanup_workspace):
         setattr(gate, method.__name__, MethodType(method, gate))
     if reviewed_image_id is not None:
+        _bind_hosted_storage(gate)
         _bind_reviewed_project_image(gate, reviewed_image_id)
         _bind_reviewed_blocking(gate, reviewed_image_id)
         _bind_reviewed_detached(gate, reviewed_image_id)
@@ -671,12 +863,13 @@ def _join_verified_pair(gate, context):
     identity = dict(gate.identities[ids[0]], job=jid)
     bundle = root / 'joined-base.bundle'
     source_git('bundle', 'create', str(bundle), 'refs/heads/main')
-    mirror = private_git_lab.import_bundle(gate.side_ledger, root/'private', str(bundle), identity)
+    mirror = _hosted_import_bundle(gate.side_ledger, root/'private', str(bundle), identity) if context.get('reviewed_image_id') is not None else private_git_lab.import_bundle(gate.side_ledger, root/'private', str(bundle), identity)
     command('/usr/bin/git', '--git-dir', str(mirror), 'fetch', '-q', '--no-tags', str(repo),
             'refs/proctor/lab/combined:refs/proctor/lab/combined')
     validator = _joined_validator_class()(gate.conn, gate.side_ledger, root/'private', {jid: identity}, common.load_project)
     validator.settings = gate.settings
     if context.get('reviewed_image_id') is not None:
+        _bind_hosted_storage(validator)
         _bind_reviewed_project_image(validator, context['reviewed_image_id'])
         _bind_reviewed_detached(validator, context['reviewed_image_id'])
     _require_source_base(source, base)
@@ -968,7 +1161,7 @@ def _require_fresh_interpreter():
         raise ValueError('requires non-root fresh interpreter')
 
 
-def run_docker_once(root, *, disposable_ack=None, reviewed_image_id=None, wait_seconds=30):
+def _run_docker_once(root, *, disposable_ack=None, reviewed_image_id=None, wait_seconds=30):
     """Execute the fixed disposable pair once; every fault is a terminal hold."""
     import math
     if type(disposable_ack) is not str or disposable_ack != 'I own this disposable Docker daemon':
@@ -1033,6 +1226,16 @@ def run_docker_once(root, *, disposable_ack=None, reviewed_image_id=None, wait_s
                 'sibling_commits': list(joined['parents']), 'joined_job': jid,
                 'joined_container': joined_checks[0][2][0], 'joined_commit': joined['commit'],
                 'verified': True, 'landing_allowed': False}
+
+
+def run_docker_once(root, *, disposable_ack=None, reviewed_image_id=None, wait_seconds=30):
+    """Single-threaded hosted fixture: group-readable creation under its private root."""
+    old = os.umask(0o027)
+    try:
+        return _run_docker_once(root, disposable_ack=disposable_ack,
+                                reviewed_image_id=reviewed_image_id, wait_seconds=wait_seconds)
+    finally:
+        os.umask(old)
 
 
 def main():
