@@ -1,3 +1,4 @@
+#!/usr/bin/env python3
 """Trusted non-root disposable fixture intake, separate from the ordinary CLI.
 
 This is not a sandbox, production dispatcher, or authorization. The caller owns
@@ -682,3 +683,150 @@ def advance_sibling_checks(gate, context, *, phase, disposable_ack=None):
         gate._hosted_transition = 'joined-collect'
         return joined
     gate._hosted_transition = 'collect'
+
+
+def _driver_snapshot(gate, jobs, stage, daemon):
+    """Pin each original phase attempt and its full daemon claim."""
+    from proctor import db, supervisor
+    if supervisor.docker_daemon_id() != daemon:
+        raise RuntimeError('daemon identity changed; held')
+    state, step, kind = {'baseline': ('preparing', 'baseline', 'baseline'),
+                         'worker-r0': ('implementing', 'worker', 'initial'),
+                         'validate-r0': ('validating', 'validate', 'validate-r0')}[stage]
+    result = []
+    for jid in jobs:
+        row = db.job(gate.conn, jid)
+        if (row is None or (row['state'], row['step'], row['round']) != (state, step, 0)
+                or row['cancel_requested'] or row['harness'] != 'mock' or dict(row).get('kill_reason')):
+            raise RuntimeError('phase job changed; held')
+        attempts = gate.conn.execute('SELECT id,job_id,status,container,kind FROM attempts WHERE job_id=? AND kind=?',
+                                     (jid, kind)).fetchall()
+        if len(attempts) != 1:
+            raise RuntimeError('original phase attempt unavailable; held')
+        attempt = attempts[0]
+        claims = gate.conn.execute('SELECT container_id,retiring,daemon_id FROM detached_launches WHERE attempt_id=?',
+                                   (attempt['id'],)).fetchall()
+        if (attempt['id'] != row['current_attempt'] or attempt['status'] != 'running'
+                or attempt['container'] != row['phase_container'] or len(claims) != 1
+                or claims[0][1:] != (0, daemon) or not isinstance(claims[0][0], str)
+                or not re.fullmatch(r'[0-9a-f]{64}', claims[0][0])):
+            raise RuntimeError('phase attempt or claim changed; held')
+        result.append((dict(row), tuple(attempt), tuple(claims[0])))
+    if len({item[2][0] for item in result}) != len(jobs):
+        raise RuntimeError('duplicate container identity; held')
+    return result
+
+
+def _driver_wait(gate, jobs, stage, daemon, claims, seconds):
+    """Wait only on pinned IDs, rejecting drift, failed exits and unknown state."""
+    import time
+    from proctor import supervisor
+    snapshots = _driver_snapshot(gate, jobs, stage, daemon)
+    def unchanged():
+        current = _driver_snapshot(gate, jobs, stage, daemon)
+        disk = [tuple(r) for r in gate.conn.execute('SELECT project,key,nonce,job,bytes FROM workflow_disk_claims ORDER BY job')]
+        if disk != claims or current != snapshots:
+            raise RuntimeError('phase or disk claims changed; held')
+    deadline = time.monotonic() + seconds
+    while True:
+        if time.monotonic() >= deadline:
+            raise RuntimeError('phase timeout; held')
+        unchanged()
+        finished = []
+        for row, attempt, claim in snapshots:
+            cid = claim[0]
+            observed = supervisor.docker('inspect', '--type', 'container', '--format',
+                '{{.Id}}\t{{.Name}}\t{{json .State}}\t{{json .Config.Labels}}', cid, timeout=5)
+            try:
+                actual, name, raw_state, raw_labels = observed.stdout.strip().split('\t')
+                state, labels = json.loads(raw_state), json.loads(raw_labels)
+                identity = (observed.returncode == 0 and actual == cid and name == '/' + attempt[3]
+                            and labels['proctor.job'] == row['id'] and labels['proctor.attempt'] == attempt[0]
+                            and labels['proctor.phase'] == stage)
+                running = (state['Status'] == 'running' and state['Running'] is True
+                           and all(state[k] is False for k in ('Paused', 'Restarting', 'Dead')))
+                success = (supervisor.exit_observed(state) and type(state['ExitCode']) is int
+                           and state['ExitCode'] == 0 and not state.get('OOMKilled', False))
+            except (ValueError, TypeError, KeyError, AttributeError):
+                raise RuntimeError('container observation invalid; held') from None
+            if not identity or not (running or success):
+                raise RuntimeError('container identity or exit invalid; held')
+            finished.append(success)
+        unchanged()
+        if time.monotonic() >= deadline:
+            raise RuntimeError('phase timeout; held')
+        if all(finished):
+            return snapshots
+        time.sleep(min(.05, max(0, deadline - time.monotonic())))
+
+
+def run_docker_once(root, *, disposable_ack=None, wait_seconds=30):
+    """Execute the fixed disposable pair once; every fault is a terminal hold."""
+    import math
+    if type(disposable_ack) is not str or disposable_ack != 'I own this disposable Docker daemon':
+        raise ValueError('explicit disposable Docker daemon acknowledgement required')
+    if os.geteuid() == 0:
+        raise ValueError('requires non-root fresh interpreter')
+    if type(wait_seconds) not in (int, float) or not math.isfinite(wait_seconds) or not 0 < wait_seconds <= 60:
+        raise ValueError('invalid phase timeout')
+    context = prepare(root)
+    first_broker(context, disposable_ack=disposable_ack)
+    from proctor import supervisor
+    from jobfill_pair_lab import tick_jobfill_pair_docker
+    with baseline_reopen(context, disposable_ack=disposable_ack) as gate:
+        jobs = tuple(context['jobs'])
+        if len(jobs) != 2 or len(set(jobs)) != 2 or tuple(gate.pair) != jobs:
+            raise RuntimeError('workflow pair identity changed; held')
+        daemon = supervisor.docker_daemon_id()
+        if not daemon:
+            raise RuntimeError('daemon unavailable; held')
+        claims = [tuple(r) for r in gate.conn.execute('SELECT project,key,nonce,job,bytes FROM workflow_disk_claims ORDER BY job')]
+        if len(claims) != 2 or [r[3] for r in claims] != sorted(jobs):
+            raise RuntimeError('workflow claims unavailable; held')
+        baseline = _driver_wait(gate, jobs, 'baseline', daemon, claims, wait_seconds)
+        barrier = tick_jobfill_pair_docker(gate, wait_seconds=wait_seconds)
+        workers = _driver_wait(gate, jobs, 'worker-r0', daemon, claims, wait_seconds)
+        if (barrier.get('both_alive') is not True or barrier.get('no_results_before_release') is not True
+                or [r.get('job_id') for r in barrier.get('ready', [])] != list(jobs)
+                or [r.get('attempt') for r in barrier['ready']] != [s[1][0] for s in workers]
+                or barrier.get('worker_containers') != [s[2][0] for s in workers]):
+            raise RuntimeError('barrier original pair changed; held')
+        advance_sibling_checks(gate, context, phase='launch', disposable_ack=disposable_ack)
+        checks = _driver_wait(gate, jobs, 'validate-r0', daemon, claims, wait_seconds)
+        joined = advance_sibling_checks(gate, context, phase='collect', disposable_ack=disposable_ack)
+        jid = joined['validation_job']
+        joined_checks = _driver_wait(gate, (jid,), 'validate-r0', daemon, claims, wait_seconds)
+        all_ids = [s[2][0] for group in (baseline, workers, checks, joined_checks) for s in group]
+        if len(set(all_ids)) != 7 or gate._hosted_join_container != (daemon, joined_checks[0][2][0]):
+            raise RuntimeError('phase container identity collision; held')
+        result = advance_sibling_checks(gate, context, phase='joined-collect', disposable_ack=disposable_ack)
+        current_daemon = supervisor.docker_daemon_id()
+        current_claims = [tuple(r) for r in gate.conn.execute(
+            'SELECT project,key,nonce,job,bytes FROM workflow_disk_claims ORDER BY job')]
+        if result != joined or current_daemon != daemon or current_claims != claims:
+            raise RuntimeError('joined verification drift; held')
+        return {'jobs': list(jobs), 'baseline_containers': [s[2][0] for s in baseline],
+                'worker_containers': [s[2][0] for s in workers],
+                'worker_attempts': [s[1][0] for s in workers],
+                'sibling_check_containers': [s[2][0] for s in checks],
+                'sibling_commits': list(joined['parents']), 'joined_job': jid,
+                'joined_container': joined_checks[0][2][0], 'joined_commit': joined['commit'],
+                'verified': True, 'landing_allowed': False}
+
+
+def main():
+    parser = argparse.ArgumentParser(description='One-shot trusted disposable Docker fixture; no recovery')
+    parser.add_argument('root', type=Path, help='empty canonical private directory')
+    parser.add_argument('--disposable-ack', required=True)
+    args = parser.parse_args()
+    try:
+        result = run_docker_once(args.root, disposable_ack=args.disposable_ack)
+    except Exception:
+        print('Fixture held; preserve evidence and do not retry or clean up.', file=sys.stderr)
+        return 1
+    print(json.dumps(result, sort_keys=True))
+    return 0
+
+
+if __name__ == '__main__':
+    raise SystemExit(main())

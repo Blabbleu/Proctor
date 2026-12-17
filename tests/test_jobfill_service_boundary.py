@@ -29,6 +29,196 @@ def enough_real_disk():
 
 
 class ServiceBoundaryTests(unittest.TestCase):
+    def test_fast_driver_ack_precedes_prepare(self):
+        self.invoke('''
+import sys
+from unittest import mock
+sys.path.insert(0,sys.argv[1])
+import hosted_jobfill_pair as hosted
+run = getattr(hosted, 'run_docker_once', None)
+assert callable(run), 'one-shot driver missing'
+with mock.patch.object(hosted, 'prepare', side_effect=AssertionError('effect before ack')):
+    try:
+        run('/not-used', disposable_ack='wrong')
+    except ValueError:
+        pass
+    else:
+        raise AssertionError('missing acknowledgement accepted')
+''')
+
+    def test_fast_driver_rejects_barrier_container_drift(self):
+        self.invoke('''
+import contextlib, sys
+from types import SimpleNamespace
+from unittest import mock
+sys.path.insert(0,sys.argv[1])
+import hosted_jobfill_pair as hosted
+import jobfill_pair_lab as lab
+from proctor import supervisor
+jobs=['one','two']; ctx={'jobs':jobs}; ack='I own this disposable Docker daemon'
+class Conn:
+    def execute(self,*args): return [('example','k1','n1','one',6),('example','k2','n2','two',6)]
+gate=SimpleNamespace(pair=jobs, conn=Conn())
+def snapshots(ids, stage):
+    return [({'id':j},(j+'-attempt',),((str(i+1) if stage=='baseline' else str(i+3))*64,)) for i,j in enumerate(ids)]
+base=snapshots(jobs,'baseline'); workers=snapshots(jobs,'worker')
+barrier={'both_alive':True,'no_results_before_release':True,
+         'ready':[{'job_id':j,'attempt':j+'-attempt'} for j in jobs],
+         'worker_containers':['a'*64,'b'*64]}
+with mock.patch.object(hosted,'prepare',return_value=ctx), \\
+     mock.patch.object(hosted,'first_broker'), \\
+     mock.patch.object(hosted,'baseline_reopen',return_value=contextlib.nullcontext(gate)), \\
+     mock.patch.object(supervisor,'docker_daemon_id',return_value='daemon'), \\
+     mock.patch.object(hosted,'_driver_wait',side_effect=[base,workers]), \\
+     mock.patch.object(lab,'tick_jobfill_pair_docker',return_value=barrier), \\
+     mock.patch.object(hosted,'advance_sibling_checks') as advance:
+    try:
+        hosted.run_docker_once('/ignored',disposable_ack=ack)
+    except RuntimeError:
+        pass
+    else:
+        raise AssertionError('changed barrier IDs accepted')
+    advance.assert_not_called()
+''')
+
+    def test_fast_driver_wait_pins_identity_and_holds_on_faults(self):
+        self.invoke('''
+import json, sqlite3, subprocess, sys
+from types import SimpleNamespace
+from unittest import mock
+sys.path.insert(0,sys.argv[1])
+import hosted_jobfill_pair as hosted
+from proctor import supervisor
+conn=sqlite3.connect(':memory:'); conn.row_factory=sqlite3.Row
+conn.executescript("""
+CREATE TABLE jobs(id TEXT,state TEXT,step TEXT,round INTEGER,cancel_requested INTEGER,harness TEXT,kill_reason TEXT,current_attempt TEXT,phase_container TEXT);
+CREATE TABLE attempts(id TEXT,job_id TEXT,status TEXT,container TEXT,kind TEXT);
+CREATE TABLE detached_launches(attempt_id TEXT,container_id TEXT,retiring INTEGER,daemon_id TEXT);
+CREATE TABLE workflow_disk_claims(project TEXT,key TEXT,nonce TEXT,job TEXT,bytes INTEGER);
+""")
+ids=('one','two'); claims=[('example','k1','n1','one',6),('example','k2','n2','two',6)]
+for i,j in enumerate(ids):
+    aid=j+'-a'; name=j+'-baseline'; cid=str(i+1)*64
+    conn.execute('INSERT INTO jobs VALUES (?,?,?,?,?,?,?,?,?)',(j,'preparing','baseline',0,0,'mock',None,aid,name))
+    conn.execute('INSERT INTO attempts VALUES (?,?,?,?,?)',(aid,j,'running',name,'baseline'))
+    conn.execute('INSERT INTO detached_launches VALUES (?,?,?,?)',(aid,cid,0,'daemon'))
+    conn.execute('INSERT INTO workflow_disk_claims VALUES (?,?,?,?,?)',claims[i])
+gate=SimpleNamespace(conn=conn); mode='success'; seen=[]
+def docker(*args,**kw):
+    assert args[0]=='inspect'; cid=args[-1]; seen.append(cid)
+    assert len(cid)==64
+    i=int(cid[0])-1; j=ids[i]; aid=j+'-a'
+    if mode=='claim': conn.execute("UPDATE detached_launches SET retiring=1 WHERE attempt_id=?",(aid,))
+    state={'Status':'exited','Running':False,'Paused':False,'Restarting':False,'Dead':False,'Pid':0,'ExitCode':0}
+    if mode=='error': state['ExitCode']=2
+    if mode=='running': state.update(Status='running',Running=True,Pid=123)
+    labels={'proctor.job':j,'proctor.attempt':aid,'proctor.phase':'baseline'}
+    if mode=='labels': labels['proctor.job']='other'
+    return subprocess.CompletedProcess(args,0,'\\t'.join((cid,'/'+j+'-baseline',json.dumps(state),json.dumps(labels))),'')
+with mock.patch.object(supervisor,'docker_daemon_id',return_value='daemon'), mock.patch.object(supervisor,'docker',side_effect=docker):
+    result=hosted._driver_wait(gate,ids,'baseline','daemon',claims,.2)
+    assert [x[2][0] for x in result]==['1'*64,'2'*64] and seen==['1'*64,'2'*64]
+    for fault in ('error','labels','running','claim'):
+        mode=fault; seen.clear()
+        try: hosted._driver_wait(gate,ids,'baseline','daemon',claims,.03)
+        except RuntimeError: pass
+        else: raise AssertionError('fault accepted: '+fault)
+        if fault=='claim': conn.execute('UPDATE detached_launches SET retiring=0')
+with mock.patch.object(supervisor,'docker_daemon_id',return_value='different'), mock.patch.object(supervisor,'docker',side_effect=AssertionError('inspect after daemon drift')):
+    try: hosted._driver_wait(gate,ids,'baseline','daemon',claims,.1)
+    except RuntimeError: pass
+    else: raise AssertionError('daemon drift accepted')
+conn.execute('UPDATE workflow_disk_claims SET bytes=5 WHERE job=?',('one',))
+with mock.patch.object(supervisor,'docker_daemon_id',return_value='daemon'), mock.patch.object(supervisor,'docker',side_effect=AssertionError('inspect after disk drift')):
+    try: hosted._driver_wait(gate,ids,'baseline','daemon',claims,.1)
+    except RuntimeError: pass
+    else: raise AssertionError('disk drift accepted')
+conn.execute('UPDATE workflow_disk_claims SET bytes=6 WHERE job=?',('one',))
+mode='success'; calls=[]
+def drift_daemon():
+    calls.append(1)
+    if len(calls)==3:
+        conn.execute('UPDATE workflow_disk_claims SET bytes=5 WHERE job=?',('one',))
+    return 'daemon'
+with mock.patch.object(supervisor,'docker_daemon_id',side_effect=drift_daemon), mock.patch.object(supervisor,'docker',side_effect=docker):
+    try: hosted._driver_wait(gate,ids,'baseline','daemon',claims,.2)
+    except RuntimeError: pass
+    else: raise AssertionError('daemon-call disk drift accepted in wait')
+assert len(calls)==3
+''')
+
+    def test_fast_driver_success_sequence_and_verified_summary(self):
+        self.invoke('''
+import contextlib, sys
+from types import SimpleNamespace
+from unittest import mock
+sys.path.insert(0,sys.argv[1])
+import hosted_jobfill_pair as hosted
+import jobfill_pair_lab as lab
+from proctor import supervisor
+ack='I own this disposable Docker daemon'; jobs=['one','two']; events=[]
+ctx={'jobs':jobs}; joined={'validation_job':'join','commit':'a'*40,'parents':['b'*40,'c'*40], 'landing_allowed':False}
+class Conn:
+    def execute(self,*args): return [('example','k1','n1','one',6),('example','k2','n2','two',6)]
+gate=SimpleNamespace(pair=jobs,conn=Conn(),_hosted_join_container=('daemon','7'*64))
+def pin(jid,cid): return ({'id':jid},(jid+'-a',),(cid*64,))
+pairs=[[pin('one','1'),pin('two','2')],[pin('one','3'),pin('two','4')],
+       [pin('one','5'),pin('two','6')],[pin('join','7')]]
+def wait(g, ids, stage, daemon, claims, seconds):
+    events.append('wait-'+stage+'-'+str(len(ids)))
+    return pairs.pop(0)
+def prepare(root): events.append('prepare'); return ctx
+def broker(c,**kw): assert c is ctx; events.append('broker')
+def reopen(c,**kw): assert c is ctx; events.append('reopen'); return contextlib.nullcontext(gate)
+def barrier(g,**kw):
+    events.append('barrier')
+    return {'both_alive':True,'no_results_before_release':True,'worker_containers':['3'*64,'4'*64],
+            'ready':[{'job_id':j,'attempt':j+'-a'} for j in jobs]}
+def advance(g,c,*,phase,**kw): events.append(phase); return joined if phase!='launch' else None
+with mock.patch.object(hosted,'prepare',side_effect=prepare), mock.patch.object(hosted,'first_broker',side_effect=broker), \\
+     mock.patch.object(hosted,'baseline_reopen',side_effect=reopen), mock.patch.object(supervisor,'docker_daemon_id',return_value='daemon'), \\
+     mock.patch.object(hosted,'_driver_wait',side_effect=wait), mock.patch.object(lab,'tick_jobfill_pair_docker',side_effect=barrier), \\
+     mock.patch.object(hosted,'advance_sibling_checks',side_effect=advance):
+    result=hosted.run_docker_once('/private',disposable_ack=ack)
+assert events==['prepare','broker','reopen','wait-baseline-2','barrier','wait-worker-r0-2','launch',
+                'wait-validate-r0-2','collect','wait-validate-r0-1','joined-collect'],events
+assert result['verified'] is True and result['jobs']==jobs and result['joined_commit']=='a'*40
+assert result['worker_containers']==['3'*64,'4'*64] and result['joined_container']=='7'*64
+assert '/private' not in repr(result) and result['landing_allowed'] is False
+# A final claim mutation during joined verification must suppress the summary.
+pairs[:]=[[pin('one','1'),pin('two','2')],[pin('one','3'),pin('two','4')],
+          [pin('one','5'),pin('two','6')],[pin('join','7')]]
+class DriftConn:
+    drift=False
+    def execute(self,*args):
+        return [('example','k1','changed' if self.drift else 'n1','one',6),('example','k2','n2','two',6)]
+gate.conn=DriftConn()
+def drift_advance(g,c,*,phase,**kw):
+    if phase=='joined-collect': g.conn.drift=True
+    return joined if phase!='launch' else None
+with mock.patch.object(hosted,'prepare',side_effect=prepare), mock.patch.object(hosted,'first_broker',side_effect=broker), \\
+     mock.patch.object(hosted,'baseline_reopen',side_effect=reopen), mock.patch.object(supervisor,'docker_daemon_id',return_value='daemon'), \\
+     mock.patch.object(hosted,'_driver_wait',side_effect=wait), mock.patch.object(lab,'tick_jobfill_pair_docker',side_effect=barrier), \\
+     mock.patch.object(hosted,'advance_sibling_checks',side_effect=drift_advance):
+    try: hosted.run_docker_once('/private',disposable_ack=ack)
+    except RuntimeError: pass
+    else: raise AssertionError('final claim drift accepted')
+pairs[:]=[[pin('one','1'),pin('two','2')],[pin('one','3'),pin('two','4')],
+          [pin('one','5'),pin('two','6')],[pin('join','7')]]
+gate.conn.drift=False; events.clear()
+def final_daemon():
+    if events and events[-1]=='joined-collect': gate.conn.drift=True
+    return 'daemon'
+with mock.patch.object(hosted,'prepare',side_effect=prepare), mock.patch.object(hosted,'first_broker',side_effect=broker), \\
+     mock.patch.object(hosted,'baseline_reopen',side_effect=reopen), mock.patch.object(supervisor,'docker_daemon_id',side_effect=final_daemon), \\
+     mock.patch.object(hosted,'_driver_wait',side_effect=wait), mock.patch.object(lab,'tick_jobfill_pair_docker',side_effect=barrier), \\
+     mock.patch.object(hosted,'advance_sibling_checks',side_effect=advance):
+    try: hosted.run_docker_once('/private',disposable_ack=ack)
+    except RuntimeError: pass
+    else: raise AssertionError('daemon-call final claim drift accepted')
+assert gate.conn.drift
+''')
+
     def invoke(self, script, timeout=90):
         proc = subprocess.run([sys.executable, '-B', '-c', script, str(ROOT / 'examples')],
                               text=True, capture_output=True, timeout=timeout, env=os.environ.copy())
@@ -638,6 +828,81 @@ with tempfile.TemporaryDirectory() as d:
                 mirrors.append(mirror)
             assert mirrors[0] != mirrors[1] and mirrors[0].stat().st_ino != mirrors[1].stat().st_ino
 ''')
+
+    @unittest.skipUnless(enough_real_disk(), 'requires 25 GiB real available disk under TMPDIR')
+    def test_integrated_one_shot_driver_scripted_transport(self):
+        self.invoke('''
+import contextlib, json, os, subprocess, sys
+from pathlib import Path
+from unittest import mock
+sys.path.insert(0,sys.argv[1])
+sys.path.insert(0,str(Path(sys.argv[1]).parent/'tests'))
+from test_jobfill_service_boundary import preserved_failure_fixture
+import hosted_jobfill_pair as hosted
+import jobfill_pair_lab as lab
+from jobfill_lab_transport import LocalTransport
+class Scripted(LocalTransport):
+    def __call__(self,*args,**kwargs):
+        if args[0]=='ps':
+            assert not self.created
+            return subprocess.CompletedProcess(args,0,'','')
+        if args[0]=='info': return subprocess.CompletedProcess(args,0,'offline-daemon','')
+        result=super().__call__(*args,**kwargs)
+        if args[0]=='inspect' and '.Mounts' in args[-2]:
+            spec=self.created[args[-1]]; mounts=[]
+            for i,arg in enumerate(spec[:-1]):
+                if arg=='-v':
+                    src,dest,mode=spec[i+1].split(':')
+                    mounts.append({'Type':'bind','Source':src,'Destination':dest,'RW':mode=='rw'})
+            result.stdout+='\\t'+json.dumps(mounts)
+        return result
+real_prepare=hosted.prepare
+real_verify=hosted._verify_joined_reopened
+captured={}; verified=[]
+with preserved_failure_fixture() as directory:
+    root=Path(directory)
+    with contextlib.ExitStack() as stack:
+        def prepare(path):
+            context=real_prepare(path)
+            from proctor import db,supervisor
+            conn=hosted._connect(root)
+            roles={jid:db.meta(db.job(conn,jid))['role'] for jid in context['jobs']}; conn.close()
+            adapter=Scripted(root,roles,lab.OUTPUTS)
+            captured.update(context=context,adapter=adapter,roles=roles)
+            stack.callback(adapter.close)
+            stack.enter_context(mock.patch.object(supervisor,'docker',side_effect=adapter))
+            return context
+        def verify(*args):
+            result=real_verify(*args); verified.append(result); return result
+        stack.enter_context(mock.patch.object(hosted,'prepare',side_effect=prepare))
+        stack.enter_context(mock.patch.object(hosted,'_verify_joined_reopened',side_effect=verify))
+        result=hosted.run_docker_once(root,disposable_ack='I own this disposable Docker daemon',wait_seconds=30)
+        ctx=captured['context']; adapter=captured['adapter']; roles=captured['roles']
+        assert verified==[True] and result['verified'] is True
+        assert result['jobs']==ctx['jobs'] and result['landing_allowed'] is False
+        assert len(adapter.starts)==7 and len(set(adapter.starts))==7
+        assert result['baseline_containers']==adapter.starts[:2]
+        assert result['worker_containers']==adapter.starts[2:4]
+        assert result['sibling_check_containers']==adapter.starts[4:6]
+        assert result['joined_container']==adapter.starts[6]
+        conn=hosted._connect(root)
+        try:
+            for jid,commit in zip(ctx['jobs'],result['sibling_commits']):
+                checks=[tuple(r) for r in conn.execute("SELECT name,commit_sha,exit_code,status,required FROM checks WHERE job_id=? AND stage='validate-r0'",(jid,))]
+                assert checks==[('registered',commit,0,'pass',1)]
+                changed=lab.command('git','--git-dir',str(root/'private'/jid/'mirror.git'),'diff','--name-only',ctx['base'],commit).decode().splitlines()
+                assert changed==[roles[jid]+'.py']
+            checks=[tuple(r) for r in conn.execute("SELECT name,commit_sha,exit_code,status,required FROM checks WHERE job_id=? AND stage='validate-r0'",(result['joined_job'],))]
+            assert checks==[('registered',result['joined_commit'],0,'pass',1)]
+        finally: conn.close()
+        gitdir=str(root/'join.git')
+        assert lab.command('git','--git-dir',gitdir,'show','-s','--format=%P',result['joined_commit']).decode().split()==result['sibling_commits']
+        for name in ('title','company'):
+            assert lab.command('git','--git-dir',gitdir,'show',result['joined_commit']+':'+name+'.py').decode()==lab.OUTPUTS[name]
+        assert lab.command('git','-C',str(root/'source'),'rev-parse','refs/heads/main').decode().strip()==ctx['base']
+        assert not lab.command('git','-C',str(root/'source'),'status','--porcelain')
+        assert str(root) not in json.dumps(result)
+''',timeout=180)
 
     @unittest.skipUnless(enough_real_disk(), 'requires 25 GiB real available disk')
     def test_reopened_pair_reaches_existing_docker_barrier(self):

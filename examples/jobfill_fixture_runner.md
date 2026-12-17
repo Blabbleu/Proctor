@@ -75,12 +75,41 @@ phase='launch', disposable_ack='I own this disposable Docker daemon')` checks
 both bound exit claims and runs one tick to freeze candidates and launch their
 checks. After both validation containers exit successfully, call it again with
 `phase='collect'`; one tick collects the checks and verifies sibling join
-evidence. Each transition is one-shot, checks daemon identity, and holds on
-failed preflight or incomplete progress; it does not wait for children, retry,
-recover, join or publish a receipt. Both calls require the same gate and context
-within `baseline_reopen`. They assume exclusive trusted access, not an adversarial
-concurrent writer or a daemon-authentication mechanism. The caller is responsible
-for bounded observation and process/container cleanup.
+evidence, makes the private join and launches its separate validation. After
+that check exits successfully, `phase='joined-collect'` collects it and verifies
+its result against freshly reopened ledgers. Each transition is one-shot,
+checks daemon identity, and holds on failed preflight or incomplete progress;
+it does not wait for children or retry, recover, land, or publish a receipt.
+All calls require the same gate and context within `baseline_reopen`.
+They assume exclusive trusted access, not an adversarial concurrent writer or
+a daemon-authentication mechanism. The caller is responsible for bounded
+observation and later disposition of the disposable environment.
+
+### One-shot executable and callable
+
+`hosted_jobfill_pair.py ABSOLUTE_EMPTY_PRIVATE_ROOT --disposable-ack 'I own this disposable Docker daemon'`
+or `run_docker_once(root, disposable_ack=...)` composes these boundaries in a
+fresh non-root interpreter. The acknowledgement is checked before `prepare` or
+any other fixture side effect. The root must be canonical, empty, caller-owned,
+and mode `0700`; it remains in place. The driver does not create or configure
+a daemon, grant access to the synthetic runner UID, authenticate the daemon, or
+make the private paths accessible to that UID. A real launch is not qualified by
+the offline tests. The caller must exclusively control a disposable daemon, its
+ledger, and all paths and independently arrange image trust and mount access.
+
+It pins each original attempt and full container ID, waits on those IDs, checks
+claim and daemon drift, and runs the existing barrier and three one-shot
+transitions. Each wait defaults to 30 seconds, bounded at 60 seconds; the Python
+callable can set `wait_seconds`, not the CLI. These are observation deadlines,
+not hard limits on an in-progress Docker call, supervisor tick, or join. Any
+fault, timeout or interruption is a terminal hold: preserve all evidence and do
+not retry, repair, remove containers, or clean up through this driver. It cannot
+atomically undo an earlier launch or a partial barrier release. On successful
+reconstructed verification only, it returns job and container IDs, sibling
+commits, joined SHA and a `landing_allowed: false` marker; it returns no private
+paths and grants no publication authority. CLI failures emit only a generic hold
+message. The scripted transport test executes the actual callable with local
+processes, not Docker, and is not evidence of daemon or UID isolation.
 
 `prepare` pins a synthetic runner UID distinct from the service UID and
 `harness.claude_binary = "/bin/false"` before admission, and keeps runner job

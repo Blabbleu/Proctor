@@ -420,8 +420,9 @@ def tick_jobfill_pair_docker(gate, *, wait_seconds=15):
             time.sleep(min(.02, max(0, deadline - time.monotonic())))
     with PairProof.locked(proof):
         require(gate._same_run(record, proof) and gate._verified_rows(proof, requests), 'pair proof changed')
-        return release_jobfill_pair_docker(conn, gate, docker, ids, roles, workers, attempts, markers,
-                                           controls, launched_ns, observed, before_publication=check_state)
+        released = release_jobfill_pair_docker(conn, gate, docker, ids, roles, workers, attempts, markers,
+                                               controls, launched_ns, observed, before_publication=check_state)
+        return dict(released, worker_containers=list(workers))
 
 
 def run(root, fail_joined=False, *, fault=False, jobfill=False, _test_available_bytes=None):
