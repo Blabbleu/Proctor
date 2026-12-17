@@ -37,13 +37,78 @@ sys.path.insert(0,sys.argv[1])
 import hosted_jobfill_pair as hosted
 run = getattr(hosted, 'run_docker_once', None)
 assert callable(run), 'one-shot driver missing'
-with mock.patch.object(hosted, 'prepare', side_effect=AssertionError('effect before ack')):
+with mock.patch.object(hosted.grp, 'getgrnam', side_effect=AssertionError('lookup before ack')), \\
+     mock.patch.object(hosted, 'prepare', side_effect=AssertionError('effect before ack')):
     try:
         run('/not-used', disposable_ack='wrong')
     except ValueError:
         pass
     else:
         raise AssertionError('missing acknowledgement accepted')
+''')
+
+    def test_fast_driver_identity_preflight_before_admission(self):
+        self.invoke('''
+import grp, os, pwd, sys
+from types import SimpleNamespace
+from unittest import mock
+sys.path.insert(0, sys.argv[1])
+import hosted_jobfill_pair as hosted
+ack='I own this disposable Docker daemon'
+uid=424241 if os.geteuid()!=424241 else 424242
+gid=os.getegid()
+for case in ('missing_group','group_error','wrong_name','wrong_gid','invalid_gid','occupied_uid','lookup_error','positive'):
+    group=SimpleNamespace(gr_name='proctor', gr_gid=gid)
+    if case=='wrong_name': group.gr_name='other'
+    if case=='wrong_gid': group.gr_gid=gid+1
+    if case=='invalid_gid': group.gr_gid=True
+    group_result=KeyError('missing') if case=='missing_group' else OSError('lookup failed') if case=='group_error' else group
+    user_result=(SimpleNamespace(pw_uid=uid) if case=='occupied_uid' else
+                 OSError('lookup failed') if case=='lookup_error' else KeyError('free'))
+    with mock.patch.object(grp,'getgrnam',side_effect=group_result if isinstance(group_result,Exception) else None,
+                           return_value=group_result), \\
+         mock.patch.object(pwd,'getpwuid',side_effect=user_result if isinstance(user_result,Exception) else None,
+                           return_value=user_result), \\
+         mock.patch.object(hosted,'prepare',side_effect=RuntimeError('reached prepare')) as prepare, \\
+         mock.patch.object(hosted,'first_broker',side_effect=AssertionError('broker called')):
+        try:
+            hosted.run_docker_once('/not-used',disposable_ack=ack)
+        except (ValueError, RuntimeError) as exc:
+            if case=='positive': assert str(exc)=='reached prepare', repr(exc)
+            else: assert str(exc)!='reached prepare', case
+        else: raise AssertionError('no hold: '+case)
+        assert prepare.called == (case=='positive'), case
+        if case=='positive':
+            assert prepare.call_args.kwargs['runner_uid']==uid
+''')
+
+    def test_fast_driver_invalid_runner_ids_hold_before_admission(self):
+        self.invoke('''
+import os, sys
+from unittest import mock
+sys.path.insert(0, sys.argv[1])
+import hosted_jobfill_pair as hosted
+for uid in (None, True, 0, -1, 2**32-1, '424241', os.geteuid()):
+    with mock.patch.object(hosted, '_fixture_runner_uid', return_value=uid) as select, \\
+         mock.patch.object(hosted, 'prepare', side_effect=AssertionError('admitted')):
+        try: hosted.run_docker_once('/not-used', disposable_ack='I own this disposable Docker daemon')
+        except ValueError: pass
+        else: raise AssertionError('invalid UID accepted: '+repr(uid))
+        select.assert_called_once_with()
+''')
+
+    def test_fast_scripted_service_group_in_real_launch_arguments(self):
+        self.invoke('''
+import grp, os
+from types import SimpleNamespace
+from unittest import mock
+from proctor import supervisor
+uid=424241 if os.geteuid()!=424241 else 424242
+runner={'tmp_size':'32m','memory':'64m','cpus':1,'pids':16}
+with mock.patch.object(grp, 'getgrnam', return_value=SimpleNamespace(gr_name='proctor', gr_gid=os.getegid())) as lookup:
+    args=supervisor.run_args({'runner':{'uid':uid}}, {'runner':runner}, 'fixture', {}, [], {}, 'none', 'fixture', tmpfs_work=True)
+assert args[args.index('--user')+1]==str(uid)+':'+str(os.getegid())
+assert lookup.call_count==2
 ''')
 
     def test_fast_driver_rejects_barrier_container_drift(self):
@@ -167,7 +232,7 @@ pairs=[[pin('one','1'),pin('two','2')],[pin('one','3'),pin('two','4')],
 def wait(g, ids, stage, daemon, claims, seconds):
     events.append('wait-'+stage+'-'+str(len(ids)))
     return pairs.pop(0)
-def prepare(root): events.append('prepare'); return ctx
+def prepare(root, *, runner_uid): events.append('prepare'); return ctx
 def broker(c,**kw): assert c is ctx; events.append('broker')
 def reopen(c,**kw): assert c is ctx; events.append('reopen'); return contextlib.nullcontext(gate)
 def barrier(g,**kw):
@@ -220,6 +285,31 @@ assert gate.conn.drift
 ''')
 
     def invoke(self, script, timeout=90):
+        # Only scripted launch scenarios model a service account database.
+        # Keep the actual identity checks and supervisor.proctor_gid in the path.
+        if self._testMethodName in {
+            'test_fast_driver_rejects_barrier_container_drift',
+            'test_fast_driver_success_sequence_and_verified_summary',
+            'test_reopen_consumes_transfers_and_launches_two_baselines',
+            'test_integrated_one_shot_driver_scripted_transport',
+            'test_reopened_pair_reaches_existing_docker_barrier',
+            'test_second_transfer_payload_drift_holds_before_either_launch',
+            'test_changed_second_bundle_holds_before_either_launch',
+        }:
+            script = '''
+import grp, os, pwd
+from types import SimpleNamespace
+from unittest import mock
+_real_getpwuid = pwd.getpwuid
+def _fixture_getpwuid(uid):
+    if uid == (424241 if os.geteuid() != 424241 else 424242):
+        raise KeyError(uid)
+    return _real_getpwuid(uid)
+mock.patch.object(grp, 'getgrnam', side_effect=lambda name:
+    SimpleNamespace(gr_name='proctor', gr_gid=os.getegid()) if name == 'proctor'
+    else (_ for _ in ()).throw(KeyError(name))).start()
+mock.patch.object(pwd, 'getpwuid', side_effect=_fixture_getpwuid).start()
+''' + script
         proc = subprocess.run([sys.executable, '-B', '-c', script, str(ROOT / 'examples')],
                               text=True, capture_output=True, timeout=timeout, env=os.environ.copy())
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
@@ -726,6 +816,9 @@ with tempfile.TemporaryDirectory() as d:
     conn=sqlite3.connect(Path(d)/'state/db/proctor.db')
     assert conn.execute('SELECT count(*) FROM jobs').fetchone()[0] == 0
     assert not conn.execute("SELECT 1 FROM sqlite_master WHERE name='mock_pair_handoff'").fetchone()
+    import os
+    uid=424241 if os.geteuid()!=424241 else 424242
+    assert ('uid = '+str(uid)) in (Path(d)/'etc/settings.toml').read_text()
     conn.close()
 ''')
 
@@ -815,6 +908,8 @@ with tempfile.TemporaryDirectory() as d:
             rows=[db.job(gate.conn,jid) for jid in ctx['jobs']]
             assert all(r['step']=='baseline' and r['base_commit']==ctx['base'] for r in rows), [(r['step'],r['reason']) for r in rows]
             assert len(adapter.starts)==2 and len(set(adapter.starts))==2
+            assert all(FakeDocker.opts(item['args'], '--user') == [str(settings['runner']['uid'])+':'+str(os.getegid())]
+                       for item in adapter.items.values())
             assert len({r['current_attempt'] for r in rows})==2
             assert gate.conn.execute('SELECT count(*) FROM running_pair_consumed').fetchone()[0]==2
             assert gate.side_ledger.execute('SELECT count(*) FROM private_git_stores').fetchone()[0]==2
@@ -862,8 +957,8 @@ captured={}; verified=[]
 with preserved_failure_fixture() as directory:
     root=Path(directory)
     with contextlib.ExitStack() as stack:
-        def prepare(path):
-            context=real_prepare(path)
+        def prepare(path, *, runner_uid):
+            context=real_prepare(path, runner_uid=runner_uid)
             from proctor import db,supervisor
             conn=hosted._connect(root)
             roles={jid:db.meta(db.job(conn,jid))['role'] for jid in context['jobs']}; conn.close()
@@ -881,6 +976,8 @@ with preserved_failure_fixture() as directory:
         assert verified==[True] and result['verified'] is True
         assert result['jobs']==ctx['jobs'] and result['landing_allowed'] is False
         assert len(adapter.starts)==7 and len(set(adapter.starts))==7
+        uid=424241 if os.geteuid()!=424241 else 424242
+        assert all(spec[spec.index('--user')+1] == str(uid)+':'+str(os.getegid()) for spec in adapter.created.values())
         assert result['baseline_containers']==adapter.starts[:2]
         assert result['worker_containers']==adapter.starts[2:4]
         assert result['sibling_check_containers']==adapter.starts[4:6]
@@ -956,6 +1053,8 @@ with preserved_failure_fixture() as d:
                 candidates=[row['candidate_commit'] for row in rows]
                 assert all(candidates) and len(set(candidates))==2
                 assert len(adapter.starts)==6
+                uid=424241 if os.geteuid()!=424241 else 424242
+                assert all(spec[spec.index('--user')+1] == str(uid)+':'+str(os.getegid()) for spec in adapter.created.values())
                 for cid in adapter.starts[4:6]:
                     assert adapter.children[cid].wait(timeout=20)==0
                 joined = hosted.advance_sibling_checks(gate, ctx, phase='collect', disposable_ack='I own this disposable Docker daemon')

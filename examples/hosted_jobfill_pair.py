@@ -8,6 +8,8 @@ fresh interpreter; never point it at an installed or live environment.
 import argparse
 import contextlib
 import hashlib
+import grp
+import pwd
 import io
 import json
 import os
@@ -30,13 +32,43 @@ def _connect(root):
     return conn
 
 
-def prepare(root):
+def _fixture_runner_uid():
+    """Select the same fixed synthetic UID for preflight and settings."""
+    return 424241 if os.geteuid() != 424241 else 424242
+
+
+def _docker_identity_preflight(runner_uid):
+    """Hold before admission unless the disposable service identity is usable."""
+    if type(runner_uid) is not int or not 0 < runner_uid < 2**32 - 1 or runner_uid == os.geteuid():
+        raise ValueError('invalid fixture runner UID')
+    try:
+        group = grp.getgrnam('proctor')
+        gid = group.gr_gid
+        if (group.gr_name != 'proctor' or type(gid) is not int or not 0 < gid < 2**32 - 1
+                or gid != os.getegid()):
+            raise ValueError('invalid proctor service group or effective GID')
+    except (KeyError, OSError, AttributeError, OverflowError) as exc:
+        raise ValueError('proctor service group unavailable') from exc
+    try:
+        pwd.getpwuid(runner_uid)
+    except KeyError:
+        return
+    except (OSError, OverflowError) as exc:
+        raise ValueError('runner UID lookup unavailable') from exc
+    raise ValueError('fixture runner UID already allocated')
+
+
+def prepare(root, *, runner_uid=None):
     """Create the fixed source, admit two jobs and stage their mock handoff.
 
     root must be a new, empty, private directory. This function changes the
     process environment and must run before importing any proctor modules.
     """
     root = Path(root)
+    if runner_uid is None:
+        runner_uid = _fixture_runner_uid()
+    if type(runner_uid) is not int or not 0 < runner_uid < 2**32 - 1 or runner_uid == os.geteuid():
+        raise ValueError('invalid fixture runner UID')
     if os.geteuid() == 0 or any(k == 'proctor' or k.startswith('proctor.') for k in sys.modules):
         raise ValueError('requires non-root fresh interpreter')
     if (not root.is_absolute() or root.resolve(strict=True) != root or not root.is_dir()
@@ -59,7 +91,6 @@ def prepare(root):
 
     shutil.copytree(ROOT/'config', root/'etc', dirs_exist_ok=True)
     with (root/'etc/settings.toml').open('a') as f:
-        runner_uid = 424241 if os.geteuid() != 424241 else 424242
         f.write(f'\n[runner]\nuid = {runner_uid}\nmin_free_disk_gb = 10\n'
                 '\n[harness]\nclaude_binary = "/bin/false"\n'
                 '\n[workflow_disk_capacity]\nenabled = true\nisolated_lab = true\n'
@@ -769,7 +800,9 @@ def run_docker_once(root, *, disposable_ack=None, wait_seconds=30):
         raise ValueError('requires non-root fresh interpreter')
     if type(wait_seconds) not in (int, float) or not math.isfinite(wait_seconds) or not 0 < wait_seconds <= 60:
         raise ValueError('invalid phase timeout')
-    context = prepare(root)
+    runner_uid = _fixture_runner_uid()
+    _docker_identity_preflight(runner_uid)
+    context = prepare(root, runner_uid=runner_uid)
     first_broker(context, disposable_ack=disposable_ack)
     from proctor import supervisor
     from jobfill_pair_lab import tick_jobfill_pair_docker

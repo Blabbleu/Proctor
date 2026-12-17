@@ -89,8 +89,16 @@ observation and later disposition of the disposable environment.
 
 `hosted_jobfill_pair.py ABSOLUTE_EMPTY_PRIVATE_ROOT --disposable-ack 'I own this disposable Docker daemon'`
 or `run_docker_once(root, disposable_ack=...)` composes these boundaries in a
-fresh non-root interpreter. The acknowledgement is checked before `prepare` or
-any other fixture side effect. The root must be canonical, empty, caller-owned,
+fresh non-root interpreter. The acknowledgement is checked before identity
+lookups or any fixture side effect. Before `prepare` and admission, the driver
+requires the OS account database to resolve the `proctor` group to a valid,
+nonzero GID equal to the controller's effective GID. It selects the fixed
+synthetic runner UID once (424241, or 424242 if the controller UID is 424241),
+requires a valid nonzero UID distinct from the controller, and holds if an OS
+account already owns that UID or the lookup fails. The selected UID is passed to
+`prepare` for the fixture settings. These checks do not create accounts or
+change group membership. Ordinary non-Docker `prepare` does not require the
+`proctor` group or an unallocated UID. The root must be canonical, empty, caller-owned,
 and mode `0700`; it remains in place. The driver does not create or configure
 a daemon, grant access to the synthetic runner UID, authenticate the daemon, or
 make the private paths accessible to that UID. A real launch is not qualified by
