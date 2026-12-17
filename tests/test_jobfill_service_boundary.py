@@ -29,6 +29,178 @@ def enough_real_disk():
 
 
 class ServiceBoundaryTests(unittest.TestCase):
+    def test_fast_reviewed_runner_image_preflight(self):
+        self.invoke('''
+import subprocess, sys
+from unittest import mock
+sys.path.insert(0,sys.argv[1])
+import hosted_jobfill_pair as hosted
+image='sha256:'+'a'*64
+for invalid in (None, '', 'runner:latest', 'a'*64, 'sha256:'+'a'*63,
+                'sha256:'+'A'*64, image+'\\n', True):
+    inspect=mock.Mock(side_effect=AssertionError('invalid identity reached daemon'))
+    try: hosted._reviewed_image_preflight(invalid, inspect)
+    except ValueError: pass
+    else: raise AssertionError('invalid image accepted: '+repr(invalid))
+    inspect.assert_not_called()
+for result in (subprocess.CompletedProcess([],1,'','not found'),
+               subprocess.CompletedProcess([],0,'sha256:'+'b'*64+'\\n',''),
+               subprocess.CompletedProcess([],0,image+'\\n'+image+'\\n',''),
+               subprocess.CompletedProcess([],0,'','')):
+    inspect=mock.Mock(return_value=result)
+    try: hosted._reviewed_image_preflight(image, inspect)
+    except ValueError: pass
+    else: raise AssertionError('unverified image accepted: '+repr(result.stdout))
+    inspect.assert_called_once_with('image','inspect','--format','{{.Id}}',image,timeout=5)
+for error in (OSError('daemon unavailable'), subprocess.TimeoutExpired('inspect', 5)):
+    inspect=mock.Mock(side_effect=error)
+    try: hosted._reviewed_image_preflight(image, inspect)
+    except ValueError: pass
+    else: raise AssertionError('inspection error accepted: '+repr(error))
+    inspect.assert_called_once_with('image','inspect','--format','{{.Id}}',image,timeout=5)
+inspect=mock.Mock(return_value=subprocess.CompletedProcess([],0,image+'\\n',''))
+assert hosted._reviewed_image_preflight(image, inspect)==image
+inspect.assert_called_once_with('image','inspect','--format','{{.Id}}',image,timeout=5)
+''')
+
+    def test_fast_hosted_pair_finish_retains_workspace_without_cleanup(self):
+        self.invoke('''
+import sqlite3, sys, tempfile
+from pathlib import Path
+from unittest import mock
+sys.path.insert(0,sys.argv[1])
+import hosted_jobfill_pair as hosted
+from proctor import db, supervisor
+from proctor.running_pair import RunningPairSupervisor
+with tempfile.TemporaryDirectory() as d:
+    root=Path(d); state=root/'state'; state.mkdir()
+    conn=sqlite3.connect(root/'main.sqlite',isolation_level=None); conn.row_factory=sqlite3.Row; db.init(conn)
+    jid='j-test'
+    conn.execute("INSERT INTO jobs(id,project,title,goal,acceptance,harness,state,created_at,notify) VALUES (?,'p','t','g','[]','mock','publishing',1,0)",(jid,))
+    jd=state/'jobs'/jid
+    for name in ('work','home'):
+        (jd/name).mkdir(parents=True); (jd/name/'evidence').write_text(name)
+    gate=hosted._retain_hosted_pair(RunningPairSupervisor.__new__(RunningPairSupervisor))
+    gate.conn=conn; gate.pair=(jid,'j-other'); gate.settings={'harness':{'claude_binary':'/bin/false'}}
+    calls=[]
+    def transport(*args,**kwargs):
+        calls.append(args)
+        raise RuntimeError('scripted transport forbids cleanup')
+    with mock.patch.object(supervisor,'STATE',state), mock.patch.object(supervisor,'docker',side_effect=transport), mock.patch.object(gate,'base_tag',return_value='a'*64):
+        gate.guard(db.job(conn,jid),lambda job: gate.finish(job['id'],'ready_for_review','fixture'))
+    events=[tuple(r) for r in conn.execute('SELECT kind,msg FROM events WHERE job_id=?',(jid,))]
+    assert not [e for e in events if e[0]=='error'], (events,calls)
+    assert calls==[], calls
+    assert db.job(conn,jid)['state']=='ready_for_review'
+    assert all((jd/name/'evidence').read_text()==name for name in ('work','home'))
+    conn.close()
+''')
+
+    def test_fast_hosted_pair_rejects_unexpected_snapshot_without_removal(self):
+        self.invoke('''
+import sqlite3, sys, tempfile
+from pathlib import Path
+from unittest import mock
+sys.path.insert(0,sys.argv[1])
+import hosted_jobfill_pair as hosted
+from proctor import supervisor
+from proctor.running_pair import RunningPairSupervisor
+with tempfile.TemporaryDirectory() as d:
+    state=Path(d); snap=state/'jobs/j-test/data-snapshot'; snap.mkdir(parents=True)
+    (snap/'evidence').write_text('keep')
+    gate=hosted._retain_hosted_pair(RunningPairSupervisor.__new__(RunningPairSupervisor)); gate.pair=('j-test','j-other')
+    with mock.patch.object(supervisor,'STATE',state), mock.patch.object(supervisor,'docker',side_effect=AssertionError('cleanup transport')):
+        try: gate.drop_snapshot('j-test')
+        except supervisor.Blocked: pass
+        else: raise AssertionError('unexpected snapshot accepted or removed')
+    assert (snap/'evidence').read_text()=='keep'
+''')
+
+    def test_fast_hosted_pair_rejects_preexisting_workspace_before_launch(self):
+        self.invoke('''
+import sys, tempfile
+from pathlib import Path
+from unittest import mock
+sys.path.insert(0,sys.argv[1])
+import hosted_jobfill_pair as hosted
+from proctor import supervisor
+from proctor.running_pair import RunningPairSupervisor
+with tempfile.TemporaryDirectory() as d:
+    state=Path(d); jd=state/'jobs/j-test'; jd.mkdir(parents=True)
+    gate=hosted._retain_hosted_pair(RunningPairSupervisor.__new__(RunningPairSupervisor)); gate.pair=('j-test','j-other')
+    job={'id':'j-test'}
+    with mock.patch.object(supervisor,'STATE',state), mock.patch.object(RunningPairSupervisor,'step_sync',side_effect=AssertionError('sync entered')), mock.patch.object(RunningPairSupervisor,'launch_worker',side_effect=AssertionError('worker entered')):
+        for name in ('work','home'):
+            path=jd/name; path.symlink_to('missing')
+            try: gate.step_sync(job,{})
+            except supervisor.Blocked: pass
+            else: raise AssertionError('preexisting '+name+' accepted')
+            assert path.is_symlink()
+            path.unlink()
+        path=jd/'home'; path.mkdir(); (path/'keep').write_text('evidence')
+        try: gate.launch_worker(job,{},'prompt',False)
+        except supervisor.Blocked: pass
+        else: raise AssertionError('preexisting home accepted')
+        assert (path/'keep').read_text()=='evidence'
+    (path/'keep').unlink(); path.rmdir()
+    with mock.patch.object(supervisor,'STATE',state), mock.patch.object(RunningPairSupervisor,'step_sync',return_value='sync') as sync, mock.patch.object(RunningPairSupervisor,'launch_worker',return_value='worker') as worker:
+        assert gate.step_sync(job,{})=='sync'
+        assert gate.launch_worker(job,{},'prompt',False)=='worker'
+        sync.assert_called_once(); worker.assert_called_once()
+''')
+
+    def test_fast_hosted_pair_forbids_direct_privileged_removal(self):
+        self.invoke('''
+import sys, tempfile
+from pathlib import Path
+from unittest import mock
+sys.path.insert(0,sys.argv[1])
+import hosted_jobfill_pair as hosted
+from proctor import supervisor
+from proctor.running_pair import RunningPairSupervisor
+with tempfile.TemporaryDirectory() as d:
+    path=Path(d)/'work'; path.mkdir(); (path/'keep').write_text('evidence')
+    gate=hosted._retain_hosted_pair(RunningPairSupervisor.__new__(RunningPairSupervisor))
+    with mock.patch.object(supervisor,'docker',side_effect=AssertionError('transport reached')), mock.patch.object(gate,'ensure_base',side_effect=AssertionError('image reached')):
+        try: gate.root_rm(path)
+        except supervisor.Blocked: pass
+        else: raise AssertionError('direct cleanup accepted')
+    assert (path/'keep').read_text()=='evidence'
+''')
+
+    def test_fast_hosted_pair_cancel_and_reopen_keep_work_and_home(self):
+        self.invoke('''
+import sqlite3, sys, tempfile
+from pathlib import Path
+from unittest import mock
+sys.path.insert(0,sys.argv[1])
+import hosted_jobfill_pair as hosted
+from proctor import db, supervisor
+from proctor.running_pair import RunningPairSupervisor
+with tempfile.TemporaryDirectory() as d:
+    root=Path(d); state=root/'state'; jd=state/'jobs/j-test'
+    for name in ('work/.git','home'):
+        (jd/name).mkdir(parents=True); (jd/name/'keep').write_text('evidence')
+    def connect():
+        c=sqlite3.connect(root/'main.sqlite',isolation_level=None); c.row_factory=sqlite3.Row; return c
+    conn=connect(); db.init(conn)
+    conn.execute("INSERT INTO jobs(id,project,title,goal,acceptance,harness,state,created_at,notify,cancel_requested) VALUES ('j-test','p','t','g','[]','mock','implementing',1,0,1)")
+    def gate_for(c):
+        gate=hosted._retain_hosted_pair(RunningPairSupervisor.__new__(RunningPairSupervisor)); gate.conn=c; gate.pair=('j-test','j-other'); return gate
+    gate=gate_for(conn)
+    with mock.patch.object(supervisor,'STATE',state), mock.patch.object(supervisor,'docker',side_effect=AssertionError('cleanup transport')), mock.patch.object(gate,'export',return_value=None) as export:
+        gate.handle_cancel(db.job(conn,'j-test'))
+        export.assert_called_once()
+        assert db.job(conn,'j-test')['state']=='cancelled'
+        conn.close(); conn=connect(); reopened=gate_for(conn)
+        reopened.finish('j-test','ready_for_review','must remain cancelled')
+        assert db.job(conn,'j-test')['state']=='cancelled'
+        assert all((jd/name/'keep').read_text()=='evidence' for name in ('work/.git','home'))
+        errors=conn.execute("SELECT kind,msg FROM events WHERE kind IN ('error','cleanup')").fetchall()
+        assert not errors, [tuple(r) for r in errors]
+    conn.close()
+''')
+
     def test_fast_driver_ack_precedes_prepare(self):
         self.invoke('''
 import sys
@@ -946,6 +1118,10 @@ import jobfill_pair_lab as lab
 from jobfill_lab_transport import LocalTransport
 fail_joined = FAIL_JOINED
 class Scripted(LocalTransport):
+    def __init__(self, *args):
+        super().__init__(*args)
+        self.calls=[]
+
     def runner(self, mounts, env, name, role=None):
         runner, procenv, work = super().runner(mounts, env, name, role)
         if fail_joined and name in self.created:
@@ -957,6 +1133,7 @@ class Scripted(LocalTransport):
         return runner, procenv, work
 
     def __call__(self,*args,**kwargs):
+        self.calls.append(args)
         if args[0]=='ps':
             assert not self.created
             return subprocess.CompletedProcess(args,0,'','')
@@ -972,6 +1149,7 @@ class Scripted(LocalTransport):
         return result
 real_prepare=hosted.prepare
 real_verify=hosted._verify_joined_reopened
+real_join=hosted._join_verified_pair
 captured={}; verified=[]
 with preserved_failure_fixture() as directory:
     root=Path(directory)
@@ -989,8 +1167,20 @@ with preserved_failure_fixture() as directory:
             return context
         def verify(*args):
             result=real_verify(*args); verified.append(result); return result
+        def join(gate, context):
+            from proctor import db
+            snapshot={}
+            for jid in context['jobs']:
+                jd=root/'state/jobs'/jid
+                assert (jd/'work/.git').is_dir() and (jd/'home').is_dir()
+                mirror=gate.job_mirror(db.job(gate.conn,jid))
+                snapshot[jid]=(lab.command('git','--git-dir',str(mirror),'show-ref'),
+                               lab.command('git','-C',str(jd/'work'),'rev-parse','HEAD'))
+            captured['pre_join']=snapshot
+            return real_join(gate,context)
         stack.enter_context(mock.patch.object(hosted,'prepare',side_effect=prepare))
         stack.enter_context(mock.patch.object(hosted,'_verify_joined_reopened',side_effect=verify))
+        stack.enter_context(mock.patch.object(hosted,'_join_verified_pair',side_effect=join))
         result=None
         try:
             result=hosted.run_docker_once(root,disposable_ack='I own this disposable Docker daemon',wait_seconds=30)
@@ -1004,10 +1194,22 @@ with preserved_failure_fixture() as directory:
             assert not fail_joined, 'failed joined check returned a summary: '+repr(result)
         ctx=captured['context']; adapter=captured['adapter']; roles=captured['roles']
         assert len(adapter.starts)==7 and len(set(adapter.starts))==7
+        runs=[a for a in adapter.calls if a[0]=='run']
+        assert sorted(a[-1] for a in runs)==['clone','clone','export','export'], runs
+        assert not any(a[0]=='run' and ('rm' in a or 'rm -rf' in ' '.join(a)) for a in adapter.calls)
         uid=424241 if os.geteuid()!=424241 else 424242
         assert all(spec[spec.index('--user')+1] == str(uid)+':'+str(os.getegid()) for spec in adapter.created.values())
         conn=hosted._connect(root)
         try:
+            errors=[tuple(r) for r in conn.execute("SELECT job_id,kind,msg FROM events WHERE kind IN ('error','cleanup') ORDER BY id")]
+            assert not errors, errors
+            for sibling in ctx['jobs']:
+                jd=root/'state/jobs'/sibling
+                assert (jd/'work/.git').is_dir() and (jd/'home').is_dir(), sibling
+                mirror=root/'private'/sibling/'mirror.git'
+                actual=(lab.command('git','--git-dir',str(mirror),'show-ref'),
+                        lab.command('git','-C',str(jd/'work'),'rev-parse','HEAD'))
+                assert actual==captured['pre_join'][sibling], (sibling,actual,captured['pre_join'][sibling])
             if fail_joined:
                 assert result is None and verified==[]
                 side=sqlite3.connect(root/'side.sqlite')

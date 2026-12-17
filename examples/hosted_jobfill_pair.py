@@ -32,6 +32,19 @@ def _connect(root):
     return conn
 
 
+def _reviewed_image_preflight(image_id, inspect):
+    """Verify an externally reviewed full local image ID without build or pull."""
+    if type(image_id) is not str or re.fullmatch(r'sha256:[0-9a-f]{64}', image_id) is None:
+        raise ValueError('full reviewed runner image ID required')
+    try:
+        result = inspect('image', 'inspect', '--format', '{{.Id}}', image_id, timeout=5)
+        if result.returncode != 0 or result.stdout not in (image_id, image_id + '\n'):
+            raise ValueError('reviewed runner image unavailable or mismatched')
+    except (OSError, subprocess.SubprocessError, AttributeError, TypeError) as exc:
+        raise ValueError('reviewed runner image inspection failed') from exc
+    return image_id
+
+
 def _fixture_runner_uid():
     """Select the same fixed synthetic UID for preflight and settings."""
     return 424241 if os.geteuid() != 424241 else 424242
@@ -252,6 +265,37 @@ def first_broker(context, *, disposable_ack=None):
         side.close()
 
 
+def _retain_hosted_pair(gate):
+    """Install fixture-only retention on the exact barrier-compatible gate."""
+    from types import MethodType
+    from proctor.running_pair import RunningPairSupervisor
+    from proctor.supervisor import Blocked
+    if type(gate) is not RunningPairSupervisor:
+        raise ValueError('exact hosted pair supervisor required')
+    def root_rm(self, p):
+        raise Blocked('blocked_environment', 'hosted pair deletion forbidden')
+    def step_sync(self, job, project):
+        jd = self.jdir(job['id'])
+        if any(os.path.lexists(jd / name) for name in ('work', 'home')):
+            raise Blocked('blocked_environment', 'preexisting hosted pair workspace')
+        return RunningPairSupervisor.step_sync(self, job, project)
+    def launch_worker(self, job, project, prompt, resume):
+        if os.path.lexists(self.jdir(job['id']) / 'home'):
+            raise Blocked('blocked_environment', 'preexisting hosted pair home')
+        return RunningPairSupervisor.launch_worker(self, job, project, prompt, resume)
+    def drop_snapshot(self, job_id):
+        if os.path.lexists(self.jdir(job_id) / 'data-snapshot'):
+            raise Blocked('blocked_environment', 'unexpected hosted pair snapshot')
+    def cleanup_workspace(self, job_id):
+        if job_id not in self.pair:
+            raise Blocked('blocked_environment', 'hosted pair cleanup forbidden')
+        self.drop_snapshot(job_id)
+        # Keep both trees for inspection, including after a verified join.
+    for method in (root_rm, step_sync, launch_worker, drop_snapshot, cleanup_workspace):
+        setattr(gate, method.__name__, MethodType(method, gate))
+    return gate
+
+
 @contextlib.contextmanager
 def baseline_reopen(context, *, disposable_ack=None):
     """Reopen the consumed pair, preflight both transfers and launch baselines.
@@ -275,10 +319,10 @@ def baseline_reopen(context, *, disposable_ack=None):
     side = sqlite3.connect(root/'side.sqlite', isolation_level=None)
     try:
         proof = PairProof(context['definition'], context['project'], base, ids)
-        gate = RunningPairSupervisor(conn, side, root/'private', identities, common.load_project,
+        gate = _retain_hosted_pair(RunningPairSupervisor(conn, side, root/'private', identities, common.load_project,
                                      ids, proof, mock_skill_worker=True,
                                      handoff_digest=context['handoff'], jobfill_release_dirs=controls,
-                                     empty_initial_inventory=True)
+                                     empty_initial_inventory=True))
         if not gate.startup_reconcile():
             raise RuntimeError('daemon inventory unavailable; pair held')
         gate.settings = common.load_settings()

@@ -87,6 +87,33 @@ observation and later disposition of the disposable environment.
 
 ### One-shot executable and callable
 
+The reviewed-image preflight helper is an **unactivated, partial boundary**: it
+accepts only an externally supplied full lowercase `sha256:` image ID and asks
+an injected inspect function for that exact local ID, holding on unavailable,
+malformed or mismatched results without building or pulling. It does **not**
+bind the one-shot driver or any supervisor to that ID. The existing driver can
+still use mutable image tags or build images; do not treat this helper as image
+trust or as qualification to run the Docker fixture. Binding every launch,
+including the joined checker and reopened supervisors, remains outstanding.
+To complete that work, verify the supplied ID before admission; persist and
+revalidate the same ID across both sibling and joined jobs, their launch intents
+and reopened verification. The supervisor currently obtains images through
+`ensure_project_image`/`ensure_base`, then uses the job's `image` in blocking
+clone/export and detached baseline, worker and validation launches. Test every
+one of those boundaries against tag drift, mismatched ledger images, missing
+images, daemon changes and build/pull attempts. The trusted ID must refer to the
+complete project runner, not merely its base, and trust in its contents remains
+an external prerequisite. No such binding is implemented here.
+
+The hosted pair gate retains each sibling's `work` and `home` through terminal
+review and never automatically releases them after join. It refuses pre-existing
+workspace/home on sync, pre-existing home at worker launch, an unexpected data
+snapshot, and privileged tree removal; a hold needs operator disposition. This
+retention policy is installed only on the one-shot hosted gate, not on ordinary
+supervisors or other lab entry points. Reopened join verification is read-only;
+retention is not a general cleanup or race-safety guarantee. The scripted tests
+exercise local processes, not Docker or production cleanup.
+
 `hosted_jobfill_pair.py ABSOLUTE_EMPTY_PRIVATE_ROOT --disposable-ack 'I own this disposable Docker daemon'`
 or `run_docker_once(root, disposable_ack=...)` composes these boundaries in a
 fresh non-root interpreter. The acknowledgement is checked before identity
