@@ -16,6 +16,22 @@ sudo /usr/bin/python3 examples/hosted_first_run.py \
 
 Add `--rehearse-start-crash` on the disposable host to test restart at the launch boundary. The first supervisor exits before starting its created baseline container. A second supervisor must retire that exact ID without starting it, retry the baseline once, and finish the mock job with independent checks on the exact candidate. The receipt format is unchanged.
 
+### Staged runtime startup (not an upgrade switch)
+
+For the same disposable-host lifecycle, an operator can opt in to a separately copied runtime package. Obtain the expected release digest from the **reviewed source checkout** using its stable CLI, compare it with the independently approved value, then pass that approved value explicitly:
+
+```sh
+/usr/bin/python3 -IB proctor/cli.py --json version
+sudo /usr/bin/python3 examples/hosted_first_run.py \
+  --i-understand-this-host-is-disposable \
+  --staged-release APPROVED_64_CHARACTER_LOWERCASE_SHA256 \
+  --receipt /absolute/path/to/a-new-receipt.json
+```
+
+The digest is Proctor's release identity for the flat `proctor/*.py` files, **not** a Git commit, signature, or hash of the runner, image files, or configuration. Review those inputs separately. The script compares that digest with the source and the copied package, checks the staged CLI and module paths in fresh interpreters, starts the actual supervisor and broker from the copied runtime, and submits through that runtime's stable CLI. Before the unchanged receipt can be written, it checks the ordinary job and candidate evidence and requires exactly one matching release event for every attempt; it rechecks the staged package and CLI. A mismatch fails the run. The runner and base-image inputs are copied into the disposable workspace as well.
+
+This is **staged startup**, not a `project_update` activation, forward switch, upgrade of an existing installation, or proof of service continuity. It does not combine with `--rehearse-start-crash`. The hosted lifecycle still requires the fresh disposable VM and has all the limitations and cleanup risks described here; the offline tests do not replace it.
+
 Choose a new file in an existing directory. The command creates temporary system accounts and a group, runs the real supervisor and broker request loop as processes, builds Docker images, and uses an ephemeral local registry, Git source and SQLite database. The supervisor has a private service-owned home; the broker uses a separate root-owned home. The test refuses existing Proctor users, groups, or Docker resources and requires symlink-resistant directory cleanup. It never installs systemd units or touches firewall rules. It removes its accounts, group, job containers and temporary files on ordinary exit. If container cleanup cannot be verified, it retains the workspace instead of recursively deleting it as root. Built images may remain, and interruption can leave resources behind. Destroy the VM afterward. The supervisor invokes its ordinary container and isolation logic, not a test bypass. This exercises the mock path only, not a security audit of production isolation.
 
 The intended path is CLI submission → supervisor tick → broker sync → runner image build and clone → independent baseline container → mock worker container → exported patch and frozen candidate → independent validation container → no-branch publication and `ready_for_review`. Before writing the receipt, the script checks the exact candidate SHA, baseline and candidate check records, three successful attempts, and the candidate's worker-produced change. It fails closed on a missing or mismatched record. The receipt contains only `schema`, `project`, `job_id`, `candidate_sha`, `check` and `passed`. Its SHA is a snapshot of an ephemeral repository, not a commit retained in this checkout. The script prints the JSON for a reproducible handoff; the workflow prints it in the job log and does not upload an artifact. Save it only after a successful run and verify it against the intended job. No GitHub credentials are persisted by checkout.
@@ -49,8 +65,9 @@ This runs the actual mock script and supervisor candidate-freezing methods in a 
 
 ```sh
 python3 -m unittest discover -s tests -p 'test*first_run.py' -v
+python3 -m unittest discover -s tests -p 'test_hosted_staged_runtime.py' -v
 ```
 
-The command above passed **8 tests** locally; it checks the ordinary-user fixture, configuration, cleanup and receipt gates. To run the full suite without touching live state, set `HOME`, `TMPDIR`, `PROCTOR_STATE` and `PROCTOR_ETC` to fresh disposable directories.
+These tests cover the ordinary-user fixture, configuration, cleanup and receipt gates, and staged-package/CLI identity using disposable fixtures. They do not execute the hosted lifecycle. Set `HOME`, `TMPDIR`, `PROCTOR_STATE` and `PROCTOR_ETC` to fresh disposable directories to avoid live state.
 
 Hosted Actions run **48244789666** passed on source revision `d059237a0ccdef7745f9abc1e5419231e9a54d7d` (PR test merge checkout). Its real supervisor job `j1209-4ffe2c` produced candidate `40217b7c643dbb8ce0e75731806cb36ebf3188d8` and the `sample` check passed on that candidate. This is disposable mock-only evidence, not validation of an installation, planner or model-backed job.

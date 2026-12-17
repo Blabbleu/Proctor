@@ -153,6 +153,12 @@ class HostedReceiptTest(unittest.TestCase):
                 conn.execute("INSERT INTO attempts(id,job_id,seq,round,kind,started_at,status,exit_code) VALUES(?,?,?,?,?,?,?,?)", (f'{jid}-a{seq}',jid,seq,0,kind,0,'ok',0))
             receipt = verified_receipt(conn, jid, repo / '.git')
             self.assertEqual(receipt, {'schema':1,'project':'proctor-sample','job_id':jid,'candidate_sha':candidate,'check':'sample','passed':True})
+            from proctor.release import record_attempt
+            for seq in range(1, 4):
+                record_attempt(conn, jid, f'{jid}-a{seq}', 'a' * 64, {}, {})
+            self.assertEqual(verified_receipt(conn, jid, repo / '.git', expected_release='a' * 64), receipt)
+            with self.assertRaisesRegex(ValueError, 'runtime'):
+                verified_receipt(conn, jid, repo / '.git', expected_release='b' * 64)
             # A crash rehearsal accepts exactly one retired baseline before the
             # ordinary successful pipeline, and still returns the public schema.
             conn.execute("UPDATE attempts SET seq=seq+1 WHERE job_id=?", (jid,))

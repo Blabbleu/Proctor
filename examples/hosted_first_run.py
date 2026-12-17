@@ -20,6 +20,62 @@ SAMPLE = b'def test_proctor_mock_regression():\n    assert sum(range(5)) == 10\n
 sys.path.insert(0, str(ROOT))
 
 
+def stage_runtime(source, workspace, expected):
+    """Copy the approved flat release and its runner inputs into a new slot."""
+    from proctor.release import release_id
+    source = Path(source).resolve()
+    if not re.fullmatch(r'[0-9a-f]{64}', expected) or release_id(source / 'proctor') != expected:
+        raise ValueError('source release mismatch')
+    slot = Path(workspace) / 'runtime'
+    slot.mkdir()
+    os.chmod(slot, 0o755)  # the disposable service user must traverse the slot
+    (slot / 'images').mkdir()
+    os.chmod(slot / 'images', 0o755)
+    for part in ('proctor', 'runner', 'images/base'):
+        shutil.copytree(source / part, slot / part, ignore=shutil.ignore_patterns('__pycache__', '*.pyc'))
+    if release_id(source / 'proctor') != expected or release_id(slot / 'proctor') != expected:
+        raise ValueError('staged release mismatch')
+    return slot
+
+
+def verify_runtime(slot, expected, env):
+    """Verify actual staged imports and stable CLI in fresh interpreters."""
+    from proctor.release import release_id
+    slot = Path(slot).resolve()
+    if release_id(slot / 'proctor') != expected:
+        raise ValueError('staged release mismatch')
+    code = '''import json, pathlib, sys
+sys.path.insert(0, sys.argv[1])
+from proctor import broker, cli, commands, release, supervisor
+print(json.dumps({"paths": [str(pathlib.Path(m.__file__).resolve()) for m in (broker, cli, commands, release, supervisor)], "release": supervisor.runtime_id()}))
+'''
+    probe = subprocess.run(['/usr/bin/python3', '-IB', '-c', code, str(slot)], cwd=slot, env=env,
+                           check=True, capture_output=True, text=True, timeout=30)
+    observed = json.loads(probe.stdout)
+    paths = [str(slot / 'proctor' / (name + '.py')) for name in ('broker', 'cli', 'commands', 'release', 'supervisor')]
+    if observed != {'paths': paths, 'release': expected}:
+        raise ValueError('runtime package paths or release mismatch')
+    version = subprocess.run(['/usr/bin/python3', '-IB', str(slot / 'proctor/cli.py'), '--json', 'version'],
+                             cwd=slot, env=env, check=True, capture_output=True, text=True, timeout=30)
+    if json.loads(version.stdout).get('release_sha256') != expected:
+        raise ValueError('CLI release mismatch')
+
+
+def verify_attempt_releases(conn, jid, expected):
+    """Require an unambiguous release event for every actual attempt."""
+    attempts = [row['id'] for row in conn.execute('SELECT id FROM attempts WHERE job_id=?', (jid,))]
+    rows = conn.execute("SELECT data FROM events WHERE job_id=? AND kind='runtime'", (jid,)).fetchall()
+    try:
+        events = [json.loads(row['data']) for row in rows]
+        identities = [event['attempt'] for event in events]
+        if (not attempts or len(events) != len(attempts) or len(set(identities)) != len(identities)
+                or set(identities) != set(attempts)
+                or any(event['release_sha256'] != expected for event in events)):
+            raise ValueError
+    except (ValueError, TypeError, KeyError):
+        raise ValueError('attempt runtime release evidence mismatch') from None
+
+
 class ProtectedTemporaryDirectory:
     """Keep root cleanup from traversing a workspace with possibly live containers."""
     def __init__(self, **kwargs):
@@ -108,7 +164,7 @@ push = false
 '''
 
 
-def verified_receipt(conn, jid, mirror, retired_attempt=None):
+def verified_receipt(conn, jid, mirror, retired_attempt=None, expected_release=None):
     job = conn.execute('SELECT * FROM jobs WHERE id=?', (jid,)).fetchone()
     if not job or job['project'] != 'proctor-sample' or job['harness'] != 'mock' or job['state'] != 'ready_for_review':
         raise ValueError('job did not reach ready_for_review as mock')
@@ -130,6 +186,8 @@ def verified_receipt(conn, jid, mirror, retired_attempt=None):
             raise ValueError('retired attempt mismatch')
     if [(r['kind'], r['status'], r['exit_code']) for r in attempts] != expected_attempts:
         raise ValueError('expected successful separate supervisor attempts')
+    if expected_release is not None:
+        verify_attempt_releases(conn, jid, expected_release)
     def git(*args):
         env = {'PATH': '/usr/bin:/bin', 'HOME': str(mirror.parent), 'GIT_CONFIG_NOSYSTEM': '1', 'GIT_TERMINAL_PROMPT': '0'}
         return subprocess.run(['git', '-c', 'safe.directory=*', '-c', 'core.hooksPath=/dev/null', '--git-dir', str(mirror), *args], env=env, check=True, capture_output=True, timeout=30).stdout
@@ -190,7 +248,7 @@ def verify_created_snapshot(conn, jid, cid, item):
     return attempt['id']
 
 
-def run_host(receipt_path, rehearse_start_crash=False):
+def run_host(receipt_path, rehearse_start_crash=False, staged_release=None):
     """Run the real supervisor and broker on a disposable registry, with optional fault injection."""
     def cmd(*args, **kwargs):
         return subprocess.run(args, check=True, text=True, timeout=60, **kwargs)
@@ -280,6 +338,11 @@ claude_binary = "/bin/false"
                 os.chown(p, uid, gid)
             env.update(PROCTOR_ETC=str(etc), PROCTOR_STATE=str(state), HOME=str(service_home))
             broker_env = dict(env, HOME=str(broker_home))
+            runtime = ROOT
+            if staged_release is not None:
+                runtime = stage_runtime(ROOT, root, staged_release)
+                verify_runtime(runtime, staged_release, env)
+                print(f'Staged startup (not an upgrade switch): release {staged_release}', flush=True)
             os.environ.update(PROCTOR_ETC=str(etc), PROCTOR_STATE=str(state))
             from proctor import db
             conn = db.connect(state / 'db' / 'proctor.db')
@@ -291,11 +354,12 @@ claude_binary = "/bin/false"
                 supervisor_args = ['/usr/bin/python3', '-m', 'proctor.supervisor']
                 if rehearse_start_crash:
                     supervisor_args = ['/usr/bin/python3', '-c', CONTROLLER, 'crash', '', '']
-                first = subprocess.Popen(['runuser', '-u', 'proctor', '--', *supervisor_args], cwd=ROOT, env=env, stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
+                first = subprocess.Popen(['runuser', '-u', 'proctor', '--', *supervisor_args], cwd=runtime, env=env, stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
                 processes.append(first)
                 broker_code = 'from proctor import db; from proctor.broker import broker_loop; broker_loop(db.connect)'
-                processes.append(subprocess.Popen(['/usr/bin/python3', '-c', broker_code], cwd=ROOT, env=broker_env, stdout=broker_log, stderr=subprocess.STDOUT, start_new_session=True))
-                submitted = cmd('runuser', '-u', 'proctor', '--', '/usr/bin/python3', '-m', 'proctor.cli', '--json', 'submit', 'proctor-sample', 'Add a mock regression test', '--accept', 'The sample regression passes', '--harness', 'mock', '--mock', 'good', '--quiet', cwd=ROOT, env=env, capture_output=True)
+                processes.append(subprocess.Popen(['/usr/bin/python3', '-c', broker_code], cwd=runtime, env=broker_env, stdout=broker_log, stderr=subprocess.STDOUT, start_new_session=True))
+                cli = [str(runtime / 'proctor' / 'cli.py')] if staged_release is not None else ['-m', 'proctor.cli']
+                submitted = cmd('runuser', '-u', 'proctor', '--', '/usr/bin/python3', *cli, '--json', 'submit', 'proctor-sample', 'Add a mock regression test', '--accept', 'The sample regression passes', '--harness', 'mock', '--mock', 'good', '--quiet', cwd=runtime, env=env, capture_output=True)
                 payload = json.loads(submitted.stdout)
                 if payload['state'] != 'queued':
                     raise RuntimeError(f'submit did not queue: {payload}')
@@ -338,7 +402,9 @@ claude_binary = "/bin/false"
                         raise RuntimeError('supervisor job timed out')
                     if job['state'] != 'ready_for_review':
                         raise RuntimeError(f"job {jid} ended {job['state']}: {job['reason']}")
-                    receipt = verified_receipt(conn, jid, state / 'repos' / 'proctor-sample.git', retired_attempt=retired_attempt)
+                    receipt = verified_receipt(conn, jid, state / 'repos' / 'proctor-sample.git', retired_attempt=retired_attempt, expected_release=staged_release)
+                    if staged_release is not None:
+                        verify_runtime(runtime, staged_release, env)
                     if retired_id is not None:
                         remaining = cmd('docker', 'ps', '-aq', '--no-trunc', '--filter', f'id={retired_id}', capture_output=True).stdout.split()
                         missing = subprocess.run(['docker', 'inspect', '--type', 'container', retired_id], capture_output=True, text=True, timeout=20)
@@ -390,14 +456,20 @@ def main():
     parser.add_argument('--receipt', required=True, type=Path)
     parser.add_argument('--i-understand-this-host-is-disposable', action='store_true')
     parser.add_argument('--rehearse-start-crash', action='store_true', help='crash before first detached start and verify recovery')
+    parser.add_argument('--staged-release', metavar='SHA256', help='start a private staged runtime pinned to this flat Python release digest')
     args = parser.parse_args()
     if not args.i_understand_this_host_is_disposable:
         parser.error('explicit disposable host acknowledgement required')
+    if args.staged_release is not None and (args.rehearse_start_crash or not re.fullmatch(r'[0-9a-f]{64}', args.staged_release)):
+        parser.error('staged release requires a lowercase SHA256 and cannot be combined with the crash rehearsal')
     if os.geteuid() != 0:
         parser.error('run with sudo on a fresh disposable Linux host')
     if args.receipt.exists() or args.receipt.is_symlink():
         parser.error('receipt destination already exists')
-    run_host(args.receipt.absolute(), rehearse_start_crash=args.rehearse_start_crash)
+    if args.staged_release is None:
+        run_host(args.receipt.absolute(), rehearse_start_crash=args.rehearse_start_crash)
+    else:
+        run_host(args.receipt.absolute(), staged_release=args.staged_release)
 
 
 if __name__ == '__main__':

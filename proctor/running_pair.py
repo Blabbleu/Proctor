@@ -7,8 +7,10 @@ this slice never infers that an external action is safe to repeat.
 import hashlib
 import json
 import logging
+import os
 import re
 import sqlite3
+import stat
 from pathlib import Path
 import time
 
@@ -21,7 +23,8 @@ log = logging.getLogger(__name__)
 
 class RunningPairSupervisor(PairedLabSupervisor):
     def __init__(self, conn, side_ledger, root, identities, project_loader,
-                 run_declaration, verify_pair, *, mock_skill_worker=False, handoff_digest=None):
+                 run_declaration, verify_pair, *, mock_skill_worker=False, handoff_digest=None,
+                 jobfill_release_dirs=None):
         if type(mock_skill_worker) is not bool:
             raise ValueError('mock worker flag must be boolean')
         if mock_skill_worker and (type(verify_pair) is not PairProof or
@@ -31,6 +34,49 @@ class RunningPairSupervisor(PairedLabSupervisor):
                          run_declaration, verify_pair)
         self.mock_skill_worker = mock_skill_worker
         self.handoff_digest = handoff_digest
+        if jobfill_release_dirs is not None and not mock_skill_worker:
+            raise ValueError('JobFill fixture requires the pinned mock skill wrapper')
+        self.jobfill_release_dirs = None if jobfill_release_dirs is None else dict(jobfill_release_dirs)
+        self._jobfill_initial = self._jobfill_inputs()
+
+    def _jobfill_inputs(self):
+        """Bind trusted lab inputs, not a general worker or command interface."""
+        if self.jobfill_release_dirs is None:
+            return None
+        if set(self.jobfill_release_dirs) != set(self.pair):
+            raise ValueError('one fixture release directory per job required')
+        if {n['role'] for n in self.verify_pair.roots} != {'title', 'company'}:
+            raise ValueError('fixture requires title and company roots')
+        dirs = {}
+        seen = set()
+        for jid in self.pair:
+            path = Path(self.jobfill_release_dirs[jid])
+            if (not path.is_absolute() or ':' in str(path) or '\n' in str(path)
+                    or path.resolve(strict=True) != path):
+                raise ValueError('fixture release path must be absolute and canonical')
+            info = path.stat()
+            if (not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid()
+                    or info.st_mode & 0o022 or (info.st_dev, info.st_ino) in seen):
+                raise ValueError('fixture release directory is not private and distinct')
+            if any(path in Path(other['path']).parents or Path(other['path']) in path.parents
+                   for other in dirs.values()):
+                raise ValueError('fixture release directories must not be nested')
+            seen.add((info.st_dev, info.st_ino))
+            dirs[jid] = {'path': str(path), 'dev': info.st_dev, 'ino': info.st_ino,
+                         'mode': stat.S_IMODE(info.st_mode), 'uid': info.st_uid}
+        root = Path(__file__).resolve().parents[1] / 'examples'
+        scripts = {}
+        for name in ('jobfill_fixture_runner.sh', 'jobfill_fixture_worker.py'):
+            path = root / name
+            if not stat.S_ISREG(path.lstat().st_mode):
+                raise ValueError('fixture source is not a regular file')
+            scripts[name] = hashlib.sha256(path.read_bytes()).hexdigest()
+        for path in (Path(__file__), Path(__file__).with_name('mock_skill_worker.py')):
+            if not stat.S_ISREG(path.lstat().st_mode):
+                raise ValueError('wrapper source is not a regular file')
+            scripts[path.name] = hashlib.sha256(path.read_bytes()).hexdigest()
+        return {'version': 1, 'release_dirs': dirs, 'source_sha256': scripts,
+                'skill_sha256': hashlib.sha256(b'Offline fixture instruction: normalize whitespace.\n').hexdigest()}
 
     def launch(self, job, project, phase, mode, mounts, env, network='none',
                minutes=30, tmpfs_work=False, kind=None):
@@ -52,16 +98,62 @@ class RunningPairSupervisor(PairedLabSupervisor):
             # Informational copy only: the verifier uses the independently
             # bound launch pin embedded in the read-only wrapper, not this file.
             (inp / 'skill-pin').write_text(pin, encoding='ascii')
+            original = Path(__file__).resolve().parents[1] / 'runner/mock/mock.sh'
+            if self.jobfill_release_dirs is not None:
+                if project['runner'].get('env'):
+                    raise ValueError('fixture project runner environment must be empty')
+                allowed_env = {'PROCTOR_HARNESS', 'PROCTOR_MODEL', 'PROCTOR_SESSION',
+                               'PROCTOR_MAX_TURNS', 'PROCTOR_REPORT', 'PROCTOR_CHECKPOINT',
+                               'PROCTOR_MOCK', 'PROCTOR_ROUND', 'PROCTOR_MAX_BUDGET'}
+                if (set(env) - allowed_env
+                        or env.get('PROCTOR_REPORT', '/job/out/report.json') != '/job/out/report.json'
+                        or env.get('PROCTOR_CHECKPOINT', '/job/out/checkpoint.log') != '/job/out/checkpoint.log'):
+                    raise ValueError('unexpected fixture worker environment')
+                if self._jobfill_inputs() != self._jobfill_initial:
+                    raise ValueError('fixture inputs changed')
+                if network != 'none' or job['id'] not in self.pair:
+                    raise ValueError('fixture worker requires the offline bound pair')
+                digest = workflow.definition_hash(self.verify_pair.definition)
+                nodes = [n for n in self.verify_pair.roots
+                         if workflow.node_key(digest, n['id']) == job['idem_key']]
+                if len(nodes) != 1 or db.meta(job).get('role') != nodes[0]['role']:
+                    raise ValueError('fixture worker role does not match workflow')
+                role, jid = nodes[0]['role'], job['id']
+                if role not in ('title', 'company') or not re.fullmatch(r'[A-Za-z0-9_.-]{1,100}', jid):
+                    raise ValueError('invalid fixture worker identity')
+                allowed = {'/job/in': 'ro', '/job/out': 'rw', '/work': 'rw', '/home/proctor': 'rw'}
+                destinations = [dst for _, dst, _ in mounts]
+                if (len(destinations) != len(set(destinations))
+                        or not {'/job/in', '/job/out', '/work'} <= set(destinations)
+                        or any(allowed.get(dst) != access for _, dst, access in mounts)):
+                    raise ValueError('unexpected fixture worker mounts')
+                control = Path(self.jobfill_release_dirs[jid])
+                for src, _, access in mounts:
+                    if access == 'rw':
+                        writable = Path(src).resolve(strict=True)
+                        for control_dir in self.jobfill_release_dirs.values():
+                            bound_control = Path(control_dir)
+                            if (bound_control == writable or bound_control in writable.parents
+                                    or writable in bound_control.parents):
+                                raise ValueError('fixture control overlaps writable mount')
+                (inp / 'fixture-skill.txt').write_bytes(b'Offline fixture instruction: normalize whitespace.\n')
+                original = inp / 'jobfill-original.sh'
+                original.write_text('#!/bin/bash\nexec bash /opt/proctor/jobfill/jobfill_fixture_runner.sh '
+                                    f'{role} {jid} /job/out /job/in/fixture-skill.txt '
+                                    '/job/fixture-control 60\n', encoding='ascii')
+                source = Path(__file__).resolve().parents[1] / 'examples'
+                mounts = [*mounts, (str(control), '/job/fixture-control', 'ro'),
+                          (str(source / 'jobfill_fixture_runner.sh'), '/opt/proctor/jobfill/jobfill_fixture_runner.sh', 'ro'),
+                          (str(source / 'jobfill_fixture_worker.py'), '/opt/proctor/jobfill/jobfill_fixture_worker.py', 'ro')]
             wrapper = inp / 'mock-skill-wrapper.sh'
             wrapper.write_text(
                 '#!/bin/bash\n'
                 f'python3 /opt/proctor/mock/skill-verifier.py {pin} '
                 '< /job/in/skill-payload.json > /job/out/skill-evidence.json || exit 78\n'
                 'exec bash /opt/proctor/mock/original.sh\n', encoding='ascii')
-            root = Path(__file__).resolve().parents[1]
             mounts = [*mounts,
                       (str(wrapper), '/opt/proctor/mock/mock.sh', 'ro'),
-                      (str(root / 'runner/mock/mock.sh'), '/opt/proctor/mock/original.sh', 'ro'),
+                      (str(original), '/opt/proctor/mock/original.sh', 'ro'),
                       (str(Path(__file__).with_name('mock_skill_worker.py')),
                        '/opt/proctor/mock/skill-verifier.py', 'ro')]
         return super().launch(job, project, phase, mode, mounts, env,
@@ -89,6 +181,7 @@ class RunningPairSupervisor(PairedLabSupervisor):
                            'identities': {k: dict(self.identities[k]) for k in self.pair},
                            'settings_sha256': hashlib.sha256(json.dumps(self.settings, sort_keys=True, separators=(',', ':')).encode()).hexdigest(),
                            'disk_policy': disk_capacity.policy(self.settings),
+                           **({'jobfill_fixture': self._jobfill_inputs()} if self.jobfill_release_dirs is not None else {}),
                            **({'mock_skill_worker': True} if self.mock_skill_worker else {})},
                           sort_keys=True, separators=(',', ':'))
 
