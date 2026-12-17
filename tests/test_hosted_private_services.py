@@ -1,0 +1,438 @@
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import tempfile
+import unittest
+from unittest import mock
+
+from examples import hosted_first_run as hosted
+from proctor import db
+
+
+class ReceiptPublicationTest(unittest.TestCase):
+    def setUp(self):
+        self.temp = self.enterContext(tempfile.TemporaryDirectory())
+        self.root = Path(self.temp)
+        self.destination = self.root / 'receipt.json'
+        self.receipt = {'job_id': 'j0101-abcdef', 'passed': True}
+        self.workspaces = []
+        self.cleanup_error = False
+        self.fail_job = False
+        self.before_cleanup = None
+        self.mode = 'activation'
+        self.link_hook = os.link
+        self.fdopen_hook = os.fdopen
+        self.container_error = False
+
+    def run_fixture(self):
+        from types import SimpleNamespace
+        from contextlib import ExitStack
+        from proctor import project_update
+        outer = self
+        class Workspace(hosted.ProtectedTemporaryDirectory):
+            def __init__(self, **kwargs):
+                super().__init__(dir=outer.root, **kwargs)
+                outer.workspaces.append(self)
+            def cleanup(self):
+                if outer.before_cleanup:
+                    outer.before_cleanup(self)
+                if outer.cleanup_error:
+                    raise RuntimeError('workspace cleanup failed')
+                super().cleanup()
+        class Process:
+            pid = 12345
+            def __init__(self, kind='normal'):
+                self.kind = kind
+            def poll(self):
+                return None if self.kind == 'restart' else 0
+            def wait(self, timeout=None):
+                return 86 if self.kind == 'crash' else 0
+        class Services:
+            def __init__(self, runtime, ledger, logs, environments, processes):
+                self.processes = processes
+            def start(self):
+                self.processes.extend([Process(), Process()])
+        cid = 'a' * 64
+        def command(args, **kwargs):
+            if self.mode == 'crash' and tuple(args[:3]) == ('docker', 'ps', '-aq') and '--no-trunc' in args:
+                output = cid if any(str(arg).startswith('label=proctor.job=') for arg in args) else ''
+            elif self.mode == 'crash' and tuple(args[:3]) == ('docker', 'inspect', '--type'):
+                if kwargs.get('check'):
+                    return SimpleNamespace(stdout=json.dumps([{'Name': '/retired'}]), returncode=0)
+                return SimpleNamespace(stdout='', stderr='No such object', returncode=1)
+            else:
+                output = '{"state":"queued","id":"j0101-abcdef"}' if 'submit' in args else ''
+            return SimpleNamespace(stdout=output, returncode=0)
+        def spawn(args, **kwargs):
+            if self.mode == 'crash' and 'crash' in args:
+                return Process('crash')
+            if self.mode == 'crash' and 'guard' in args:
+                kwargs['stdout'].write(f'REHEARSAL_REMOVED {cid}\n')
+                kwargs['stdout'].flush()
+                return Process('restart')
+            return Process()
+        # Account discovery must report absent before creation and present afterwards.
+        account_calls = {}
+        def user(name):
+            account_calls[name] = account_calls.get(name, 0) + 1
+            if account_calls[name] == 1:
+                raise KeyError(name)
+            return SimpleNamespace(pw_uid=123, pw_gid=123)
+        group_calls = {}
+        def group(name):
+            group_calls[name] = group_calls.get(name, 0) + 1
+            if name == 'proctor' and group_calls[name] == 1:
+                raise KeyError(name)
+            return SimpleNamespace(gr_gid=123)
+        def stage(source, root, expected):
+            runtime = root / 'runtime'
+            (runtime / 'proctor').mkdir(parents=True)
+            return runtime
+        def lifecycle(*args):
+            if outer.fail_job:
+                raise RuntimeError('post-switch job failed')
+            return outer.receipt
+        with ExitStack() as stack:
+            for patcher in (
+                mock.patch.object(hosted, 'ProtectedTemporaryDirectory', Workspace),
+                mock.patch.object(hosted.pwd, 'getpwnam', side_effect=user),
+                mock.patch.object(hosted.grp, 'getgrnam', side_effect=group),
+                mock.patch.object(hosted.os, 'chown'),
+                mock.patch.object(hosted.os, 'link', side_effect=self.link_hook),
+                mock.patch.object(hosted.os, 'fdopen', side_effect=self.fdopen_hook),
+                mock.patch.dict(hosted.os.environ, {}, clear=False),
+                mock.patch.object(hosted.subprocess, 'run', side_effect=command),
+                mock.patch.object(hosted.subprocess, 'Popen', side_effect=spawn),
+                mock.patch.object(hosted.os, 'killpg'),
+                mock.patch.object(hosted, 'verify_created_snapshot', return_value='retired-attempt'),
+                mock.patch.object(hosted, 'cleanup_job_containers', side_effect=(RuntimeError('container cleanup failed') if self.container_error else None)),
+                mock.patch.object(hosted, 'cleanup_accounts'),
+                mock.patch.object(hosted, 'validate_activation_inputs'),
+                mock.patch.object(hosted, 'stage_runtime', side_effect=stage),
+                mock.patch.object(hosted, 'verify_runtime'),
+                mock.patch.object(hosted, 'PrivateServices', Services),
+                mock.patch.object(hosted, 'checked_activation_lifecycle', side_effect=lifecycle),
+                mock.patch.object(hosted, 'verified_receipt', return_value=self.receipt),
+                mock.patch.object(db, 'job', return_value={'state': 'ready_for_review'}),
+                mock.patch.object(project_update, 'stage', side_effect=lambda source, dest: dest.mkdir()),
+                mock.patch.object(project_update, 'payload', return_value='old'),
+            ):
+                stack.enter_context(patcher)
+            if self.mode == 'activation':
+                hosted.run_host(self.destination, staged_release='new', prior_package='/prior', prior_release='old')
+            else:
+                hosted.run_host(self.destination, rehearse_start_crash=self.mode == 'crash')
+
+    def test_receipt_invisible_during_workspace_cleanup(self):
+        def inspect(workspace):
+            self.assertFalse(self.destination.exists(), 'receipt published before workspace cleanup')
+        self.before_cleanup = inspect
+        self.run_fixture()
+        self.assertEqual(json.loads(self.destination.read_text()), self.receipt)
+        self.assertFalse(Path(self.workspaces[0].name).exists())
+        self.assertEqual(self.destination.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(list(self.root.glob('.proctor-receipt-*')), [])
+
+    def test_link_time_destination_race_preserves_other_writer(self):
+        original_link = self.link_hook
+        def race(source, destination):
+            self.assertFalse(self.destination.exists())
+            self.assertEqual(json.loads(Path(source).read_text()), self.receipt)
+            self.destination.write_bytes(b'race winner')
+            original_link(source, destination)
+        self.link_hook = race
+        with self.assertRaises(FileExistsError):
+            self.run_fixture()
+        self.assertEqual(self.destination.read_bytes(), b'race winner')
+        self.assertEqual(list(self.root.glob('.proctor-receipt-*')), [])
+
+    def test_partial_temporary_write_is_never_published(self):
+        original_fdopen = self.fdopen_hook
+        class BrokenWrite:
+            def __init__(self, stream):
+                self.stream = stream
+            def __enter__(self):
+                self.stream.__enter__()
+                return self
+            def __exit__(self, *exc):
+                return self.stream.__exit__(*exc)
+            def fileno(self):
+                return self.stream.fileno()
+            def write(self, data):
+                self.stream.write(data[:3])
+                raise OSError('simulated write failure')
+        self.fdopen_hook = lambda fd, mode: BrokenWrite(original_fdopen(fd, mode))
+        with self.assertRaisesRegex(OSError, 'simulated write failure'):
+            self.run_fixture()
+        self.assertFalse(self.destination.exists())
+        self.assertEqual(list(self.root.glob('.proctor-receipt-*')), [])
+
+    def test_container_cleanup_failure_retains_activation_workspace(self):
+        self.container_error = True
+        with self.assertRaisesRegex(RuntimeError, 'container cleanup failed'):
+            self.run_fixture()
+        self.assertFalse(self.destination.exists())
+        self.assertTrue(Path(self.workspaces[0].name).exists())
+
+    def test_workspace_cleanup_failure_leaves_no_receipt(self):
+        self.cleanup_error = True
+        with self.assertRaisesRegex(RuntimeError, 'workspace cleanup failed'):
+            self.run_fixture()
+        self.assertFalse(self.destination.exists())
+
+    def test_destination_created_during_cleanup_is_not_overwritten(self):
+        def compete(workspace):
+            self.destination.write_bytes(b'other writer')
+        self.before_cleanup = compete
+        with self.assertRaises(FileExistsError):
+            self.run_fixture()
+        self.assertEqual(self.destination.read_bytes(), b'other writer')
+
+    def test_serialization_error_leaves_no_partial_receipt(self):
+        self.receipt = {'job_id': 'j0101-abcdef', 'unserializable': object()}
+        with self.assertRaises(TypeError):
+            self.run_fixture()
+        self.assertFalse(self.destination.exists())
+
+    def test_default_mode_waits_for_cleanup_before_publication(self):
+        self.mode = 'default'
+        self.before_cleanup = lambda workspace: self.assertFalse(self.destination.exists())
+        self.run_fixture()
+        self.assertEqual(json.loads(self.destination.read_text()), self.receipt)
+
+    def test_crash_rehearsal_waits_for_cleanup_before_publication(self):
+        self.mode = 'crash'
+        self.before_cleanup = lambda workspace: self.assertFalse(self.destination.exists())
+        self.run_fixture()
+        self.assertEqual(json.loads(self.destination.read_text()), self.receipt)
+
+    def test_failed_post_switch_job_retains_workspace_and_no_receipt(self):
+        self.fail_job = True
+        with self.assertRaisesRegex(RuntimeError, 'post-switch job failed'):
+            self.run_fixture()
+        self.assertFalse(self.destination.exists())
+        self.assertTrue(Path(self.workspaces[0].name).exists())
+
+
+class PrivateServicesTest(unittest.TestCase):
+    def setUp(self):
+        self.temp = self.enterContext(tempfile.TemporaryDirectory())
+        self.root = Path(self.temp)
+        self.runtime = self.root / 'runtime'
+        self.runtime.mkdir()
+        self.runtime.joinpath('proctor').symlink_to(hosted.ROOT / 'proctor', target_is_directory=True)
+        self.ledger = self.root / 'state/db/proctor.db'
+        self.ledger.parent.mkdir(parents=True)
+        self.conn = db.connect(self.ledger)
+        self.addCleanup(self.conn.close)
+        db.init(self.conn)
+        self.logs = {role: self.enterContext((self.root / (role + '.log')).open('w+'))
+                     for role in ('supervisor', 'broker')}
+        self.modes = {'supervisor': 'ready', 'broker': 'ready'}
+        self.spawned = []
+
+    def service(self):
+        def command(role):
+            code = '''import hashlib,json,os,pathlib,sys,time
+role, module, ledger, mode = sys.argv[1:]
+if mode == 'exit': sys.exit(9)
+st = os.stat(ledger)
+print('ACTIVATION_CHILD '+json.dumps({'module':module,'sha256':hashlib.sha256(pathlib.Path(module).read_bytes()).hexdigest(),'ledger':[st.st_dev,st.st_ino]}),flush=True)
+if role == 'supervisor': print('startup recovery complete',flush=True)
+if mode == 'silent': time.sleep(10)
+time.sleep(10)
+'''
+            if self.modes[role] == 'silent':
+                code = 'import time; time.sleep(10)'
+            return ['/usr/bin/python3', '-B', '-c', code, role,
+                    str(self.runtime / 'proctor' / (role + '.py')), str(self.ledger), self.modes[role]]
+
+        def spawn(*args, **kwargs):
+            p = subprocess.Popen(*args, **kwargs)
+            self.spawned.append(p)
+            return p
+
+        services = hosted.PrivateServices(self.runtime, self.ledger, self.logs,
+                                          {'supervisor': dict(os.environ), 'broker': dict(os.environ)},
+                                          command=command, popen=spawn, timeout=0.8)
+        self.addCleanup(services.stop)
+        return services
+
+    def test_real_children_both_ready_and_cleanly_stopped(self):
+        service = self.service()
+        service.start()
+        self.assertTrue(service.healthy())
+        service.stop()
+        self.assertEqual(len(self.spawned), 2)
+        self.assertTrue(all(p.poll() is not None for p in self.spawned))
+        self.assertFalse(service.healthy())
+
+    def test_missing_broker_readiness_reaps_both_children(self):
+        self.modes['broker'] = 'silent'
+        service = self.service()
+        with self.assertRaisesRegex(RuntimeError, 'timeout'):
+            service.start()
+        self.assertEqual(len(self.spawned), 2)
+        self.assertTrue(all(p.poll() is not None for p in self.spawned))
+        self.assertFalse(service.healthy())
+
+    def test_activation_reverses_with_synthetic_terminal_history_for_idle_gate(self):
+        from proctor import project_update
+        from proctor.release import release_id
+
+        current = self.runtime / 'proctor'
+        current.unlink()
+        candidate = self.root / 'candidate/proctor'
+        candidate.parent.mkdir()
+        shutil.copytree(hosted.ROOT / 'proctor', candidate, ignore=shutil.ignore_patterns('__pycache__'))
+        shutil.copytree(candidate, current, ignore=shutil.ignore_patterns('__pycache__'))
+        with (current / 'commands.py').open('ab') as out:
+            out.write(b'\n# synthetic prior for offline activation test\n')
+        old, new = release_id(current), release_id(candidate)
+        etc, state = self.root / 'etc', self.root / 'state'
+        project = etc / 'projects/proctor-sample'
+        project.mkdir(parents=True)
+        (project / 'project.toml').write_text(hosted.project_config(self.root / 'source'))
+        (etc / 'settings.toml').write_text('[budget]\nper_task_usd=0\n')
+        (state / 'run').mkdir()
+        (state / 'orch').mkdir()
+        (state / 'run/supervisor.lock').touch()
+        self.assertEqual(self.conn.execute('PRAGMA journal_mode').fetchone()[0], 'wal')
+        identity = (self.ledger.stat().st_dev, self.ledger.stat().st_ino)
+        service = self.service()
+        service.start()
+        forward = hosted.activate_staged(current, candidate, etc, state, old, new,
+                                         self.root / 'backups', service)
+        self.assertEqual(forward['status'], 'updated')
+        self.assertEqual(release_id(current), new)
+        self.assertTrue(service.healthy())
+        self.assertTrue(all(p.poll() is not None for p in self.spawned[:2]))
+
+        # Synthetic terminal history exercises only the idle gate; it is not job-execution proof.
+        self.conn.execute("INSERT INTO jobs(id,project,title,goal,acceptance,harness,state,created_at) VALUES(?,?,?,?,?,?,?,?)",
+                          ('j0101-abcdef', 'proctor-sample', 't', 'g', '[]', 'mock', 'ready_for_review', 0))
+        history = project_update.contents(self.conn)
+        service.idle()
+        reverse = hosted.activate_staged(current, Path(forward['previous']), etc, state, new, old,
+                                         self.root / 'backups', service)
+        self.assertEqual(reverse['status'], 'updated')
+        self.assertEqual(release_id(current), old)
+        self.assertEqual(project_update.contents(self.conn), history)
+        self.assertEqual((self.ledger.stat().st_dev, self.ledger.stat().st_ino), identity)
+        self.assertTrue(service.healthy())
+        self.assertEqual(len(self.spawned), 6)
+        self.assertTrue(all(p.poll() is not None for p in self.spawned[:4]))
+
+    def test_checked_lifecycle_switches_and_reverses_before_return(self):
+        from proctor.release import release_id
+        current = self.runtime / 'proctor'
+        current.unlink()
+        candidate = self.root / 'candidate/proctor'
+        candidate.parent.mkdir()
+        shutil.copytree(hosted.ROOT / 'proctor', candidate, ignore=shutil.ignore_patterns('__pycache__'))
+        shutil.copytree(candidate, current, ignore=shutil.ignore_patterns('__pycache__'))
+        with (current / 'commands.py').open('ab') as out:
+            out.write(b'\n# synthetic prior for offline lifecycle test\n')
+        old, new = release_id(current), release_id(candidate)
+        etc, state = self.root / 'etc', self.root / 'state'
+        project = etc / 'projects/proctor-sample'
+        project.mkdir(parents=True)
+        (project / 'project.toml').write_text(hosted.project_config(self.root / 'source'))
+        (etc / 'settings.toml').write_text('[budget]\nper_task_usd=0\n')
+        (state / 'run').mkdir()
+        (state / 'orch').mkdir()
+        (state / 'run/supervisor.lock').touch()
+        service = self.service()
+        service.start()
+        events, ids = [], []
+        identity = self.ledger.stat().st_ino
+        def job(expected):
+            self.assertEqual(release_id(current), expected)
+            jid = 'j0101-abcdef' if not ids else 'j0101-123456'
+            ids.append(jid)
+            self.conn.execute("INSERT INTO jobs(id,project,title,goal,acceptance,harness,state,created_at) VALUES(?,?,?,?,?,?,?,?)",
+                              (jid, 'proctor-sample', 't', 'g', '[]', 'mock', 'ready_for_review', 0))
+            events.append(('job', expected, jid))
+            return {'job_id': jid}
+        def revalidate(receipt, expected):
+            self.assertEqual(self.ledger.stat().st_ino, identity)
+            self.assertIsNotNone(self.conn.execute('SELECT id FROM jobs WHERE id=?', (receipt['job_id'],)).fetchone())
+            events.append(('revalidate', expected, receipt['job_id']))
+            return receipt
+        receipt = hosted.checked_activation_lifecycle(current, candidate, etc, state, old, new,
+                                                      self.root / 'backups', service, job, revalidate)
+        self.assertEqual(receipt['job_id'], 'j0101-abcdef')
+        self.assertEqual(release_id(current), old)
+        self.assertEqual(events, [('job', new, ids[0]), ('job', old, ids[1]),
+                                  ('revalidate', new, ids[0])])
+        self.assertEqual(len(self.spawned), 6)
+
+    def test_lifecycle_failures_stop_before_success(self):
+        for failure in ('first', 'second', 'duplicate', 'revalidate'):
+            with self.subTest(failure=failure):
+                service = mock.Mock()
+                service.healthy.return_value = True
+                service.processes = [object(), object()]
+                calls = []
+                def activate(current, candidate, etc, state, prior, expected, backups, services):
+                    calls.append(('activate', prior, expected))
+                    if len([c for c in calls if c[0] == 'activate']) == 2:
+                        return {'status': 'current'}
+                    return {'status': 'updated', 'previous': str(self.root / 'previous')}
+                def job(expected):
+                    calls.append(('job', expected))
+                    if failure == 'first' or (failure == 'second' and expected == 'old'):
+                        raise RuntimeError('job failed')
+                    return {'job_id': 'j0101-abcdef' if expected == 'new' or failure == 'duplicate' else 'j0101-123456'}
+                def revalidate(receipt, expected):
+                    calls.append(('revalidate', expected))
+                    if failure == 'revalidate':
+                        raise RuntimeError('revalidation failed')
+                    return receipt
+                with mock.patch.object(hosted, 'activate_staged', side_effect=activate):
+                    with self.assertRaises((RuntimeError, ValueError)):
+                        hosted.checked_activation_lifecycle(self.runtime / 'proctor', self.root / 'candidate',
+                            self.root / 'etc', self.root / 'state', 'old', 'new', self.root / 'backups',
+                            service, job, revalidate)
+                if failure == 'first':
+                    self.assertNotIn(('activate', 'new', 'old'), calls)
+                if failure in ('second', 'duplicate'):
+                    self.assertNotIn(('revalidate', 'new'), calls)
+
+    def test_reversal_refuses_changed_ledger(self):
+        service = mock.Mock()
+        service.healthy.return_value = True
+        service.processes = [object(), object()]
+        calls = []
+        def activate(current, candidate, etc, state, prior, expected, backups, services):
+            calls.append((prior, expected))
+            if len(calls) == 2:
+                return {'status': 'current'}
+            if len(calls) == 3:
+                self.conn.execute("INSERT INTO jobs(id,project,title,goal,acceptance,harness,state,created_at) VALUES(?,?,?,?,?,?,?,?)",
+                                  ('j0101-111111', 'fixture', 't', 'g', '[]', 'mock', 'ready_for_review', 0))
+            return {'status': 'updated', 'previous': str(self.root / 'previous')}
+        job = mock.Mock(return_value={'job_id': 'j0101-abcdef'})
+        with mock.patch.object(hosted, 'activate_staged', side_effect=activate):
+            with self.assertRaisesRegex(RuntimeError, 'ledger'):
+                hosted.checked_activation_lifecycle(self.runtime / 'proctor', self.root / 'candidate',
+                    self.root / 'etc', self.root / 'state', 'old', 'new', self.root / 'backups',
+                    service, job, mock.Mock())
+        self.assertEqual(job.call_count, 1)
+
+    def test_cleanup_tracks_both_jobs_and_checks_for_unknown_containers(self):
+        with mock.patch.object(hosted, 'cleanup_containers') as cleanup:
+            hosted.cleanup_job_containers(['j0101-abcdef', 'j0101-123456'])
+        self.assertEqual(cleanup.call_args_list, [mock.call('j0101-abcdef'), mock.call('j0101-123456'), mock.call(None)])
+
+    def test_idle_allows_terminal_history_but_refuses_pending_work(self):
+        service = self.service()
+        service.start()
+        self.conn.execute("INSERT INTO jobs(id,project,title,goal,acceptance,harness,state,created_at) VALUES(?,?,?,?,?,?,?,?)",
+                          ('j0101-abcdef', 'fixture', 't', 'g', '[]', 'mock', 'ready_for_review', 0))
+        service.idle()
+        self.conn.execute("UPDATE jobs SET state='queued'")
+        with self.assertRaisesRegex(RuntimeError, 'idle'):
+            service.idle()

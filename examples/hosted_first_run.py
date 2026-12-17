@@ -71,6 +71,44 @@ def activate_staged(current, candidate, etc, state, prior, expected, backups, se
     return project_update.activate(current, candidate, etc, state, active, expected, backups, services)
 
 
+def checked_activation_lifecycle(current, candidate, etc, state, prior, expected, backups,
+                                 services, job, revalidate):
+    """Exercise both releases against the same ledger before returning a receipt."""
+    from proctor import db, project_update
+    ledger = Path(state) / 'db/proctor.db'
+    st = ledger.stat()
+    identity = (st.st_dev, st.st_ino)
+    def snapshot():
+        st = ledger.stat()
+        if (st.st_dev, st.st_ino) != identity or not services.healthy():
+            raise RuntimeError('ledger or private services changed')
+        conn = db.connect_readonly(ledger)
+        try:
+            return project_update.contents(conn)
+        finally:
+            conn.close()
+    forward = activate_staged(current, candidate, etc, state, prior, expected, backups, services)
+    if forward.get('status') != 'updated' or not services.healthy():
+        raise RuntimeError('private activation did not complete')
+    children = list(services.processes)
+    repeat = activate_staged(current, candidate, etc, state, prior, expected, backups, services)
+    if repeat.get('status') != 'current' or services.processes != children or not services.healthy():
+        raise RuntimeError('activation repeat was not a no-op')
+    first = job(expected)
+    services.idle()
+    before = snapshot()
+    reverse = activate_staged(current, Path(forward['previous']), etc, state, expected, prior, backups, services)
+    if reverse.get('status') != 'updated' or snapshot() != before:
+        raise RuntimeError('reversal changed ledger or failed')
+    second = job(prior)
+    if first['job_id'] == second['job_id']:
+        raise ValueError('reversal job must be distinct')
+    if revalidate(first, expected) != first:
+        raise ValueError('first receipt changed after reversal')
+    snapshot()
+    return first
+
+
 def verify_runtime(slot, expected, env):
     """Verify actual staged imports and stable CLI in fresh interpreters."""
     from proctor.release import release_id
@@ -152,6 +190,12 @@ def cleanup_containers(jid, run=subprocess.run):
         run(['docker', 'rm', '-f', *remaining], check=True, timeout=60, stdout=subprocess.DEVNULL)
     if containers():
         raise RuntimeError('job containers remain; refusing root workspace cleanup')
+
+
+def cleanup_job_containers(job_ids):
+    for job_id in dict.fromkeys(job_ids):
+        cleanup_containers(job_id)
+    cleanup_containers(None)  # fail closed on unidentifiable submissions
 
 
 def cleanup_accounts(created, cmd):
@@ -258,6 +302,107 @@ else: broker.broker_loop(db.connect)
 '''
 
 
+class PrivateServices:
+    """Own and verify both private children; never treat old log lines as readiness."""
+    def __init__(self, runtime, ledger, logs, environments, processes=None,
+                 command=None, popen=subprocess.Popen, timeout=60):
+        self.runtime, self.ledger = Path(runtime), Path(ledger)
+        self.logs, self.environments = logs, environments
+        self.processes = processes if processes is not None else []
+        self.command = command or self._command
+        self.popen, self.timeout = popen, timeout
+        st = self.ledger.stat()
+        self.identity = [st.st_dev, st.st_ino]
+        self.ready = False
+
+    @staticmethod
+    def _command(role):
+        argv = ['/usr/bin/python3', '-u', '-c', ACTIVATION_CHILD, role]
+        return ['runuser', '-u', 'proctor', '--', *argv] if role == 'supervisor' else argv
+
+    def start(self):
+        import hashlib
+        if self.processes:
+            raise RuntimeError('private processes already running')
+        self.ready = False
+        offsets = {}
+        try:
+            for role in ('supervisor', 'broker'):
+                stream = self.logs[role]
+                stream.flush()
+                offsets[role] = os.fstat(stream.fileno()).st_size
+                self.processes.append(self.popen(self.command(role), cwd=self.runtime,
+                    env=self.environments[role], stdout=stream, stderr=subprocess.STDOUT,
+                    start_new_session=True))
+            deadline = time.monotonic() + self.timeout
+            while time.monotonic() < deadline:
+                if any(p.poll() is not None for p in self.processes):
+                    raise RuntimeError('private process exited during startup')
+                texts = {}
+                for role, stream in self.logs.items():
+                    stream.flush()
+                    with open(stream.name, encoding='utf-8', errors='replace') as source:
+                        source.seek(offsets[role])
+                        texts[role] = source.read()
+                if 'startup hold:' in texts['supervisor']:
+                    raise RuntimeError('real Docker startup inventory held')
+                if ('startup recovery complete' in texts['supervisor'] and
+                        all('ACTIVATION_CHILD ' in texts[role] for role in ('supervisor', 'broker'))):
+                    for role in ('supervisor', 'broker'):
+                        lines = [line.split('ACTIVATION_CHILD ', 1)[1] for line in texts[role].splitlines()
+                                 if line.startswith('ACTIVATION_CHILD ')]
+                        observed = json.loads(lines[0])
+                        module = self.runtime / 'proctor' / (role + '.py')
+                        expected = {'module': str(module), 'sha256': hashlib.sha256(module.read_bytes()).hexdigest(),
+                                    'ledger': self.identity}
+                        if observed != expected:
+                            raise RuntimeError('private child identity mismatch')
+                    self.ready = True
+                    if not self.healthy():
+                        raise RuntimeError('private processes not healthy')
+                    return
+                time.sleep(.1)
+            raise RuntimeError('private process startup timeout')
+        except BaseException:
+            self.stop()
+            raise
+
+    def idle(self):
+        from proctor import ledger_contract, project_update
+        if not self.healthy():
+            raise RuntimeError('private processes not healthy')
+        snapshot = ledger_contract.inspect_ledger(self.ledger, project_update.schema(self.runtime / 'proctor'))
+        if any(snapshot['busy'].values()):
+            raise RuntimeError('private registry is not idle')
+
+    def healthy(self):
+        try:
+            current = self.ledger.stat()
+            return (self.ready and len(self.processes) == 2 and all(p.poll() is None for p in self.processes)
+                    and self.identity == [current.st_dev, current.st_ino])
+        except OSError:
+            return False
+
+    def stop(self):
+        self.ready = False
+        for proc in self.processes:
+            if proc.poll() is None:
+                try:
+                    os.killpg(proc.pid, signal.SIGTERM)
+                except ProcessLookupError:
+                    pass
+        for proc in list(self.processes):
+            try:
+                proc.wait(timeout=15)
+            except subprocess.TimeoutExpired:
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                proc.wait(timeout=15)
+            self.processes.remove(proc)
+
+
 # Fixed, fixture-local instrumentation: it wraps only supervisor.docker, not
 # PATH, the image, or any candidate-controlled code. Both processes otherwise
 # run the real supervisor entrypoint and real Docker commands.
@@ -341,6 +486,7 @@ def run_host(receipt_path, rehearse_start_crash=False, staged_release=None, prio
     created = []
     processes = []
     jid = None
+    job_ids = []
     receipt = None
     activation_done = False
     workspace = ProtectedTemporaryDirectory(prefix='proctor-host-')
@@ -439,148 +585,90 @@ claude_binary = "/bin/false"
                     broker_code = 'from proctor import db; from proctor.broker import broker_loop; broker_loop(db.connect)'
                     processes.append(subprocess.Popen(['/usr/bin/python3', '-c', broker_code], cwd=runtime, env=broker_env, stdout=broker_log, stderr=subprocess.STDOUT, start_new_session=True))
                 else:
-                    import hashlib
-                    ledger = state / 'db/proctor.db'
-                    st = ledger.stat()
-                    identity = [st.st_dev, st.st_ino]
-                    offsets = {}
-                    class PrivateServices:
-                        def start(self):
-                            if processes:
-                                raise RuntimeError('private processes already running')
-                            for role, stream, child_env in (('supervisor', log, env), ('broker', broker_log, broker_env)):
-                                stream.flush()
-                                offsets[role] = os.fstat(stream.fileno()).st_size
-                                argv = ['/usr/bin/python3', '-u', '-c', ACTIVATION_CHILD, role]
-                                if role == 'supervisor':
-                                    argv = ['runuser', '-u', 'proctor', '--', *argv]
-                                processes.append(subprocess.Popen(argv, cwd=runtime, env=child_env, stdout=stream,
-                                                                  stderr=subprocess.STDOUT, start_new_session=True))
-                            deadline = time.monotonic() + 60
-                            while time.monotonic() < deadline:
-                                if any(p.poll() is not None for p in processes):
-                                    raise RuntimeError('private process exited during startup')
-                                texts = {}
-                                for role in ('supervisor', 'broker'):
-                                    with (root / (role + '.log')).open(encoding='utf-8', errors='replace') as source_log:
-                                        source_log.seek(offsets[role])
-                                        texts[role] = source_log.read()
-                                if 'startup hold:' in texts['supervisor']:
-                                    raise RuntimeError('real Docker startup inventory held')
-                                if ('startup recovery complete' in texts['supervisor'] and
-                                        all('ACTIVATION_CHILD ' in texts[role] for role in texts)):
-                                    for role in texts:
-                                        lines = [line.split('ACTIVATION_CHILD ', 1)[1] for line in texts[role].splitlines()
-                                                 if line.startswith('ACTIVATION_CHILD ')]
-                                        observed = json.loads(lines[0])
-                                        module = runtime / 'proctor' / (role + '.py')
-                                        expected_child = {'module': str(module), 'sha256': hashlib.sha256(module.read_bytes()).hexdigest(),
-                                                          'ledger': identity}
-                                        if observed != expected_child:
-                                            raise RuntimeError('private child identity mismatch')
-                                    return
-                                time.sleep(.1)
-                            raise RuntimeError('private process startup timeout')
-                        def idle(self):
-                            if not self.healthy():
-                                raise RuntimeError('private processes not healthy')
-                            check = db.connect_readonly(ledger)
-                            try:
-                                if any(check.execute('SELECT 1 FROM ' + table + ' LIMIT 1').fetchone()
-                                       for table in ('jobs', 'requests', 'outbox')):
-                                    raise RuntimeError('private registry is not idle')
-                            finally:
-                                check.close()
-                        def healthy(self):
-                            current = ledger.stat()
-                            return (len(processes) == 2 and all(p.poll() is None for p in processes)
-                                    and identity == [current.st_dev, current.st_ino])
-                        def stop(self):
-                            for proc in processes:
-                                if proc.poll() is None:
-                                    os.killpg(proc.pid, signal.SIGTERM)
-                            for proc in list(processes):
-                                try:
-                                    proc.wait(timeout=15)
-                                except subprocess.TimeoutExpired:
-                                    os.killpg(proc.pid, signal.SIGKILL)
-                                    proc.wait(timeout=15)
-                                processes.remove(proc)
-                    services = PrivateServices()
+                    services = PrivateServices(runtime, state / 'db/proctor.db',
+                                               {'supervisor': log, 'broker': broker_log},
+                                               {'supervisor': env, 'broker': broker_env}, processes)
                     services.start()
                     first = processes[0]
-                    result = activate_staged(runtime / 'proctor', candidate / 'proctor', etc, state,
-                                             prior_release, staged_release, root / 'backups', services)
-                    if result['status'] != 'updated' or not services.healthy():
-                        raise RuntimeError('private activation did not complete')
-                    children = list(processes)
-                    if activate_staged(runtime / 'proctor', candidate / 'proctor', etc, state,
-                                       prior_release, staged_release, root / 'backups', services)['status'] != 'current' or processes != children:
-                        raise RuntimeError('activation repeat was not a no-op')
-                    verify_runtime(runtime, staged_release, env)
-                    activation_done = True
-                    print(f'Activated private runtime {prior_release} -> {staged_release}', flush=True)
-                cli = [str(runtime / 'proctor' / 'cli.py')] if staged_release is not None else ['-m', 'proctor.cli']
-                submitted = cmd('runuser', '-u', 'proctor', '--', '/usr/bin/python3', *cli, '--json', 'submit', 'proctor-sample', 'Add a mock regression test', '--accept', 'The sample regression passes', '--harness', 'mock', '--mock', 'good', '--quiet', cwd=runtime, env=env, capture_output=True)
-                payload = json.loads(submitted.stdout)
-                if payload['state'] != 'queued':
-                    raise RuntimeError(f'submit did not queue: {payload}')
-                jid = payload['id']
-                retired_attempt = retired_id = None
-                if rehearse_start_crash:
+                def execute_job(expected_release):
+                    nonlocal jid
+                    if expected_release is not None:
+                        verify_runtime(runtime, expected_release, env)
+                    cli = [str(runtime / 'proctor' / 'cli.py')] if staged_release is not None else ['-m', 'proctor.cli']
+                    submitted = cmd('runuser', '-u', 'proctor', '--', '/usr/bin/python3', *cli, '--json', 'submit', 'proctor-sample', 'Add a mock regression test', '--accept', 'The sample regression passes', '--harness', 'mock', '--mock', 'good', '--quiet', cwd=runtime, env=env, capture_output=True)
+                    payload = json.loads(submitted.stdout)
+                    jid = payload['id']
+                    job_ids.append(jid)
+                    if payload['state'] != 'queued':
+                        raise RuntimeError(f'submit did not queue: {payload}')
+                    retired_attempt = retired_id = None
+                    if rehearse_start_crash:
+                        try:
+                            exit_code = first.wait(timeout=600)
+                        except subprocess.TimeoutExpired:
+                            raise RuntimeError('supervisor did not reach detached start') from None
+                        if exit_code != 86:
+                            raise RuntimeError(f'first supervisor did not crash at start: {exit_code}')
+                        processes.remove(first)
+                        ids = cmd('docker', 'ps', '-aq', '--no-trunc', '--filter', f'label=proctor.job={jid}', capture_output=True).stdout.split()
+                        if len(ids) != 1:
+                            raise RuntimeError('expected exactly one created fixture container')
+                        retired_id = ids[0]
+                        inspected = json.loads(cmd('docker', 'inspect', '--type', 'container', retired_id, capture_output=True).stdout)
+                        if len(inspected) != 1:
+                            raise RuntimeError('unexpected Docker inspect response')
+                        snapshot = db.connect_readonly(state / 'db' / 'proctor.db')
+                        try:
+                            retired_attempt = verify_created_snapshot(snapshot, jid, retired_id, inspected[0])
+                        finally:
+                            snapshot.close()
+                        print(f'Crash rehearsal: confirmed never-started baseline {retired_id} ({retired_attempt})', flush=True)
+                        restarted = subprocess.Popen(['runuser', '-u', 'proctor', '--', '/usr/bin/python3', '-c', CONTROLLER, 'guard', retired_id, inspected[0]['Name'].lstrip('/')], cwd=ROOT, env=env, stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
+                        processes.append(restarted)
+                    deadline = time.monotonic() + 600
+                    conn = db.connect(state / 'db' / 'proctor.db')
                     try:
-                        exit_code = first.wait(timeout=600)
-                    except subprocess.TimeoutExpired:
-                        raise RuntimeError('supervisor did not reach detached start') from None
-                    if exit_code != 86:
-                        raise RuntimeError(f'first supervisor did not crash at start: {exit_code}')
-                    processes.remove(first)
-                    ids = cmd('docker', 'ps', '-aq', '--no-trunc', '--filter', f'label=proctor.job={jid}', capture_output=True).stdout.split()
-                    if len(ids) != 1:
-                        raise RuntimeError('expected exactly one created fixture container')
-                    retired_id = ids[0]
-                    inspected = json.loads(cmd('docker', 'inspect', '--type', 'container', retired_id, capture_output=True).stdout)
-                    if len(inspected) != 1:
-                        raise RuntimeError('unexpected Docker inspect response')
-                    snapshot = db.connect_readonly(state / 'db' / 'proctor.db')
-                    try:
-                        retired_attempt = verify_created_snapshot(snapshot, jid, retired_id, inspected[0])
+                        while time.monotonic() < deadline:
+                            job = db.job(conn, jid)
+                            if job['state'] in ('ready_for_review', 'failed', 'blocked_environment', 'blocked_budget', 'needs_input', 'cancelled', 'interrupted', 'rejected'):
+                                break
+                            if any(p.poll() is not None for p in processes):
+                                raise RuntimeError('supervisor or broker exited prematurely')
+                            time.sleep(1)
+                        else:
+                            raise RuntimeError('supervisor job timed out')
+                        if job['state'] != 'ready_for_review':
+                            raise RuntimeError(f"job {jid} ended {job['state']}: {job['reason']}")
+                        result = verified_receipt(conn, jid, state / 'repos' / 'proctor-sample.git', retired_attempt=retired_attempt, expected_release=expected_release)
+                        if expected_release is not None:
+                            verify_runtime(runtime, expected_release, env)
+                        if retired_id is not None:
+                            remaining = cmd('docker', 'ps', '-aq', '--no-trunc', '--filter', f'id={retired_id}', capture_output=True).stdout.split()
+                            missing = subprocess.run(['docker', 'inspect', '--type', 'container', retired_id], capture_output=True, text=True, timeout=20)
+                            if remaining or missing.returncode == 0 or not re.search(r'No such (?:object|container)', missing.stderr, re.I):
+                                raise RuntimeError('retired full ID still exists or Docker disappearance is unconfirmed')
+                            with (root / 'supervisor.log').open(encoding='utf-8', errors='replace') as observed_log:
+                                removal_lines = [line for line in observed_log if line == f'REHEARSAL_REMOVED {retired_id}\n']
+                            if len(removal_lines) != 1:
+                                raise RuntimeError('expected exactly one successful non-forced removal by full ID')
+                            if restarted.poll() is not None:
+                                raise RuntimeError(f'restarted supervisor exited unexpectedly: {restarted.returncode}')
+                            print(f'Crash rehearsal: retired {retired_id}; one recovery and all stages passed', flush=True)
+                        return result
                     finally:
-                        snapshot.close()
-                    print(f'Crash rehearsal: confirmed never-started baseline {retired_id} ({retired_attempt})', flush=True)
-                    restarted = subprocess.Popen(['runuser', '-u', 'proctor', '--', '/usr/bin/python3', '-c', CONTROLLER, 'guard', retired_id, inspected[0]['Name'].lstrip('/')], cwd=ROOT, env=env, stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
-                    processes.append(restarted)
-                deadline = time.monotonic() + 600
-                conn = db.connect(state / 'db' / 'proctor.db')
-                try:
-                    while time.monotonic() < deadline:
-                        job = db.job(conn, jid)
-                        if job['state'] in ('ready_for_review', 'failed', 'blocked_environment', 'blocked_budget', 'needs_input', 'cancelled', 'interrupted', 'rejected'):
-                            break
-                        if any(p.poll() is not None for p in processes):
-                            raise RuntimeError('supervisor or broker exited prematurely')
-                        time.sleep(1)
-                    else:
-                        raise RuntimeError('supervisor job timed out')
-                    if job['state'] != 'ready_for_review':
-                        raise RuntimeError(f"job {jid} ended {job['state']}: {job['reason']}")
-                    receipt = verified_receipt(conn, jid, state / 'repos' / 'proctor-sample.git', retired_attempt=retired_attempt, expected_release=staged_release)
-                    if staged_release is not None:
-                        verify_runtime(runtime, staged_release, env)
-                    if retired_id is not None:
-                        remaining = cmd('docker', 'ps', '-aq', '--no-trunc', '--filter', f'id={retired_id}', capture_output=True).stdout.split()
-                        missing = subprocess.run(['docker', 'inspect', '--type', 'container', retired_id], capture_output=True, text=True, timeout=20)
-                        if remaining or missing.returncode == 0 or not re.search(r'No such (?:object|container)', missing.stderr, re.I):
-                            raise RuntimeError('retired full ID still exists or Docker disappearance is unconfirmed')
-                        with (root / 'supervisor.log').open(encoding='utf-8', errors='replace') as observed_log:
-                            removal_lines = [line for line in observed_log if line == f'REHEARSAL_REMOVED {retired_id}\n']
-                        if len(removal_lines) != 1:
-                            raise RuntimeError('expected exactly one successful non-forced removal by full ID')
-                        if restarted.poll() is not None:
-                            raise RuntimeError(f'restarted supervisor exited unexpectedly: {restarted.returncode}')
-                        print(f'Crash rehearsal: retired {retired_id}; one recovery and all stages passed', flush=True)
-                finally:
-                    conn.close()
+                        conn.close()
+                if prior_package is None:
+                    receipt = execute_job(staged_release)
+                else:
+                    def revalidate(original, expected_release):
+                        conn = db.connect_readonly(state / 'db/proctor.db')
+                        try:
+                            return verified_receipt(conn, original['job_id'], state / 'repos' / 'proctor-sample.git', expected_release=expected_release)
+                        finally:
+                            conn.close()
+                    receipt = checked_activation_lifecycle(runtime / 'proctor', candidate / 'proctor', etc, state,
+                        prior_release, staged_release, root / 'backups', services, execute_job, revalidate)
+                    activation_done = True
             except BaseException:
                 for name, stream in (('supervisor', log), ('broker', broker_log)):
                     stream.flush()
@@ -600,17 +688,31 @@ claude_binary = "/bin/false"
                 log.close()
                 broker_log.close()
         finally:
-            cleanup_containers(jid)
+            failed = sys.exc_info()[0] is not None
+            cleanup_job_containers(job_ids)
             cleanup_accounts(created, cmd)
-            workspace.safe = prior_package is None or activation_done
-    # Exclusive create occurs only after all evidence gates and cleanup succeed.
-    fd = os.open(receipt_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-    with os.fdopen(fd, 'w') as out:
-        if os.environ.get('SUDO_UID') and os.environ.get('SUDO_GID'):
-            os.fchown(out.fileno(), int(os.environ['SUDO_UID']), int(os.environ['SUDO_GID']))
-        json.dump(receipt, out, sort_keys=True)
-        out.write('\n')
-    print(json.dumps(receipt, sort_keys=True))
+            workspace.safe = prior_package is None or (activation_done and not failed)
+    # Publish only after workspace cleanup: link a complete private file without
+    # replacing an existing destination, even if another writer wins the race.
+    serialized = json.dumps(receipt, sort_keys=True) + '\n'
+    fd, temporary = tempfile.mkstemp(prefix='.proctor-receipt-', dir=Path(receipt_path).parent)
+    published = False
+    try:
+        with os.fdopen(fd, 'w') as out:
+            if os.environ.get('SUDO_UID') and os.environ.get('SUDO_GID'):
+                os.fchown(out.fileno(), int(os.environ['SUDO_UID']), int(os.environ['SUDO_GID']))
+            out.write(serialized)
+        os.link(temporary, receipt_path)
+        published = True
+    finally:
+        try:
+            os.unlink(temporary)
+        except OSError:
+            if not published:
+                raise
+            # Publication already succeeded; an orphaned complete private file
+            # must not turn success into an exception after the commit point.
+    print(serialized, end='')
 
 
 def main():
