@@ -29,6 +29,49 @@ def enough_real_disk():
 
 
 class ServiceBoundaryTests(unittest.TestCase):
+    def test_fast_driver_guard_logs_unrelated_error_and_holds_uncertain_launch(self):
+        self.invoke('''
+import sqlite3, subprocess, sys
+from unittest import mock
+sys.path.insert(0,sys.argv[1])
+import hosted_jobfill_pair as hosted
+from proctor import db, supervisor
+from proctor.running_pair import RunningPairSupervisor
+image='sha256:'+'a'*64
+conn=sqlite3.connect(':memory:',isolation_level=None); conn.row_factory=sqlite3.Row; db.init(conn)
+conn.execute("INSERT INTO jobs(id,project,title,goal,acceptance,harness,state,created_at,notify,step,attempt_seq,deadline,image) VALUES ('j-one','example','t','g','[]','mock','preparing',1,0,'baseline',0,9999999999,?)",(image,))
+gate=RunningPairSupervisor.__new__(RunningPairSupervisor); gate.conn=conn; gate.mock_skill_worker=False
+gate.settings={'runner':{'uid':12345,'reviewed_image_id':image}}
+hosted._retain_hosted_pair(gate,reviewed_image_id=image)
+def unrelated(job): raise ValueError('unrelated evidence')
+with mock.patch.object(supervisor.log,'exception') as logged:
+    assert gate.guard(db.job(conn,'j-one'),unrelated) is None
+    assert logged.call_count==1
+assert db.meta(db.job(conn,'j-one'))['last_error']=='unrelated evidence'
+assert conn.execute("SELECT count(*) FROM events WHERE kind='error'").fetchone()[0]==1
+calls=[]
+def docker(*args,**kwargs):
+    calls.append(args)
+    raise subprocess.TimeoutExpired('docker',120)
+project={'runner':{'tmp_size':'1m','memory':'1g','cpus':1,'pids':32}}
+with mock.patch.object(supervisor,'docker_daemon_id',return_value='daemon'), \\
+     mock.patch.object(supervisor,'docker',side_effect=docker), \\
+     mock.patch.object(supervisor,'proctor_gid',return_value=123), \\
+     mock.patch.object(supervisor,'record_attempt'), mock.patch.object(supervisor.log,'exception') as logged:
+    job=db.job(conn,'j-one')
+    gate.guard(job,lambda current: gate.launch(current,project,'baseline','checks',[],{}))
+    assert logged.call_count==1
+    try: hosted._driver_snapshot(gate,['j-one'],'baseline','daemon')
+    except RuntimeError: pass
+    else: raise AssertionError('uncertain launch accepted')
+assert len(calls)==1 and calls[0][0]=='create'
+assert conn.execute('SELECT count(*) FROM attempts').fetchone()[0]==1
+assert conn.execute('SELECT container_id FROM detached_launches').fetchone()[0] is None
+assert conn.execute("SELECT count(*) FROM events WHERE kind='error'").fetchone()[0]==2
+assert db.meta(db.job(conn,'j-one'))['internal_errors']==2
+conn.close()
+''')
+
     def test_fast_detached_reviewed_image_claim_after_daemon_read(self):
         self.invoke('''
 import sqlite3, subprocess, sys
@@ -60,8 +103,9 @@ for drift in (True, False):
         try:
             launch=lambda current: gate.launch(current,project,'worker-r0','worker',[],{})
             result=gate.guard(job,launch) if drift else launch(job)
-        except (ValueError,RuntimeError,supervisor.Blocked):
+        except (ValueError,RuntimeError,supervisor.Blocked) as exc:
             if not drift: raise
+            assert isinstance(exc, hosted._HostedLaunchInvariant), repr(exc)
         else:
             if drift: raise AssertionError('image drift accepted')
             assert result=='j-one-a1'
@@ -702,12 +746,17 @@ from unittest import mock
 sys.path.insert(0,sys.argv[1])
 import hosted_jobfill_pair as hosted
 import jobfill_pair_lab as lab
-from proctor import supervisor
+from proctor import common, db, supervisor
 ack='I own this disposable Docker daemon'; jobs=['one','two']; events=[]
-ctx={'jobs':jobs}; joined={'validation_job':'join','commit':'a'*40,'parents':['b'*40,'c'*40], 'landing_allowed':False}
+image='sha256:'+'a'*64; other='sha256:'+'b'*64
+ctx={'jobs':jobs,'reviewed_image_id':image}; joined={'validation_job':'join','commit':'a'*40,'parents':['b'*40,'c'*40], 'landing_allowed':False}
+rows={j:{'image':image} for j in (*jobs,'join')}
+disk_settings={'runner':{'reviewed_image_id':image}}
+settings_patch=mock.patch.object(common,'load_settings',side_effect=lambda: disk_settings); settings_patch.start()
+job_patch=mock.patch.object(db,'job',side_effect=lambda conn,jid: rows.get(jid)); job_patch.start()
 class Conn:
     def execute(self,*args): return [('example','k1','n1','one',6),('example','k2','n2','two',6)]
-gate=SimpleNamespace(pair=jobs,conn=Conn(),_hosted_join_container=('daemon','7'*64))
+gate=SimpleNamespace(pair=jobs,conn=Conn(),settings={'runner':{'reviewed_image_id':image}},_hosted_join_container=('daemon','7'*64))
 def pin(jid,cid): return ({'id':jid},(jid+'-a',),(cid*64,))
 pairs=[[pin('one','1'),pin('two','2')],[pin('one','3'),pin('two','4')],
        [pin('one','5'),pin('two','6')],[pin('join','7')]]
@@ -770,6 +819,38 @@ with mock.patch.object(hosted,'_require_fresh_interpreter'), mock.patch.object(h
     except RuntimeError: pass
     else: raise AssertionError('daemon-call final claim drift accepted')
 assert gate.conn.drift
+# Each mutation happens inside the final daemon read, after joined verification.
+for mutation in ('one','two','join','missing','settings','disk_settings','disk_delete','delete_pin','context_delete','all_changed'):
+    pairs[:]=[[pin('one','1'),pin('two','2')],[pin('one','3'),pin('two','4')],
+              [pin('one','5'),pin('two','6')],[pin('join','7')]]
+    rows.clear(); rows.update({j:{'image':image} for j in (*jobs,'join')})
+    gate.conn=Conn(); gate.settings={'runner':{'reviewed_image_id':image}}
+    disk_settings['runner']={'reviewed_image_id':image}
+    ctx['reviewed_image_id']=image; events.clear(); mutated=[]
+    def mutate_daemon():
+        if events and events[-1]=='joined-collect':
+            mutated.append(True)
+            if mutation in ('one','two','join'): rows[mutation]['image']=other
+            elif mutation=='missing': del rows['one']
+            elif mutation=='settings': gate.settings['runner']['reviewed_image_id']=other
+            elif mutation=='disk_settings': disk_settings['runner']['reviewed_image_id']=other
+            elif mutation=='disk_delete': del disk_settings['runner']['reviewed_image_id']
+            elif mutation=='delete_pin': del gate.settings['runner']['reviewed_image_id']
+            elif mutation=='context_delete': del ctx['reviewed_image_id']
+            else:
+                ctx['reviewed_image_id']=other; gate.settings['runner']['reviewed_image_id']=other
+                for row in rows.values(): row['image']=other
+        return 'daemon'
+    with mock.patch.object(hosted,'_require_fresh_interpreter'), mock.patch.object(hosted,'_reviewed_image_preflight',return_value=image), \\
+         mock.patch.object(hosted,'prepare',side_effect=prepare), mock.patch.object(hosted,'first_broker',side_effect=broker), \\
+         mock.patch.object(hosted,'baseline_reopen',side_effect=reopen), mock.patch.object(supervisor,'docker_daemon_id',side_effect=mutate_daemon), \\
+         mock.patch.object(hosted,'_driver_wait',side_effect=wait), mock.patch.object(lab,'tick_jobfill_pair_docker',side_effect=barrier), \\
+         mock.patch.object(hosted,'advance_sibling_checks',side_effect=advance):
+        try: hosted.run_docker_once('/private',disposable_ack=ack)
+        except (RuntimeError, ValueError): pass
+        else: raise AssertionError('final image drift accepted: '+mutation)
+    assert mutated, mutation
+job_patch.stop(); settings_patch.stop()
 ''')
 
     def invoke(self, script, timeout=90):

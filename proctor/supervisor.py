@@ -1698,7 +1698,7 @@ class Supervisor:
         except ProjectError as e:
             self.finish(job["id"], "blocked_environment", f"project registry: {e}")
         except Exception as e:
-            if getattr(self, "_lab_fail_closed", False):
+            if isinstance(e, getattr(self, "_lab_launch_invariant_exception", ())):
                 raise
             log.exception("job %s", job["id"])
             j = db.job(self.conn, job["id"])

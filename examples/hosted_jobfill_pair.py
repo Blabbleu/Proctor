@@ -341,26 +341,36 @@ def _verify_reviewed_job_images(conn, context, ids):
             raise RuntimeError('hosted job runner image changed')
 
 
+class _HostedLaunchInvariant(ValueError):
+    """A reviewed-image detached launch invariant failed in this fixture."""
+
+
 def _bind_reviewed_detached(gate, image):
     """Bind this lab's detached claims to the reviewed local runner image."""
     from proctor import supervisor
 
+    def check_pin():
+        try:
+            _check_reviewed_pin({'reviewed_image_id': image}, gate.settings)
+        except ValueError as exc:
+            raise _HostedLaunchInvariant(str(exc)) from exc
+
     def prepare(job, project, args):
-        _check_reviewed_pin({'reviewed_image_id': image}, gate.settings)
+        check_pin()
         if job['image'] != image or args[-4] != image or args[0] != 'create':
-            raise ValueError('hosted detached runner image changed')
+            raise _HostedLaunchInvariant('hosted detached runner image changed')
         args.insert(1, '--pull=never')
         expected = tuple(args)
         policy = supervisor._policy_digest(project, gate.settings)
         def verify(current, actual):
-            _check_reviewed_pin({'reviewed_image_id': image}, gate.settings)
+            check_pin()
             if (current is None or current['image'] != image or job['image'] != image
                     or tuple(actual) != expected or actual.count('--pull=never') != 1
                     or supervisor._policy_digest(project, gate.settings) != policy):
-                raise ValueError('hosted detached runner claim changed')
+                raise _HostedLaunchInvariant('hosted detached runner claim changed')
         return verify
     gate._lab_detached_prepare = prepare
-    gate._lab_fail_closed = True
+    gate._lab_launch_invariant_exception = _HostedLaunchInvariant
 
 
 def _retain_hosted_pair(gate, *, reviewed_image_id=None):
@@ -974,7 +984,7 @@ def run_docker_once(root, *, disposable_ack=None, reviewed_image_id=None, wait_s
     image = _reviewed_image_preflight(reviewed_image_id, inspect)
     context = prepare(root, runner_uid=runner_uid, reviewed_image_id=image)
     first_broker(context, disposable_ack=disposable_ack)
-    from proctor import supervisor
+    from proctor import common, supervisor
     from jobfill_pair_lab import tick_jobfill_pair_docker
     with baseline_reopen(context, disposable_ack=disposable_ack) as gate:
         jobs = tuple(context['jobs'])
@@ -1004,6 +1014,14 @@ def run_docker_once(root, *, disposable_ack=None, reviewed_image_id=None, wait_s
             raise RuntimeError('phase container identity collision; held')
         result = advance_sibling_checks(gate, context, phase='joined-collect', disposable_ack=disposable_ack)
         current_daemon = supervisor.docker_daemon_id()
+        # Bind the final reads to the original reviewed image, not the mutable
+        # handoff context or a settings object that can drift along with it.
+        if context.get('reviewed_image_id') != image:
+            raise RuntimeError('reviewed image handoff changed; held')
+        pinned = {'reviewed_image_id': image}
+        _check_reviewed_pin(pinned, gate.settings)
+        _check_reviewed_pin(pinned, common.load_settings())
+        _verify_reviewed_job_images(gate.conn, pinned, [*jobs, jid])
         current_claims = [tuple(r) for r in gate.conn.execute(
             'SELECT project,key,nonce,job,bytes FROM workflow_disk_claims ORDER BY job')]
         if result != joined or current_daemon != daemon or current_claims != claims:
