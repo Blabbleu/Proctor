@@ -78,6 +78,7 @@ def checked_activation_lifecycle(current, candidate, etc, state, prior, expected
                                  services, job, revalidate, acknowledge=None):
     """Exercise both releases against the same ledger before returning a receipt."""
     from proctor import db, project_update
+    from proctor.ledger_contract import parse_planner_state
     ledger = Path(state) / 'db/proctor.db'
     st = ledger.stat()
     identity = (st.st_dev, st.st_ino)
@@ -104,16 +105,16 @@ def checked_activation_lifecycle(current, candidate, etc, state, prior, expected
     planner_state = Path(state) / 'orch/proctor-sample/state.json'
     try:
         planner_bytes = planner_state.read_bytes()
-        handled = json.loads(planner_bytes)['handled'][first['job_id']]
+        handled = parse_planner_state(planner_bytes)['handled'][first['job_id']]
         conn = db.connect_readonly(ledger)
         try:
             row = conn.execute('SELECT project,title FROM jobs WHERE id=?', (first['job_id'],)).fetchone()
         finally:
             conn.close()
-        if (not row or row['project'] != 'proctor-sample' or handled['outcome'] != 'noted'
+        if (not row or row['project'] != 'proctor-sample' or 'ts' not in handled or handled['outcome'] != 'noted'
                 or handled['note'] != ACTIVATION_NOTE or handled['title'] != row['title']):
             raise ValueError('planner acknowledgement mismatch')
-    except (OSError, KeyError, TypeError, ValueError) as exc:
+    except (OSError, KeyError, TypeError, ValueError, RecursionError, OverflowError) as exc:
         raise RuntimeError('planner acknowledgement invalid') from exc
     services.idle()
     before = snapshot()

@@ -242,7 +242,7 @@ st = os.stat(ledger)
 print('ACTIVATION_CHILD '+json.dumps({'module':module,'sha256':hashlib.sha256(pathlib.Path(module).read_bytes()).hexdigest(),'ledger':[st.st_dev,st.st_ino]}),flush=True)
 if role == 'supervisor': print('startup recovery complete',flush=True)
 if mode == 'silent': time.sleep(10)
-time.sleep(10)
+time.sleep(300)  # remain healthy until the test stops the synthetic service
 '''
             if self.modes[role] == 'silent':
                 code = 'import time; time.sleep(10)'
@@ -392,13 +392,18 @@ time.sleep(10)
         activations = iter([{'status': 'updated', 'previous': str(self.root / 'prior')},
                             {'status': 'current'},
                             {'status': 'updated'}])
-        jobs = iter([{'job_id': 'j0101-abcdef'}, {'job_id': 'j0101-123456'}])
-        with mock.patch.object(hosted, 'activate_staged', side_effect=lambda *args: next(activations)):
-            with self.assertRaises((RuntimeError, ValueError)):
+        job = mock.Mock(return_value={'job_id': 'j0101-abcdef'})
+        revalidate = mock.Mock()
+        with mock.patch.object(hosted, 'activate_staged', side_effect=lambda *args: next(activations)) as activate:
+            with self.assertRaisesRegex(RuntimeError, 'planner acknowledgement required'):
                 hosted.checked_activation_lifecycle(
                     self.runtime / 'proctor', self.root / 'candidate', self.root / 'etc',
                     self.root / 'state', 'old', 'new', self.root / 'backups', service,
-                    lambda release: next(jobs), lambda receipt, release: receipt)
+                    job, revalidate)
+        self.assertEqual(activate.call_count, 2)
+        job.assert_called_once_with('new')
+        service.idle.assert_not_called()
+        revalidate.assert_not_called()
 
     def test_actual_handled_cli_refuses_disabled_orchestrator(self):
         # Explicitly synthetic terminal history; this is not a worker execution.
@@ -459,15 +464,102 @@ time.sleep(10)
                     if failure == 'revalidate':
                         raise RuntimeError('revalidation failed')
                     return receipt
+                messages = {'first': 'job failed', 'second': 'job failed',
+                            'duplicate': 'reversal job must be distinct', 'revalidate': 'revalidation failed'}
                 with mock.patch.object(hosted, 'activate_staged', side_effect=activate):
-                    with self.assertRaises((RuntimeError, ValueError)):
+                    with self.assertRaisesRegex((RuntimeError, ValueError), messages[failure]):
                         hosted.checked_activation_lifecycle(self.runtime / 'proctor', self.root / 'candidate',
                             self.root / 'etc', self.root / 'state', 'old', 'new', self.root / 'backups',
                             service, job, revalidate, acknowledge)
-                if failure == 'first':
-                    self.assertNotIn(('activate', 'new', 'old'), calls)
-                if failure in ('second', 'duplicate'):
-                    self.assertNotIn(('revalidate', 'new'), calls)
+                expected_calls = [('activate', 'old', 'new'), ('activate', 'old', 'new'), ('job', 'new')]
+                if failure != 'first':
+                    expected_calls += [('activate', 'new', 'old'), ('job', 'old')]
+                if failure == 'revalidate':
+                    expected_calls += [('revalidate', 'new')]
+                self.assertEqual(calls, expected_calls)
+
+    def test_lifecycle_rejects_ambiguous_planner_acknowledgements(self):
+        self.synthetic_acknowledger()  # synthetic ledger row; no CLI call in these controls
+        path = self.root / 'state/orch/proctor-sample/state.json'
+        path.parent.mkdir(parents=True, exist_ok=True)
+        row = {'outcome': 'noted', 'note': hosted.ACTIVATION_NOTE, 'title': 't', 'ts': 123.0}
+        def encoded(record):
+            return json.dumps({'handled': {'j0101-abcdef': record}}).encode()
+        valid = encoded(row)
+        cases = {
+            'duplicate': valid.replace(b'"outcome": "noted"', b'"outcome": "other", "outcome": "noted"'),
+            'nan': valid.replace(b'123.0', b'NaN'),
+            'overflow': valid.replace(b'123.0', b'1e999'),
+            'unrelated nonfinite': valid.replace(b'"handled":', b'"extra": -Infinity, "handled":'),
+            'utf16': valid.decode().encode('utf-16'),
+            'utf32': valid.decode().encode('utf-32'),
+            'missing timestamp': encoded({k: v for k, v in row.items() if k != 'ts'}),
+            'boolean timestamp': encoded(dict(row, ts=True)),
+            'string timestamp': encoded(dict(row, ts='123')),
+            'wrong outcome': encoded(dict(row, outcome='other')),
+            'wrong note': encoded(dict(row, note='other')),
+            'wrong title': encoded(dict(row, title='other')),
+            'wrong job': json.dumps({'handled': {'j0101-123456': row}}).encode(),
+        }
+        for name, raw in cases.items():
+            with self.subTest(name=name):
+                calls = []
+                service = mock.Mock(healthy=mock.Mock(return_value=True), processes=[object()])
+                def activate(*args):
+                    calls.append('activate')
+                    return {'status': 'current'} if len(calls) == 2 else {'status': 'updated', 'previous': 'prior'}
+                def job(release):
+                    calls.append('job:' + release)
+                    return {'job_id': 'j0101-abcdef' if release == 'new' else 'j0101-123456'}
+                def acknowledge(receipt):
+                    calls.append('acknowledge')
+                    path.write_bytes(raw)
+                def revalidate(receipt, release):
+                    calls.append('revalidate')
+                    return receipt
+                with mock.patch.object(hosted, 'activate_staged', side_effect=activate):
+                    with self.assertRaisesRegex(RuntimeError, 'planner acknowledgement invalid'):
+                        hosted.checked_activation_lifecycle(self.runtime / 'proctor', self.root / 'candidate',
+                            self.root / 'etc', self.root / 'state', 'old', 'new', self.root / 'backups',
+                            service, job, revalidate, acknowledge)
+                self.assertEqual(calls, ['activate', 'activate', 'job:new', 'acknowledge'])
+                service.idle.assert_not_called()
+
+    def test_lifecycle_refuses_planner_bytes_changed_at_each_later_phase(self):
+        acknowledge_cli = self.synthetic_acknowledger()
+        path = self.root / 'state/orch/proctor-sample/state.json'
+        for phase in ('reverse', 'second'):
+            with self.subTest(phase=phase):
+                calls = []
+                service = mock.Mock(healthy=mock.Mock(return_value=True), processes=[object()])
+                def activate(*args):
+                    calls.append('activate:' + args[4] + ':' + args[5])
+                    if len(calls) == 2:
+                        return {'status': 'current'}
+                    if args[4] == 'new' and phase == 'reverse':
+                        path.write_bytes(path.read_bytes() + b' ')
+                    return {'status': 'updated', 'previous': 'prior'}
+                def job(release):
+                    calls.append('job:' + release)
+                    if release == 'old' and phase == 'second':
+                        path.write_bytes(path.read_bytes() + b' ')
+                    return {'job_id': 'j0101-abcdef' if release == 'new' else 'j0101-123456'}
+                def acknowledge(receipt):
+                    calls.append('acknowledge')
+                    acknowledge_cli(receipt)
+                def revalidate(*args):
+                    calls.append('revalidate')
+                with mock.patch.object(hosted, 'activate_staged', side_effect=activate):
+                    with self.assertRaisesRegex(RuntimeError, 'reversal changed planner state' if phase == 'reverse'
+                                                else 'second job changed planner state'):
+                        hosted.checked_activation_lifecycle(self.runtime / 'proctor', self.root / 'candidate',
+                            self.root / 'etc', self.root / 'state', 'old', 'new', self.root / 'backups',
+                            service, job, revalidate, acknowledge)
+                expected_calls = ['activate:old:new', 'activate:old:new', 'job:new', 'acknowledge', 'activate:new:old']
+                if phase == 'second':
+                    expected_calls.append('job:old')
+                self.assertEqual(calls, expected_calls)
+                service.idle.assert_called_once_with()
 
     def test_reversal_refuses_changed_ledger(self):
         acknowledge = self.synthetic_acknowledger()
