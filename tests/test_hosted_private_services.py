@@ -11,6 +11,16 @@ from examples import hosted_first_run as hosted
 from proctor import db
 
 
+def synthetic_observed_job(job):
+    """Isolate other lifecycle controls from the separately tested busy planner."""
+    def run(release, observe=None):
+        if observe is not None:
+            with mock.patch.object(hosted, 'observe_busy_reversal', side_effect=lambda *args: args[-1]):
+                observe('j0101-abcdef')
+        return job(release)
+    return run
+
+
 class ReceiptPublicationTest(unittest.TestCase):
     def setUp(self):
         self.temp = self.enterContext(tempfile.TemporaryDirectory())
@@ -306,7 +316,7 @@ class PrivateServicesTest(unittest.TestCase):
                 def run():
                     with mock.patch.object(hosted, 'activate_staged', side_effect=activate):
                         return hosted.checked_activation_lifecycle(current, self.root / 'candidate', etc, state,
-                            'old', 'new', self.root / 'backups', service, job, revalidate, acknowledge)
+                            'old', 'new', self.root / 'backups', service, synthetic_observed_job(job), revalidate, acknowledge)
                 if case == 'valid':
                     self.assertEqual(run(), {'job_id': 'j0101-abcdef'})
                 else:
@@ -415,6 +425,76 @@ time.sleep(300)  # remain healthy until the test stops the synthetic service
         self.assertEqual(len(self.spawned), 6)
         self.assertTrue(all(p.poll() is not None for p in self.spawned[:4]))
 
+    def test_busy_observation_holds_on_missed_window_and_drift(self):
+        from proctor import project_update
+        jid = 'j0101-abcdef'
+        self.conn.execute("INSERT INTO jobs(id,project,title,goal,acceptance,harness,state,created_at) VALUES(?,?,?,?,?,?,?,?)",
+                          (jid, 'proctor-sample', 't', 'g', '[]', 'mock', 'queued', 0))
+        backups = self.root / 'backups'
+        backups.mkdir()
+        recovery = backups / 'receipt.json'
+        recovery.write_bytes(b'recovery')
+        current, previous = self.root / 'current/proctor', self.root / 'previous/proctor'
+        current.parent.mkdir()
+        previous.parent.mkdir()
+        current.mkdir()
+        previous.mkdir()
+        for case in ('advance', 'missed', 'terminal_during', 'other_busy', 'not_busy',
+                     'recovery', 'release', 'process', 'unhealthy'):
+            with self.subTest(case=case):
+                self.conn.execute("UPDATE jobs SET state='queued' WHERE id=?", (jid,))
+                recovery.write_bytes(b'recovery')
+                service = mock.Mock(healthy=mock.Mock(return_value=True), processes=[object(), object()])
+                versions = {current: 'new', previous: 'old'}
+                def plan(*args):
+                    if case == 'advance':
+                        self.conn.execute("UPDATE jobs SET state='preparing' WHERE id=?", (jid,))
+                    elif case == 'terminal_during':
+                        self.conn.execute("UPDATE jobs SET state='ready_for_review' WHERE id=?", (jid,))
+                    elif case == 'recovery':
+                        recovery.write_bytes(b'changed')
+                    elif case == 'release':
+                        versions[current] = 'altered'
+                    elif case == 'process':
+                        service.processes = [object(), object()]
+                    elif case == 'unhealthy':
+                        service.healthy.return_value = False
+                    return {'status': 'compatible' if case == 'not_busy' else 'busy',
+                            'busy': {'nonterminal_jobs': 0 if case == 'other_busy' else 1,
+                                     'workflow_pending': 1}}
+                if case == 'missed':
+                    self.conn.execute("UPDATE jobs SET state='ready_for_review' WHERE id=?", (jid,))
+                with mock.patch.object(project_update, 'payload', side_effect=lambda p: versions[p]), \
+                     mock.patch.object(project_update, 'plan', side_effect=plan):
+                    args = (current, previous, self.root / 'etc', self.root / 'state',
+                            'old', 'new', backups, service, jid)
+                    if case == 'advance':
+                        self.assertEqual(hosted.observe_busy_reversal(*args), jid)
+                    else:
+                        with self.assertRaises(RuntimeError):
+                            hosted.observe_busy_reversal(*args)
+                service.idle.assert_not_called()
+                service.stop.assert_not_called()
+                service.start.assert_not_called()
+
+    def test_busy_observer_is_mandatory_and_bound_to_first_receipt(self):
+        self.synthetic_acknowledger()
+        service = mock.Mock(healthy=mock.Mock(return_value=True), processes=[object(), object()])
+        for observed in (None, 'j0101-123456'):
+            with self.subTest(observed=observed):
+                activations = iter([{'status': 'updated', 'previous': 'prior'}, {'status': 'current'}])
+                def job(release, observe=None):
+                    if observed is not None:
+                        observe(observed)
+                    return {'job_id': 'j0101-abcdef'}
+                with mock.patch.object(hosted, 'activate_staged', side_effect=lambda *a: next(activations)), \
+                     mock.patch.object(hosted, 'observe_busy_reversal', side_effect=lambda *a: a[-1]), \
+                     mock.patch.object(hosted, 'verify_attempt_releases'):
+                    with self.assertRaisesRegex(RuntimeError, 'busy observation'):
+                        hosted.checked_activation_lifecycle(self.runtime / 'proctor', self.root / 'candidate',
+                            self.root / 'etc', self.root / 'state', 'old', 'new', self.root / 'backups',
+                            service, job, mock.Mock(), mock.Mock())
+
     # These older lifecycle fixtures synthesize jobs without launch records;
     # the policy-evidence test above exercises the real verifier separately.
     @mock.patch.object(hosted, 'verify_attempt_releases', new=lambda *args: None)
@@ -442,14 +522,17 @@ time.sleep(300)  # remain healthy until the test stops the synthetic service
         events, ids = [], []
         state_bytes = []
         identity = self.ledger.stat().st_ino
-        def job(expected):
+        def job(expected, observe=None):
             self.assertEqual(release_id(current), expected)
             if ids:
                 self.assertEqual((state / 'orch/proctor-sample/state.json').read_bytes(), state_bytes[0])
             jid = 'j0101-abcdef' if not ids else 'j0101-123456'
             ids.append(jid)
             self.conn.execute("INSERT INTO jobs(id,project,title,goal,acceptance,harness,state,created_at) VALUES(?,?,?,?,?,?,?,?)",
-                              (jid, 'proctor-sample', 't', 'g', '[]', 'mock', 'ready_for_review', 0))
+                              (jid, 'proctor-sample', 't', 'g', '[]', 'mock', 'queued', 0))
+            if observe is not None:
+                observe(jid)
+            self.conn.execute("UPDATE jobs SET state='ready_for_review' WHERE id=?", (jid,))
             events.append(('job', expected, jid))
             return {'job_id': jid}
         def acknowledge(receipt):
@@ -528,7 +611,7 @@ time.sleep(300)  # remain healthy until the test stops the synthetic service
                     mock.patch.object(hosted, 'verify_attempt_releases'):
                 return hosted.checked_activation_lifecycle(current, self.root / 'candidate',
                     self.root / 'etc', self.root / 'state', 'old', 'new', self.root / 'backups',
-                    service, job, revalidate, acknowledge)
+                    service, synthetic_observed_job(job), revalidate, acknowledge)
         return run, calls
 
     def test_lifecycle_refuses_changed_installed_reader_before_first_job(self):
@@ -581,7 +664,7 @@ time.sleep(300)  # remain healthy until the test stops the synthetic service
                 hosted.checked_activation_lifecycle(
                     self.runtime / 'proctor', self.root / 'candidate', self.root / 'etc',
                     self.root / 'state', 'old', 'new', self.root / 'backups', service,
-                    job, revalidate)
+                    synthetic_observed_job(job), revalidate)
         self.assertEqual(activate.call_count, 2)
         job.assert_called_once_with('new')
         service.idle.assert_not_called()
@@ -653,7 +736,7 @@ time.sleep(300)  # remain healthy until the test stops the synthetic service
                     with self.assertRaisesRegex((RuntimeError, ValueError), messages[failure]):
                         hosted.checked_activation_lifecycle(self.runtime / 'proctor', self.root / 'candidate',
                             self.root / 'etc', self.root / 'state', 'old', 'new', self.root / 'backups',
-                            service, job, revalidate, acknowledge)
+                            service, synthetic_observed_job(job), revalidate, acknowledge)
                 expected_calls = [('activate', 'old', 'new'), ('activate', 'old', 'new'), ('job', 'new')]
                 if failure != 'first':
                     expected_calls += [('activate', 'new', 'old'), ('job', 'old')]
@@ -705,7 +788,7 @@ time.sleep(300)  # remain healthy until the test stops the synthetic service
                     with self.assertRaisesRegex(RuntimeError, 'planner acknowledgement invalid'):
                         hosted.checked_activation_lifecycle(self.runtime / 'proctor', self.root / 'candidate',
                             self.root / 'etc', self.root / 'state', 'old', 'new', self.root / 'backups',
-                            service, job, revalidate, acknowledge)
+                            service, synthetic_observed_job(job), revalidate, acknowledge)
                 self.assertEqual(calls, ['activate', 'activate', 'job:new', 'acknowledge'])
                 service.idle.assert_not_called()
 
@@ -739,7 +822,7 @@ time.sleep(300)  # remain healthy until the test stops the synthetic service
                                                 else 'second job changed planner state'):
                         hosted.checked_activation_lifecycle(self.runtime / 'proctor', self.root / 'candidate',
                             self.root / 'etc', self.root / 'state', 'old', 'new', self.root / 'backups',
-                            service, job, revalidate, acknowledge)
+                            service, synthetic_observed_job(job), revalidate, acknowledge)
                 expected_calls = ['activate:old:new', 'activate:old:new', 'job:new', 'acknowledge', 'activate:new:old']
                 if phase == 'second':
                     expected_calls.append('job:old')
@@ -815,7 +898,7 @@ time.sleep(300)  # remain healthy until the test stops the synthetic service
                 with mock.patch.object(hosted, 'activate_staged', side_effect=activate):
                     def run():
                         return hosted.checked_activation_lifecycle(current, self.root / 'candidate', etc, state,
-                            'old', 'new', self.root / 'backups', service, job, revalidate, acknowledge)
+                            'old', 'new', self.root / 'backups', service, synthetic_observed_job(job), revalidate, acknowledge)
                     if kind == 'valid':
                         self.assertEqual(run(), {'job_id': first})
                         self.assertEqual(self.conn.execute('SELECT count(*) FROM jobs').fetchone()[0], 2)
@@ -846,7 +929,7 @@ time.sleep(300)  # remain healthy until the test stops the synthetic service
             with self.assertRaisesRegex(RuntimeError, 'ledger'):
                 hosted.checked_activation_lifecycle(self.runtime / 'proctor', self.root / 'candidate',
                     self.root / 'etc', self.root / 'state', 'old', 'new', self.root / 'backups',
-                    service, job, mock.Mock(), acknowledge)
+                    service, synthetic_observed_job(job), mock.Mock(), acknowledge)
         self.assertEqual(job.call_count, 1)
 
     def test_cleanup_tracks_both_jobs_and_checks_for_unknown_containers(self):

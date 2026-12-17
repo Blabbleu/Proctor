@@ -104,7 +104,16 @@ class HostedStagedRuntimeTest(unittest.TestCase):
                                         'mock', '--mock', 'good', '--quiet'], env=env, cwd=runtime,
                                        capture_output=True, text=True, timeout=30)
             self.assertEqual(submitted.returncode, 0, submitted.stderr)
-            self.assertEqual(json.loads(submitted.stdout)['state'], 'queued')
+            payload = json.loads(submitted.stdout)
+            self.assertEqual(payload['state'], 'queued')
+            hooks.processes = [object(), object()]
+            before_observation = project_update.contents(conn)
+            observed = hosted.observe_busy_reversal(current, Path(result['previous']), etc, state,
+                                                    old, new, root / 'backups', hooks, payload['id'])
+            self.assertEqual(observed, payload['id'])
+            self.assertEqual(project_update.contents(conn), before_observation)
+            self.assertEqual(hooks.calls[len(calls):], ['healthy', 'healthy'])
+            calls = list(hooks.calls)
             self.assertEqual(conn.execute('SELECT count(*) FROM jobs').fetchone()[0], 1)
             self.assertEqual((state / 'db/proctor.db').stat().st_ino, identity)
             after_submit = project_update.contents(conn)

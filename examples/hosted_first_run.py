@@ -74,6 +74,66 @@ def activate_staged(current, candidate, etc, state, prior, expected, backups, se
 ACTIVATION_NOTE = 'Disposable activation lifecycle acknowledgement'
 
 
+def observe_busy_reversal(current, previous, etc, state, prior, expected, backups, services, jid):
+    """Read-only observation; a missed busy window is a hold, not a pass."""
+    import hashlib
+    import stat
+    from proctor import db, project_update
+    from proctor.common import TERMINAL
+
+    current, previous, backups = Path(current), Path(previous), Path(backups)
+    ledger = Path(state) / 'db/proctor.db'
+    children = list(services.processes)
+    identity = ledger.stat().st_dev, ledger.stat().st_ino
+
+    def check_processes():
+        st = ledger.stat()
+        if ((st.st_dev, st.st_ino) != identity or services.processes != children
+                or not services.healthy()):
+            raise RuntimeError('busy observation services or ledger changed')
+
+    def recovery():
+        entries = []
+        def visit(path):
+            st = path.lstat()
+            if stat.S_ISDIR(st.st_mode):
+                digest = None
+            elif stat.S_ISREG(st.st_mode):
+                digest = hashlib.sha256(path.read_bytes()).hexdigest()
+            else:
+                raise RuntimeError('unsupported recovery entry')
+            entries.append((str(path.relative_to(backups)), st.st_dev, st.st_ino,
+                            st.st_mode, st.st_size, digest))
+            if stat.S_ISDIR(st.st_mode):
+                for child in sorted(path.iterdir()):
+                    visit(child)
+        visit(backups)
+        return entries
+
+    def job_busy():
+        conn = db.connect_readonly(ledger)
+        try:
+            row = conn.execute('SELECT project,state FROM jobs WHERE id=?', (jid,)).fetchone()
+            return bool(row and row['project'] == 'proctor-sample' and row['state'] not in TERMINAL)
+        finally:
+            conn.close()
+
+    check_processes()
+    before = recovery()
+    if (project_update.payload(current) != expected or project_update.payload(previous) != prior
+            or not job_busy()):
+        raise RuntimeError('submitted job busy window missed or release changed')
+    plan = project_update.plan(current, previous, Path(etc), Path(state), prior, backups)
+    if (plan.get('status') != 'busy' or not plan.get('busy', {}).get('nonterminal_jobs')
+            or not job_busy()):
+        raise RuntimeError('submitted job busy reversal not observed')
+    if (project_update.payload(current) != expected or project_update.payload(previous) != prior
+            or recovery() != before):
+        raise RuntimeError('busy observation changed packages or recovery')
+    check_processes()
+    return jid
+
+
 def checked_activation_lifecycle(current, candidate, etc, state, prior, expected, backups,
                                  services, job, revalidate, acknowledge=None):
     """Exercise both releases against the same ledger before returning a receipt."""
@@ -137,7 +197,18 @@ def checked_activation_lifecycle(current, candidate, etc, state, prior, expected
     if repeat.get('status') != 'current' or services.processes != children or not services.healthy():
         raise RuntimeError('activation repeat was not a no-op')
     check_policy()
-    first = job(expected)
+    observations = []
+    def observe(jid):
+        if observations:
+            raise RuntimeError('busy observation repeated')
+        if services.processes != children or not services.healthy():
+            raise RuntimeError('busy observation services changed')
+        observed = observe_busy_reversal(current, Path(forward['previous']), etc, state,
+                                         prior, expected, backups, services, jid)
+        observations.append(observed)
+    first = job(expected, observe)
+    if observations != [first.get('job_id')]:
+        raise RuntimeError('busy observation missing or wrong job identity')
     check_policy()
     check_attempts(first, expected)
     if acknowledge is None:
@@ -673,7 +744,7 @@ claude_binary = "/bin/false"
                                                {'supervisor': env, 'broker': broker_env}, processes)
                     services.start()
                     first = processes[0]
-                def execute_job(expected_release):
+                def execute_job(expected_release, observe=None):
                     nonlocal jid
                     if expected_release is not None:
                         verify_runtime(runtime, expected_release, env)
@@ -684,6 +755,8 @@ claude_binary = "/bin/false"
                     job_ids.append(jid)
                     if payload['state'] != 'queued':
                         raise RuntimeError(f'submit did not queue: {payload}')
+                    if observe is not None:
+                        observe(jid)
                     retired_attempt = retired_id = None
                     if rehearse_start_crash:
                         try:
