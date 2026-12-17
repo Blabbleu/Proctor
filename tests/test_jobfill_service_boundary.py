@@ -53,6 +53,40 @@ for first in ('proctor-foreign', None, ''):
     conn.close()
 ''')
 
+    def test_fast_running_pair_inventory_opt_in_holds_without_cleanup(self):
+        self.invoke('''
+import sqlite3
+from types import SimpleNamespace
+from unittest import mock
+from proctor import db, supervisor
+from proctor.running_pair import RunningPairSupervisor
+for first in ('proctor-foreign', None, ''):
+    conn = sqlite3.connect(':memory:', isolation_level=None)
+    conn.row_factory = sqlite3.Row
+    db.init(conn)
+    gate = RunningPairSupervisor.__new__(RunningPairSupervisor)
+    gate.conn = conn
+    gate.empty_initial_inventory = True
+    calls = []
+    def docker(*args, **kwargs):
+        calls.append(args)
+        assert args[0] == 'ps', args
+        return SimpleNamespace(returncode=1 if first is None else 0,
+                               stdout=(first + '\\n' if first else ''))
+    with mock.patch.object(supervisor, 'docker', side_effect=docker):
+        assert gate.startup_reconcile() is (first == '')
+    assert len(calls) == 1
+    conn.close()
+gate = RunningPairSupervisor.__new__(RunningPairSupervisor)
+with mock.patch.object(supervisor, 'docker', return_value=SimpleNamespace(
+        returncode=0, stdout='proctor-known\\n')) as docker:
+    gate.empty_initial_inventory = True
+    assert gate.startup_inventory({'proctor-known'}) is None
+    gate.empty_initial_inventory = False
+    assert gate.startup_inventory({'proctor-known'}) == set()
+    assert docker.call_count == 2
+''')
+
     @unittest.skipIf(enough_real_disk(), 'requires real filesystem below 25 GiB available')
     def test_fast_real_low_space_refusal(self):
         self.invoke('''
@@ -129,6 +163,159 @@ with tempfile.TemporaryDirectory() as d:
         else: raise AssertionError('replayed handoff accepted')
     assert conn.execute('SELECT id,status,result FROM requests ORDER BY id').fetchall() == before
     conn.close()
+''')
+
+    @unittest.skipUnless(enough_real_disk(), 'requires 25 GiB real available disk')
+    def test_reopen_consumes_transfers_and_launches_two_baselines(self):
+        self.invoke('''
+import sys,tempfile,sqlite3,os
+from pathlib import Path
+from unittest import mock
+sys.path.insert(0,sys.argv[1])
+sys.path.insert(0,str(Path(sys.argv[1]).parent/'tests'))
+import hosted_jobfill_pair as hosted
+with tempfile.TemporaryDirectory() as d:
+    root=Path(d)
+    ctx=hosted.prepare(root)
+    from test_pair_worker_skill import FakeDocker
+    from proctor import supervisor,common,db,private_git_lab
+    from proctor.running_pair import RunningPairSupervisor
+    settings=common.load_settings()
+    assert settings['runner']['uid'] != os.getuid()
+    assert settings['harness']['claude_binary'] == '/bin/false'
+    adapter=FakeDocker(root)
+    with mock.patch.object(supervisor,'docker',side_effect=adapter):
+        hosted.first_broker(ctx, disposable_ack='I own this disposable Docker daemon')
+        assert hasattr(hosted, 'baseline_reopen'), 'missing baseline reopen seam'
+        with hosted.baseline_reopen(ctx, disposable_ack='I own this disposable Docker daemon') as gate:
+            assert type(gate) is RunningPairSupervisor and gate.startup_ready is True
+            rows=[db.job(gate.conn,jid) for jid in ctx['jobs']]
+            assert all(r['step']=='baseline' and r['base_commit']==ctx['base'] for r in rows), [(r['step'],r['reason']) for r in rows]
+            assert len(adapter.starts)==2 and len(set(adapter.starts))==2
+            assert len({r['current_attempt'] for r in rows})==2
+            assert gate.conn.execute('SELECT count(*) FROM running_pair_consumed').fetchone()[0]==2
+            assert gate.side_ledger.execute('SELECT count(*) FROM private_git_stores').fetchone()[0]==2
+            mirrors=[]
+            for row,cid in zip(rows,adapter.starts):
+                claim=gate.conn.execute('SELECT a.job_id,a.id,a.container,d.container_id FROM attempts a JOIN detached_launches d ON d.attempt_id=a.id WHERE a.id=?',(row['current_attempt'],)).fetchone()
+                assert tuple(claim)==(row['id'],row['current_attempt'],row['phase_container'],cid)
+                mirror=gate.job_mirror(row)
+                assert mirror.is_dir() and mirror.parent.name == row['id']
+                assert private_git_lab._git('--git-dir',mirror,'rev-parse','refs/remotes/source/main') == ctx['base']
+                mirrors.append(mirror)
+            assert mirrors[0] != mirrors[1] and mirrors[0].stat().st_ino != mirrors[1].stat().st_ino
+''')
+
+    @unittest.skipUnless(enough_real_disk(), 'requires 25 GiB real available disk')
+    def test_reopened_pair_reaches_existing_docker_barrier(self):
+        self.invoke('''
+import sys,tempfile,subprocess,json,time
+from pathlib import Path
+from unittest import mock
+sys.path.insert(0,sys.argv[1])
+import hosted_jobfill_pair as hosted
+with tempfile.TemporaryDirectory() as d:
+    root=Path(d); ctx=hosted.prepare(root)
+    from proctor import supervisor,db
+    import jobfill_pair_lab as lab
+    from jobfill_lab_transport import LocalTransport
+    class Scripted(LocalTransport):
+        def __call__(self,*args,**kwargs):
+            if args[0]=='ps':
+                assert not self.created
+                return subprocess.CompletedProcess(args,0,'','')
+            if args[0]=='info':
+                return subprocess.CompletedProcess(args,0,'offline-daemon','')
+            result=super().__call__(*args,**kwargs)
+            if args[0]=='inspect' and '.Mounts' in args[-2]:
+                spec=self.created[args[-1]]
+                mounts=[]
+                for i,arg in enumerate(spec[:-1]):
+                    if arg=='-v':
+                        src,dest,mode=spec[i+1].split(':')
+                        mounts.append({'Type':'bind','Source':src,'Destination':dest,'RW':mode=='rw'})
+                result.stdout+='\\t'+json.dumps(mounts)
+            return result
+    conn=hosted._connect(root)
+    roles={jid:db.meta(db.job(conn,jid))['role'] for jid in ctx['jobs']}; conn.close()
+    adapter=Scripted(root, roles, lab.OUTPUTS)
+    try:
+        with mock.patch.object(supervisor,'docker',side_effect=adapter):
+            hosted.first_broker(ctx,disposable_ack='I own this disposable Docker daemon')
+            with hosted.baseline_reopen(ctx,disposable_ack='I own this disposable Docker daemon') as gate:
+                for cid in adapter.starts:
+                    assert adapter.children[cid].wait(timeout=20)==0
+                result=lab.tick_jobfill_pair_docker(gate,wait_seconds=30)
+                assert result['both_alive'] and len(result['ready'])==2
+                assert all((Path(gate.jobfill_release_dirs[jid])/'release').exists() for jid in ctx['jobs'])
+                for cid in adapter.starts[2:]:
+                    assert adapter.children[cid].wait(timeout=20)==0
+    finally:
+        adapter.close()
+''')
+
+    @unittest.skipUnless(enough_real_disk(), 'requires 25 GiB real available disk')
+    def test_second_transfer_payload_drift_holds_before_either_launch(self):
+        self.invoke('''
+import sys,tempfile,sqlite3
+from pathlib import Path
+from unittest import mock
+sys.path.insert(0,sys.argv[1])
+sys.path.insert(0,str(Path(sys.argv[1]).parent/'tests'))
+import hosted_jobfill_pair as hosted
+with tempfile.TemporaryDirectory() as d:
+    root=Path(d); ctx=hosted.prepare(root)
+    from test_pair_worker_skill import FakeDocker
+    from proctor import supervisor
+    adapter=FakeDocker(root)
+    with mock.patch.object(supervisor,'docker',side_effect=adapter):
+        report=hosted.first_broker(ctx, disposable_ack='I own this disposable Docker daemon')
+        conn=sqlite3.connect(root/'state/db/proctor.db')
+        conn.execute('UPDATE requests SET payload=? WHERE id=?', ('{}',report['requests'][1]['request']))
+        conn.commit(); conn.close()
+        try:
+            with hosted.baseline_reopen(ctx, disposable_ack='I own this disposable Docker daemon'):
+                raise AssertionError('drift accepted')
+        except RuntimeError:
+            pass
+        assert not adapter.starts, 'first baseline launched despite second request drift'
+        conn=sqlite3.connect(root/'state/db/proctor.db')
+        assert conn.execute('SELECT count(*) FROM attempts').fetchone()[0]==0
+        assert conn.execute('SELECT count(*) FROM running_pair_consumed').fetchone()[0]==0
+        conn.close()
+''')
+
+    @unittest.skipUnless(enough_real_disk(), 'requires 25 GiB real available disk')
+    def test_changed_second_bundle_holds_before_either_launch(self):
+        self.invoke('''
+import sys,tempfile,sqlite3,json
+from pathlib import Path
+from unittest import mock
+sys.path.insert(0,sys.argv[1])
+sys.path.insert(0,str(Path(sys.argv[1]).parent/'tests'))
+import hosted_jobfill_pair as hosted
+with tempfile.TemporaryDirectory() as d:
+    root=Path(d); ctx=hosted.prepare(root)
+    from test_pair_worker_skill import FakeDocker
+    from proctor import supervisor
+    adapter=FakeDocker(root)
+    with mock.patch.object(supervisor,'docker',side_effect=adapter):
+        report=hosted.first_broker(ctx,disposable_ack='I own this disposable Docker daemon')
+        conn=sqlite3.connect(root/'state/db/proctor.db')
+        raw=conn.execute('SELECT result FROM requests WHERE id=?',(report['requests'][1]['request'],)).fetchone()[0]
+        bundle=Path(json.loads(raw)['bundle'])
+        with bundle.open('ab') as f: f.write(b'drift')
+        conn.close()
+        try:
+            with hosted.baseline_reopen(ctx,disposable_ack='I own this disposable Docker daemon'):
+                raise AssertionError('changed bundle accepted')
+        except RuntimeError:
+            pass
+        assert not adapter.starts
+        conn=sqlite3.connect(root/'state/db/proctor.db')
+        assert conn.execute('SELECT count(*) FROM attempts').fetchone()[0]==0
+        assert conn.execute('SELECT count(*) FROM running_pair_consumed').fetchone()[0]==0
+        conn.close()
 ''')
 
     @unittest.skipUnless(enough_real_disk(), 'requires 25 GiB real available disk')

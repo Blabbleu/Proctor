@@ -51,33 +51,45 @@ reopens SQLite and revalidates the handoff, accounting and claims against the
 current settings and project. The context is trusted controller data, not an
 external authorization or a durable recovery protocol.
 
-`first_broker` reopens that handoff, constructs the real
-`RunningPairSupervisor`, performs real startup inventory and one pair tick,
-and invokes only the bounded `offline_pair` broker on the exact two sync
-requests. It verifies the stored transfer evidence and stops with both requests
-completed. It does **not** consume those transfers through a second supervisor
-tick, launch baselines, call `tick_jobfill_pair_docker`, release workers, join,
-or produce a receipt. The next unimplemented boundary is to reconstruct and
-revalidate the bound controller, consume both sync transfers, and obtain verified
-exited baseline containers before the existing Docker barrier can be called.
-There is no supported resume/retry API: leave any interrupted or held lab
-untouched for operator reconciliation, including a partially completed transfer.
+`first_broker` reopens that handoff, constructs an inventory-only subclass of
+`RunningPairSupervisor`, performs real non-destructive startup inventory and one
+pair tick, then invokes the bounded `offline_pair` broker on the exact two sync
+requests. It verifies stored transfer evidence and closes both ledgers.
+
+In the same exclusively controlled lab, call
+`with baseline_reopen(context, disposable_ack='I own this disposable Docker daemon') as gate:`.
+This opens both ledgers again, reconstructs an **exact** `RunningPairSupervisor`,
+reconciles startup without orphan removal, verifies the consumed handoff and
+pair binding, and checks both transfer requests, payloads and bound bundle bytes
+before either can launch. Its normal tick consumes the two transfers, imports
+both private mirrors and launches the two baseline attempts. A hold, partial
+import or interruption is not a supported retry. The acknowledgement is required
+again; it does not authenticate or isolate the daemon. The exact supervisor is
+valid only inside the context. Once both baseline containers have independently
+exited successfully, the caller can pass it to the existing
+`tick_jobfill_pair_docker(gate, wait_seconds=15)` while still inside the context.
+That function verifies and collects both baseline reports, launches workers and
+performs the existing release barrier; it does not join or produce a receipt.
+The caller is responsible for bounded observation and process/container cleanup.
+
+`prepare` pins a synthetic runner UID distinct from the service UID and
+`harness.claude_binary = "/bin/false"` before admission, and keeps runner job
+and build roots beneath its private state directory. This is configuration for a
+fixture, not an allocated host identity or a promise of access by that UID.
 
 The caller must own a dedicated disposable daemon and exclude all other ledger,
-filesystem, source and daemon writers. This entry uses the real supervisor's
-read-only inventory but treats any Proctor-labeled container, malformed response
-or unavailable inventory as a hold; it never invokes orphan removal. This does
-not establish daemon exclusivity: never point it at a shared or installed daemon.
-The function sets no service up and provides no sandbox.
-The fixture's `0700` ancestors and private HOME are not arranged for a distinct
-runner UID; Docker mount readability, group membership, runner configuration,
+filesystem, source and daemon writers. Both startup paths use read-only inventory
+and turn unknown containers, malformed response or unavailable inventory into a
+hold; neither invokes orphan removal. This does not establish daemon exclusivity:
+never point it at a shared or installed daemon. The function sets no service up
+and provides no sandbox. The fixture's `0700` ancestors and private HOME are not
+arranged for a distinct runner UID. Docker mount readability, group membership,
 image trust and kernel isolation require separate design and verification before
-any later Docker launch. The focused offline tests use a scripted **inventory
-response only**, with genuine admission, settings, disk measurements, pair
-supervisor, Git bundles and bounded broker. They neither invoke Docker nor
-establish behavior of a real daemon or installed service. An unavailable daemon,
-changed settings, missing claim or replayed handoff is held; no repair is
-attempted. Ordinary `jobfill_pair_lab.py` behavior remains unchanged.
+any real Docker launch. Focused offline tests substitute a scripted Docker
+boundary while using real admission, claims, reopening, Git transfers, private
+imports, baseline checking and the release barrier. They do not establish real
+daemon or installed-service behavior. Ordinary `jobfill_pair_lab.py` behavior
+remains unchanged.
 
 ## Lab-only launch seam
 

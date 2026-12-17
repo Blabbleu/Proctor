@@ -24,7 +24,10 @@ log = logging.getLogger(__name__)
 class RunningPairSupervisor(PairedLabSupervisor):
     def __init__(self, conn, side_ledger, root, identities, project_loader,
                  run_declaration, verify_pair, *, mock_skill_worker=False, handoff_digest=None,
-                 jobfill_release_dirs=None):
+                 jobfill_release_dirs=None, empty_initial_inventory=False):
+        if type(empty_initial_inventory) is not bool:
+            raise ValueError('inventory policy must be boolean')
+        self.empty_initial_inventory = empty_initial_inventory
         if type(mock_skill_worker) is not bool:
             raise ValueError('mock worker flag must be boolean')
         if mock_skill_worker and (type(verify_pair) is not PairProof or
@@ -38,6 +41,12 @@ class RunningPairSupervisor(PairedLabSupervisor):
             raise ValueError('JobFill fixture requires the pinned mock skill wrapper')
         self.jobfill_release_dirs = None if jobfill_release_dirs is None else dict(jobfill_release_dirs)
         self._jobfill_initial = self._jobfill_inputs()
+
+    def startup_inventory(self, known):
+        if not getattr(self, 'empty_initial_inventory', False):
+            return super().startup_inventory(known)
+        inventory = super().startup_inventory(set())
+        return set() if inventory == set() else None
 
     def _jobfill_inputs(self):
         """Bind trusted lab inputs, not a general worker or command interface."""

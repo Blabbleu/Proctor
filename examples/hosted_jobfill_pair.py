@@ -46,6 +46,8 @@ def prepare(root):
             del os.environ[key]
     for name in ('home', 'tmp', 'etc', 'state'):
         (root / name).mkdir(mode=0o700)
+    for name in ('jobs', 'build'):
+        (root / 'state' / name).mkdir(mode=0o700)
     os.environ.update(HOME=str(root/'home'), TMPDIR=str(root/'tmp'),
                       PROCTOR_ETC=str(root/'etc'), PROCTOR_STATE=str(root/'state'))
     tempfile.tempdir = str(root/'tmp')
@@ -55,7 +57,9 @@ def prepare(root):
 
     shutil.copytree(ROOT/'config', root/'etc', dirs_exist_ok=True)
     with (root/'etc/settings.toml').open('a') as f:
-        f.write('\n[runner]\nmin_free_disk_gb = 10\n'
+        runner_uid = 424241 if os.geteuid() != 424241 else 424242
+        f.write(f'\n[runner]\nuid = {runner_uid}\nmin_free_disk_gb = 10\n'
+                '\n[harness]\nclaude_binary = "/bin/false"\n'
                 '\n[workflow_disk_capacity]\nenabled = true\nisolated_lab = true\n'
                 'worker_gib = 3\nvalidation_gib = 2\nintegration_gib = 1\n')
     source = root/'source'
@@ -210,6 +214,85 @@ def first_broker(context, *, disposable_ack=None):
             transfers.append({'job': jid, 'request': rid, 'status': req['status'], 'head': result['head'],
                               'size': evidence['size'], 'sha256': evidence['sha256']})
         return {'handoff': context['handoff'], 'requests': transfers, 'boundary': 'broker-sync-complete'}
+    finally:
+        conn.close()
+        side.close()
+
+
+@contextlib.contextmanager
+def baseline_reopen(context, *, disposable_ack=None):
+    """Reopen the consumed pair, preflight both transfers and launch baselines.
+
+    The yielded exact supervisor remains open for the existing Docker barrier.
+    A hold or interruption is not a supported retry. The caller owns the daemon
+    and all lab paths exclusively for the entire context.
+    """
+    if type(disposable_ack) is not str or disposable_ack != 'I own this disposable Docker daemon':
+        raise ValueError('explicit disposable Docker daemon acknowledgement required')
+    from proctor import common, db, lab_sync
+    from proctor.pair_proof import PairProof
+    from proctor.running_pair import RunningPairSupervisor
+
+    root = Path(context['root'])
+    ids, base = context['jobs'], context['base']
+    identities = {jid: {'job': jid, 'project': 'example', 'source': str(root/'source'),
+                        'base': base, 'branch': 'main'} for jid in ids}
+    controls = {jid: str(root/('control-'+jid)) for jid in ids}
+    conn = _connect(root)
+    side = sqlite3.connect(root/'side.sqlite', isolation_level=None)
+    try:
+        proof = PairProof(context['definition'], context['project'], base, ids)
+        gate = RunningPairSupervisor(conn, side, root/'private', identities, common.load_project,
+                                     ids, proof, mock_skill_worker=True,
+                                     handoff_digest=context['handoff'], jobfill_release_dirs=controls,
+                                     empty_initial_inventory=True)
+        if not gate.startup_reconcile():
+            raise RuntimeError('daemon inventory unavailable; pair held')
+        gate.settings = common.load_settings()
+        record = gate._record()
+        if record is None or not gate._same_run(record, proof):
+            raise RuntimeError('pair binding changed')
+        requests = json.loads(record[1])
+        if (not isinstance(requests, list) or len(requests) != 2
+                or any(type(rid) is not int for rid in requests) or len(set(requests)) != 2):
+            raise RuntimeError('pair requests invalid')
+        with PairProof.locked(proof):
+            if not gate._same_run(record, proof) or not gate._verified_rows(proof, requests):
+                raise RuntimeError('pair proof changed')
+            if conn.execute('SELECT 1 FROM running_pair_consumed LIMIT 1').fetchone():
+                raise RuntimeError('pair sync already consumed')
+            for jid, rid in zip(ids, requests):
+                row = db.job(conn, jid)
+                req = conn.execute('SELECT * FROM requests WHERE id=?', (rid,)).fetchone()
+                if (row is None or row['state'] != 'preparing' or row['step'] != 'sync'
+                        or row['cancel_requested'] or req is None or req['job_id'] != jid
+                        or req['kind'] != 'sync' or req['status'] != 'done'):
+                    raise RuntimeError('pair transfer unavailable')
+                matching_requests = conn.execute(
+                    "SELECT id FROM requests WHERE id=? OR (job_id=? AND kind='sync')", (rid, jid)).fetchall()
+                matching_evidence = conn.execute(
+                    'SELECT job,request,path FROM lab_sync_evidence WHERE job=? OR request=?', (jid, rid)).fetchall()
+                result = gate._join_load(req['result'])
+                payload = gate._join_load(req['payload'])
+                def verify_transfer():
+                    try:
+                        return lab_sync.verify_transfer(conn, jid, rid, result)
+                    except lab_sync.SyncError as exc:
+                        raise RuntimeError('pair transfer drift') from exc
+                if (len(matching_requests) != 1 or len(matching_evidence) != 1
+                        or tuple(matching_evidence[0][:2]) != (jid, rid)
+                        or payload != {'project': row['project']}
+                        or not isinstance(result, dict) or set(result) != {'bundle', 'head', 'remote'}
+                        or result['bundle'] != matching_evidence[0][2]
+                        or result['head'] != base or result['remote'] is not None
+                        or not verify_transfer()):
+                    raise RuntimeError('pair transfer drift')
+        gate.tick()
+        rows = [db.job(conn, jid) for jid in ids]
+        if any(row is None or row['state'] != 'preparing' or row['step'] != 'baseline'
+               or not row['current_attempt'] or not row['phase_container'] for row in rows):
+            raise RuntimeError('pair held before both baseline launches')
+        yield gate
     finally:
         conn.close()
         side.close()
