@@ -55,7 +55,7 @@ def validate_activation_inputs(prior_package, prior, expected):
         raise ValueError('prior or target CLI guard unavailable')
 
 
-def activate_staged(current, candidate, etc, state, prior, expected, backups, services):
+def activate_staged(current, candidate, etc, state, prior, expected, backups, services, plan_evidence=None):
     """Run the actual planner and activation with explicitly pinned releases."""
     from proctor import project_update
     if (not re.fullmatch(r'[0-9a-f]{64}', prior or '') or
@@ -67,6 +67,8 @@ def activate_staged(current, candidate, etc, state, prior, expected, backups, se
     if project_update.payload(candidate) != expected:
         raise ValueError('target release mismatch')
     plan = project_update.plan(current, candidate, etc, state, expected, backups)
+    if plan_evidence is not None:
+        plan_evidence.append(plan)
     if plan['status'] not in ('compatible', 'current'):
         raise ValueError('activation plan ' + plan['status'])
     if isinstance(services, PrivateServices) and plan['status'] != 'current':
@@ -147,7 +149,7 @@ def require_measured_backup_shortfall(plan, limited, identity):
 
 
 def observe_low_space_reversal(current, previous, etc, state, prior, expected,
-                               backups, services, limited):
+                               backups, services, limited, plan_evidence=None):
     """Observe actual planner and activation refusal without a service stop."""
     import hashlib
     import stat
@@ -201,6 +203,10 @@ def observe_low_space_reversal(current, previous, etc, state, prior, expected,
         if validate_limited_backup(limited, current, state) != identity:
             raise ValueError("limited backup identity changed")
         measured.append(shortfall)
+        if plan_evidence is not None:
+            evidence = dict(result)
+            evidence["backup_shortfall"] = {"bytes": shortfall[0], "inodes": shortfall[1]}
+            plan_evidence.append(evidence)
         return result
     try:
         guarded_plan(current, previous, etc, state, prior, limited)
@@ -223,11 +229,12 @@ def observe_low_space_reversal(current, previous, etc, state, prior, expected,
         if (snapshot() != before or validate_limited_backup(limited, current, state) != identity
                 or project_update.payload(current) != expected or project_update.payload(previous) != prior):
             raise RuntimeError("low-space rehearsal changed state")
-    byte_shortfall, inode_shortfall = measured[-1]
-    print(f"Low-space reversal deferred: shortfall bytes={byte_shortfall} inodes={inode_shortfall}; private services unchanged", file=sys.stderr, flush=True)
+    if plan_evidence is None:
+        byte_shortfall, inode_shortfall = measured[-1]
+        print(f"Low-space reversal deferred: shortfall bytes={byte_shortfall} inodes={inode_shortfall}; private services unchanged", file=sys.stderr, flush=True)
 
 
-def observe_busy_reversal(current, previous, etc, state, prior, expected, backups, services, jid):
+def observe_busy_reversal(current, previous, etc, state, prior, expected, backups, services, jid, plan_evidence=None):
     """Read-only observation; a missed busy window is a hold, not a pass."""
     import hashlib
     import stat
@@ -277,6 +284,8 @@ def observe_busy_reversal(current, previous, etc, state, prior, expected, backup
             or not job_busy()):
         raise RuntimeError('submitted job busy window missed or release changed')
     plan = project_update.plan(current, previous, Path(etc), Path(state), prior, backups)
+    if plan_evidence is not None:
+        plan_evidence.append(plan)
     if (plan.get('status') != 'busy' or not plan.get('busy', {}).get('nonterminal_jobs')
             or not job_busy()):
         raise RuntimeError('submitted job busy reversal not observed')
@@ -288,7 +297,7 @@ def observe_busy_reversal(current, previous, etc, state, prior, expected, backup
 
 
 def checked_activation_lifecycle(current, candidate, etc, state, prior, expected, backups,
-                                 services, job, revalidate, acknowledge=None, limited_backup=None):
+                                 services, job, revalidate, acknowledge=None, limited_backup=None, evidence=None):
     """Exercise both releases against the same ledger before returning a receipt."""
     from proctor import db, project_update
     from proctor.ledger_contract import parse_planner_state
@@ -342,11 +351,14 @@ def checked_activation_lifecycle(current, candidate, etc, state, prior, expected
             verify_attempt_releases(conn, receipt['job_id'], release, baseline[1])
         finally:
             conn.close()
-    forward = activate_staged(current, candidate, etc, state, prior, expected, backups, services)
+    plans = {name: [] for name in ('forward', 'repeat', 'busy', 'limited_backup', 'reversal')}
+    def plan_arg(name):
+        return {'plan_evidence': plans[name]} if evidence is not None else {}
+    forward = activate_staged(current, candidate, etc, state, prior, expected, backups, services, **plan_arg('forward'))
     if forward.get('status') != 'updated' or not services.healthy():
         raise RuntimeError('private activation did not complete')
     children = list(services.processes)
-    repeat = activate_staged(current, candidate, etc, state, prior, expected, backups, services)
+    repeat = activate_staged(current, candidate, etc, state, prior, expected, backups, services, **plan_arg('repeat'))
     if repeat.get('status') != 'current' or services.processes != children or not services.healthy():
         raise RuntimeError('activation repeat was not a no-op')
     check_policy()
@@ -357,7 +369,7 @@ def checked_activation_lifecycle(current, candidate, etc, state, prior, expected
         if services.processes != children or not services.healthy():
             raise RuntimeError('busy observation services changed')
         observed = observe_busy_reversal(current, Path(forward['previous']), etc, state,
-                                         prior, expected, backups, services, jid)
+                                         prior, expected, backups, services, jid, **plan_arg('busy'))
         observations.append(observed)
     first = job(expected, observe)
     if observations != [first.get('job_id')]:
@@ -390,8 +402,8 @@ def checked_activation_lifecycle(current, candidate, etc, state, prior, expected
             raise RuntimeError('first job history changed')
     if limited_backup is not None:
         observe_low_space_reversal(current, Path(forward['previous']), etc, state,
-                                   prior, expected, backups, services, limited_backup)
-    reverse = activate_staged(current, Path(forward['previous']), etc, state, expected, prior, backups, services)
+                                   prior, expected, backups, services, limited_backup, **plan_arg('limited_backup'))
+    reverse = activate_staged(current, Path(forward['previous']), etc, state, expected, prior, backups, services, **plan_arg('reversal'))
     if reverse.get('status') != 'updated' or snapshot() != before:
         raise RuntimeError('reversal changed ledger or failed')
     if planner_state.read_bytes() != planner_bytes:
@@ -414,7 +426,97 @@ def checked_activation_lifecycle(current, candidate, etc, state, prior, expected
     check_history()
     if planner_state.read_bytes() != planner_bytes:
         raise RuntimeError('revalidation changed planner state')
+    if evidence is not None:
+        evidence.update(jobs=[first, second], forward_release_sha256=expected,
+                        reversal_release_sha256=prior, policy_sha256=baseline[1],
+                        forward="updated", repeat="current", busy="observed", reversal="updated",
+                        limited_backup="observed" if limited_backup is not None else "not_requested",
+                        plans=plans)
     return first
+
+
+def activation_evidence(raw):
+    """Project verified lifecycle observations to a fixed, path-free schema."""
+    jobs = raw["jobs"]
+    if not isinstance(jobs, list) or len(jobs) != 2:
+        raise ValueError("activation evidence requires two jobs")
+    projected = []
+    for job in jobs:
+        if (not isinstance(job, dict) or not isinstance(job.get("job_id"), str)
+                or not re.fullmatch(r"j[0-9]{4}-[0-9a-f]{6}", job["job_id"])
+                or not isinstance(job.get("candidate_sha"), str)
+                or not re.fullmatch(r"[0-9a-f]{40}", job["candidate_sha"])
+                or job.get("check") != "sample" or job.get("passed") is not True):
+            raise ValueError("invalid activation job evidence")
+        projected.append({key: job[key] for key in ("job_id", "candidate_sha", "check", "passed")})
+    if projected[0]["job_id"] == projected[1]["job_id"]:
+        raise ValueError("activation jobs must be distinct")
+    result = {"jobs": projected}
+    for key in ("forward_release_sha256", "reversal_release_sha256", "policy_sha256"):
+        value = raw.get(key)
+        if not isinstance(value, str) or not re.fullmatch(r"[0-9a-f]{64}", value):
+            raise ValueError("invalid activation digest")
+        result[key] = value
+    if result["forward_release_sha256"] == result["reversal_release_sha256"]:
+        raise ValueError("activation releases must be distinct")
+    for key, expected in (("forward", "updated"), ("repeat", "current"),
+                          ("busy", "observed"), ("reversal", "updated")):
+        if raw.get(key) != expected:
+            raise ValueError("invalid activation outcome")
+        result[key] = expected
+    if raw.get("limited_backup") not in ("observed", "not_requested"):
+        raise ValueError("invalid limited backup outcome")
+    result["limited_backup"] = raw["limited_backup"]
+    result["plans"] = {}
+    plans = raw.get("plans", {})
+    if not isinstance(plans, dict):
+        raise ValueError("invalid activation plans")
+    limited = plans.get("limited_backup", [])
+    if not isinstance(limited, list):
+        raise ValueError("invalid limited backup observations")
+    if raw["limited_backup"] == "observed":
+        if len(limited) < 2:
+            raise ValueError("limited backup requires initial and fresh observations")
+        for plan in limited:
+            shortfall = plan.get("backup_shortfall") if isinstance(plan, dict) else None
+            if (not isinstance(shortfall, dict)
+                    or any(type(shortfall.get(key)) is not int or shortfall[key] < 0
+                           for key in ("bytes", "inodes"))
+                    or not (shortfall["bytes"] or shortfall["inodes"])):
+                raise ValueError("invalid limited backup shortfall")
+    elif limited:
+        raise ValueError("unrequested limited backup observations")
+    for phase in ("forward", "repeat", "busy", "limited_backup", "reversal"):
+        observations = plans.get(phase, [])
+        if isinstance(observations, dict):
+            observations = [observations]
+        safe = []
+        for plan in observations:
+            if not isinstance(plan, dict):
+                continue
+            entry = {}
+            if phase == "limited_backup":
+                entry["backup_shortfall"] = {key: plan["backup_shortfall"][key] for key in ("bytes", "inodes")}
+            storage = plan.get("storage")
+            if not isinstance(storage, dict):
+                storage = {}
+            entry.update({key: storage[key] for key in ("ledger_bytes", "wal_bytes", "archive_bytes")
+                     if type(storage.get(key)) is int and storage[key] >= 0}
+                         )
+            filesystems = storage.get("filesystems", [])
+            if isinstance(filesystems, list):
+                numbers = []
+                for fs in filesystems:
+                    if isinstance(fs, dict):
+                        numbers.append({key: fs[key] for key in ("needed", "reserve", "available", "inodes", "inode_reserve", "available_inodes")
+                                        if type(fs.get(key)) is int and fs[key] >= 0})
+                if numbers:
+                    entry["filesystems"] = numbers
+            if entry:
+                safe.append(entry)
+        if safe:
+            result["plans"][phase] = safe
+    return result
 
 
 def verify_runtime(slot, expected, env):
@@ -841,6 +943,7 @@ def run_host(receipt_path, rehearse_start_crash=False, staged_release=None, prio
     job_ids = []
     receipt = None
     activation_done = False
+    activation_observations = {}
     workspace = ProtectedTemporaryDirectory(prefix='proctor-host-')
     with workspace as tmp:
         root = Path(tmp)
@@ -1034,6 +1137,7 @@ claude_binary = "/bin/false"
                             raise RuntimeError('planner CLI acknowledgement mismatch')
                     receipt = checked_activation_lifecycle(runtime / 'proctor', candidate / 'proctor', etc, state,
                         prior_release, staged_release, root / 'backups', services, execute_job, revalidate, acknowledge,
+                        evidence=activation_observations,
                         **({'limited_backup': limited_backup} if limited_backup is not None else {}))
                     activation_done = True
             except BaseException:
@@ -1061,6 +1165,14 @@ claude_binary = "/bin/false"
             workspace.safe = prior_package is None or (activation_done and not failed)
     # Publish only after workspace cleanup: link a complete private file without
     # replacing an existing destination, even if another writer wins the race.
+    evidence_line = None
+    if activation_done:
+        projected = activation_evidence(activation_observations)
+        if (any(projected["jobs"][0][key] != receipt.get(key) for key in ("job_id", "candidate_sha", "check", "passed"))
+                or projected["forward_release_sha256"] != staged_release
+                or projected["reversal_release_sha256"] != prior_release):
+            raise ValueError("activation evidence does not match receipt or release pins")
+        evidence_line = json.dumps(projected, sort_keys=True)
     serialized = json.dumps(receipt, sort_keys=True) + '\n'
     fd, temporary = tempfile.mkstemp(prefix='.proctor-receipt-', dir=Path(receipt_path).parent)
     published = False
@@ -1080,6 +1192,8 @@ claude_binary = "/bin/false"
             # Publication already succeeded; an orphaned complete private file
             # must not turn success into an exception after the commit point.
     print(serialized, end='')
+    if evidence_line is not None:
+        print('ACTIVATION_EVIDENCE ' + evidence_line, file=sys.stderr, flush=True)
 
 
 def main():
