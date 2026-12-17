@@ -87,23 +87,25 @@ observation and later disposition of the disposable environment.
 
 ### One-shot executable and callable
 
-The reviewed-image preflight helper is an **unactivated, partial boundary**: it
-accepts only an externally supplied full lowercase `sha256:` image ID and asks
-an injected inspect function for that exact local ID, holding on unavailable,
-malformed or mismatched results without building or pulling. It does **not**
-bind the one-shot driver or any supervisor to that ID. The existing driver can
-still use mutable image tags or build images; do not treat this helper as image
-trust or as qualification to run the Docker fixture. Binding every launch,
-including the joined checker and reopened supervisors, remains outstanding.
-To complete that work, verify the supplied ID before admission; persist and
-revalidate the same ID across both sibling and joined jobs, their launch intents
-and reopened verification. The supervisor currently obtains images through
-`ensure_project_image`/`ensure_base`, then uses the job's `image` in blocking
-clone/export and detached baseline, worker and validation launches. Test every
-one of those boundaries against tag drift, mismatched ledger images, missing
-images, daemon changes and build/pull attempts. The trusted ID must refer to the
-complete project runner, not merely its base, and trust in its contents remains
-an external prerequisite. No such binding is implemented here.
+The one-shot driver requires an externally reviewed complete project runner's
+full lowercase `sha256:` image ID. In a fresh non-root interpreter, it inspects
+that exact local ID with a five-second timeout before `prepare`; it never builds
+or pulls during that preflight. The ID is recorded in fixture settings before
+handoff and compared with the expected context on handoff reopening, baseline
+reconstruction and joined-result reopening. The hosted gate's
+`ensure_project_image` retains its identity and private-mirror checks and
+inspects and selects only that ID, rather than a project tag or build. The
+joined validator receives the same selector. Trust in image contents is an
+external prerequisite; an image ID is not a review or daemon authentication.
+
+**Enforcement remains incomplete. Do not treat this as qualification to run the
+Docker fixture.** The supervisor also uses persisted `job.image` at blocking
+clone/export and detached baseline, worker and validation launch sites; those
+sites and joined-job image continuity have not all been bound or verified here.
+`ensure_base`, other lab/ordinary supervisor entry points, daemon replacement,
+and full launch-intent and reopened job-image drift remain outside this change.
+The non-Docker fixture APIs still allow an unpinned legacy context. Test every
+execution boundary and prove absence of build/pull before enabling real use.
 
 The hosted pair gate retains each sibling's `work` and `home` through terminal
 review and never automatically releases them after join. It refuses pre-existing
@@ -114,8 +116,9 @@ supervisors or other lab entry points. Reopened join verification is read-only;
 retention is not a general cleanup or race-safety guarantee. The scripted tests
 exercise local processes, not Docker or production cleanup.
 
-`hosted_jobfill_pair.py ABSOLUTE_EMPTY_PRIVATE_ROOT --disposable-ack 'I own this disposable Docker daemon'`
-or `run_docker_once(root, disposable_ack=...)` composes these boundaries in a
+`hosted_jobfill_pair.py ABSOLUTE_EMPTY_PRIVATE_ROOT --disposable-ack 'I own this disposable Docker daemon' --reviewed-image-id sha256:FULL_REVIEWED_LOWERCASE_ID`
+(the final token is a placeholder, not a valid ID) or
+`run_docker_once(root, disposable_ack=..., reviewed_image_id=...)` composes these boundaries in a
 fresh non-root interpreter. The acknowledgement is checked before identity
 lookups or any fixture side effect. Before `prepare` and admission, the driver
 requires the OS account database to resolve the `proctor` group to a valid,

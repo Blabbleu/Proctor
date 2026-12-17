@@ -71,7 +71,7 @@ def _docker_identity_preflight(runner_uid):
     raise ValueError('fixture runner UID already allocated')
 
 
-def prepare(root, *, runner_uid=None):
+def prepare(root, *, runner_uid=None, reviewed_image_id=None):
     """Create the fixed source, admit two jobs and stage their mock handoff.
 
     root must be a new, empty, private directory. This function changes the
@@ -82,6 +82,8 @@ def prepare(root, *, runner_uid=None):
         runner_uid = _fixture_runner_uid()
     if type(runner_uid) is not int or not 0 < runner_uid < 2**32 - 1 or runner_uid == os.geteuid():
         raise ValueError('invalid fixture runner UID')
+    if reviewed_image_id is not None and (type(reviewed_image_id) is not str or re.fullmatch(r'sha256:[0-9a-f]{64}', reviewed_image_id) is None):
+        raise ValueError('full reviewed runner image ID required')
     if os.geteuid() == 0 or any(k == 'proctor' or k.startswith('proctor.') for k in sys.modules):
         raise ValueError('requires non-root fresh interpreter')
     if (not root.is_absolute() or root.resolve(strict=True) != root or not root.is_dir()
@@ -105,6 +107,7 @@ def prepare(root, *, runner_uid=None):
     shutil.copytree(ROOT/'config', root/'etc', dirs_exist_ok=True)
     with (root/'etc/settings.toml').open('a') as f:
         f.write(f'\n[runner]\nuid = {runner_uid}\nmin_free_disk_gb = 10\n'
+                + (f'reviewed_image_id = "{reviewed_image_id}"\n' if reviewed_image_id is not None else '') +
                 '\n[harness]\nclaude_binary = "/bin/false"\n'
                 '\n[workflow_disk_capacity]\nenabled = true\nisolated_lab = true\n'
                 'worker_gib = 3\nvalidation_gib = 2\nintegration_gib = 1\n')
@@ -156,9 +159,22 @@ def prepare(root, *, runner_uid=None):
             ids.append(json.loads(out.getvalue())['id'])
         handoff = stage(conn, PairProof(definition, project, base, ids), settings)
         return {'root': str(root), 'base': base, 'jobs': ids, 'definition': definition,
+                'reviewed_image_id': reviewed_image_id,
                 'project': project, 'handoff': handoff, 'measurements': measurements}
     finally:
         conn.close()
+
+
+def _check_reviewed_pin(context, settings):
+    """Check the caller's reviewed ID against the handoff's settings."""
+    expected = context.get('reviewed_image_id')
+    runner = settings.get('runner') if isinstance(settings, dict) else None
+    actual = runner.get('reviewed_image_id') if isinstance(runner, dict) else None
+    if expected is None and actual is None:
+        return  # Legacy non-Docker fixture APIs do not carry an image pin.
+    if (type(expected) is not str or re.fullmatch(r'sha256:[0-9a-f]{64}', expected) is None
+            or actual != expected):
+        raise ValueError('reviewed runner image pin changed')
 
 
 def reopen(context):
@@ -167,6 +183,7 @@ def reopen(context):
     from proctor.mock_handoff import reopen as reopen_handoff
     root = Path(context['root'])
     settings = common.load_settings()
+    _check_reviewed_pin(context, settings)
     conn = _connect(root)
     try:
         ids = reopen_handoff(conn, context['handoff'], context['definition'], context['project'],
@@ -265,7 +282,19 @@ def first_broker(context, *, disposable_ack=None):
         side.close()
 
 
-def _retain_hosted_pair(gate):
+def _bind_reviewed_project_image(gate, image):
+    """Select only the reviewed project image on this hosted supervisor."""
+    from types import MethodType
+    from proctor import supervisor
+    def ensure_project_image(self, job, project):
+        _check_reviewed_pin({'reviewed_image_id': image}, self.settings)
+        self._identity(job, project)
+        self.job_mirror(job)
+        return _reviewed_image_preflight(image, supervisor.docker)
+    gate.ensure_project_image = MethodType(ensure_project_image, gate)
+
+
+def _retain_hosted_pair(gate, *, reviewed_image_id=None):
     """Install fixture-only retention on the exact barrier-compatible gate."""
     from types import MethodType
     from proctor.running_pair import RunningPairSupervisor
@@ -293,6 +322,8 @@ def _retain_hosted_pair(gate):
         # Keep both trees for inspection, including after a verified join.
     for method in (root_rm, step_sync, launch_worker, drop_snapshot, cleanup_workspace):
         setattr(gate, method.__name__, MethodType(method, gate))
+    if reviewed_image_id is not None:
+        _bind_reviewed_project_image(gate, reviewed_image_id)
     return gate
 
 
@@ -310,6 +341,8 @@ def baseline_reopen(context, *, disposable_ack=None):
     from proctor.pair_proof import PairProof
     from proctor.running_pair import RunningPairSupervisor
 
+    settings = common.load_settings()
+    _check_reviewed_pin(context, settings)
     root = Path(context['root'])
     ids, base = context['jobs'], context['base']
     identities = {jid: {'job': jid, 'project': 'example', 'source': str(root/'source'),
@@ -322,10 +355,11 @@ def baseline_reopen(context, *, disposable_ack=None):
         gate = _retain_hosted_pair(RunningPairSupervisor(conn, side, root/'private', identities, common.load_project,
                                      ids, proof, mock_skill_worker=True,
                                      handoff_digest=context['handoff'], jobfill_release_dirs=controls,
-                                     empty_initial_inventory=True))
+                                     empty_initial_inventory=True),
+                                   reviewed_image_id=context.get('reviewed_image_id'))
         if not gate.startup_reconcile():
             raise RuntimeError('daemon inventory unavailable; pair held')
-        gate.settings = common.load_settings()
+        gate.settings = settings
         record = gate._record()
         if record is None or not gate._same_run(record, proof):
             raise RuntimeError('pair binding changed')
@@ -558,6 +592,8 @@ def _join_verified_pair(gate, context):
             'refs/proctor/lab/combined:refs/proctor/lab/combined')
     validator = _joined_validator_class()(gate.conn, gate.side_ledger, root/'private', {jid: identity}, common.load_project)
     validator.settings = gate.settings
+    if context.get('reviewed_image_id') is not None:
+        _bind_reviewed_project_image(validator, context['reviewed_image_id'])
     _require_source_base(source, base)
     gate.verify_sibling_join_evidence(ids)
     if validator.admit_joined_validation(gate, commit) != jid:
@@ -584,6 +620,8 @@ def _verify_joined_reopened(gate, context, joined, trusted):
     from proctor.pair_proof import PairProof
     from proctor.running_pair import RunningPairSupervisor
 
+    settings = common.load_settings()
+    _check_reviewed_pin(context, settings)
     root = Path(context['root'])
     ids, base = context['jobs'], context['base']
     jid = joined['validation_job']
@@ -601,7 +639,7 @@ def _verify_joined_reopened(gate, context, joined, trusted):
                                              ids, proof, mock_skill_worker=True,
                                              handoff_digest=context['handoff'], jobfill_release_dirs=controls,
                                              empty_initial_inventory=True)
-            reopened.settings = common.load_settings()
+            reopened.settings = settings
             reopened.enable_sibling_join_evidence(ids)
             identity = dict(identities[ids[0]], job=jid)
             checker = LabSupervisor(conn, side, root/'private', {jid: identity}, common.load_project)
@@ -835,18 +873,26 @@ def _driver_wait(gate, jobs, stage, daemon, claims, seconds):
         time.sleep(min(.05, max(0, deadline - time.monotonic())))
 
 
-def run_docker_once(root, *, disposable_ack=None, wait_seconds=30):
+def _require_fresh_interpreter():
+    if os.geteuid() == 0 or any(k == 'proctor' or k.startswith('proctor.') for k in sys.modules):
+        raise ValueError('requires non-root fresh interpreter')
+
+
+def run_docker_once(root, *, disposable_ack=None, reviewed_image_id=None, wait_seconds=30):
     """Execute the fixed disposable pair once; every fault is a terminal hold."""
     import math
     if type(disposable_ack) is not str or disposable_ack != 'I own this disposable Docker daemon':
         raise ValueError('explicit disposable Docker daemon acknowledgement required')
-    if os.geteuid() == 0:
-        raise ValueError('requires non-root fresh interpreter')
+    _require_fresh_interpreter()
     if type(wait_seconds) not in (int, float) or not math.isfinite(wait_seconds) or not 0 < wait_seconds <= 60:
         raise ValueError('invalid phase timeout')
     runner_uid = _fixture_runner_uid()
     _docker_identity_preflight(runner_uid)
-    context = prepare(root, runner_uid=runner_uid)
+    def inspect(*args, timeout):
+        return subprocess.run(['docker', *args], stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                              text=True, timeout=timeout, check=False)
+    image = _reviewed_image_preflight(reviewed_image_id, inspect)
+    context = prepare(root, runner_uid=runner_uid, reviewed_image_id=image)
     first_broker(context, disposable_ack=disposable_ack)
     from proctor import supervisor
     from jobfill_pair_lab import tick_jobfill_pair_docker
@@ -895,9 +941,11 @@ def main():
     parser = argparse.ArgumentParser(description='One-shot trusted disposable Docker fixture; no recovery')
     parser.add_argument('root', type=Path, help='empty canonical private directory')
     parser.add_argument('--disposable-ack', required=True)
+    parser.add_argument('--reviewed-image-id', required=True)
     args = parser.parse_args()
     try:
-        result = run_docker_once(args.root, disposable_ack=args.disposable_ack)
+        result = run_docker_once(args.root, disposable_ack=args.disposable_ack,
+                                 reviewed_image_id=args.reviewed_image_id)
     except Exception:
         print('Fixture held; preserve evidence and do not retry or clean up.', file=sys.stderr)
         return 1

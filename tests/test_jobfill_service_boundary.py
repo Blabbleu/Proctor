@@ -29,6 +29,135 @@ def enough_real_disk():
 
 
 class ServiceBoundaryTests(unittest.TestCase):
+    def test_fast_driver_reviewed_pin_before_prepare(self):
+        self.invoke('''
+import subprocess, sys
+from unittest import mock
+sys.path.insert(0,sys.argv[1])
+import hosted_jobfill_pair as hosted
+ack='I own this disposable Docker daemon'
+image='sha256:'+'a'*64
+assert not any(k == 'proctor' or k.startswith('proctor.') for k in sys.modules)
+for value, output in ((None, image), ('runner:latest', image), (image, 'sha256:'+'b'*64)):
+    with mock.patch.object(hosted, '_docker_identity_preflight'), \\
+         mock.patch.object(hosted.subprocess, 'run', return_value=subprocess.CompletedProcess([],0,output+'\\n','')) as inspect, \\
+         mock.patch.object(hosted, 'prepare', side_effect=AssertionError('admitted')) as prepare:
+        try: hosted.run_docker_once('/unused', disposable_ack=ack, reviewed_image_id=value)
+        except ValueError: pass
+        else: raise AssertionError('bad image admitted')
+        prepare.assert_not_called()
+        if value != image: inspect.assert_not_called()
+with mock.patch.object(hosted, '_docker_identity_preflight'), \\
+     mock.patch.object(hosted.subprocess, 'run', return_value=subprocess.CompletedProcess([],0,image+'\\n','')) as inspect, \\
+     mock.patch.object(hosted, 'prepare', side_effect=RuntimeError('prepared')) as prepare:
+    try: hosted.run_docker_once('/unused', disposable_ack=ack, reviewed_image_id=image)
+    except RuntimeError as exc: assert str(exc)=='prepared'
+    else: raise AssertionError('prepare not reached')
+    assert prepare.call_args.kwargs['reviewed_image_id']==image
+    assert inspect.call_args.kwargs['timeout']==5
+    assert not any(k == 'proctor' or k.startswith('proctor.') for k in sys.modules)
+''')
+
+    def test_fast_driver_imported_proctor_holds_before_inspection(self):
+        self.invoke('''
+import sys
+from unittest import mock
+sys.path.insert(0,sys.argv[1])
+import hosted_jobfill_pair as hosted
+import proctor.common
+with mock.patch.object(hosted.subprocess,'run',side_effect=AssertionError('daemon reached')), \\
+     mock.patch.object(hosted,'prepare',side_effect=AssertionError('admitted')):
+    try: hosted.run_docker_once('/unused',disposable_ack='I own this disposable Docker daemon',reviewed_image_id='sha256:'+'a'*64)
+    except ValueError as exc: assert 'fresh interpreter' in str(exc)
+    else: raise AssertionError('imported interpreter accepted')
+''')
+
+    def test_fast_reviewed_pin_drift_refused_on_reopen_paths(self):
+        self.invoke('''
+import sys
+from unittest import mock
+sys.path.insert(0,sys.argv[1])
+import hosted_jobfill_pair as hosted
+from proctor import common
+image='sha256:'+'a'*64
+ctx={'root':'/unused','jobs':['one','two'],'base':'base','reviewed_image_id':image}
+ack='I own this disposable Docker daemon'
+for value in (None, 'runner:latest', 'sha256:'+'b'*64):
+    settings={'runner':{'reviewed_image_id':value}}
+    with mock.patch.object(common,'load_settings',return_value=settings), \\
+         mock.patch.object(hosted,'_connect',side_effect=AssertionError('ledger reached')):
+        for call in (lambda: hosted.reopen(ctx),
+                     lambda: hosted.baseline_reopen(ctx,disposable_ack=ack).__enter__(),
+                     lambda: hosted._verify_joined_reopened(None,ctx,{},{})):
+            try: call()
+            except ValueError: pass
+            else: raise AssertionError('drift admitted')
+''')
+
+    def test_fast_hosted_image_selection_uses_only_reviewed_id(self):
+        self.invoke('''
+import subprocess, sys
+from unittest import mock
+sys.path.insert(0,sys.argv[1])
+import hosted_jobfill_pair as hosted
+from proctor import supervisor
+from proctor.running_pair import RunningPairSupervisor
+image='sha256:'+'a'*64
+other='sha256:'+'b'*64
+gate=RunningPairSupervisor.__new__(RunningPairSupervisor)
+gate.settings={'runner':{'reviewed_image_id':image}}
+with mock.patch.object(gate, '_identity') as identity, mock.patch.object(gate, 'job_mirror') as mirror:
+    hosted._retain_hosted_pair(gate, reviewed_image_id=image)
+    with mock.patch.object(supervisor, 'docker', return_value=subprocess.CompletedProcess([],0,image+'\\n','')) as docker:
+        assert gate.ensure_project_image({'id':'one'}, {'id':'example'})==image
+        identity.assert_called_once(); mirror.assert_called_once()
+        docker.assert_called_once_with('image','inspect','--format','{{.Id}}',image,timeout=5)
+    gate.settings['runner']['reviewed_image_id']=other
+    with mock.patch.object(supervisor,'docker',side_effect=AssertionError('drift reached daemon')):
+        try: gate.ensure_project_image({'id':'one'}, {'id':'example'})
+        except ValueError: pass
+        else: raise AssertionError('settings drift accepted')
+    gate.settings['runner']['reviewed_image_id']=image
+    with mock.patch.object(supervisor,'docker',return_value=subprocess.CompletedProcess([],0,other+'\\n','')):
+        try: gate.ensure_project_image({'id':'one'}, {'id':'example'})
+        except ValueError: pass
+        else: raise AssertionError('daemon image drift accepted')
+''')
+
+    @unittest.skipUnless(enough_real_disk(), 'requires 25 GiB real available disk')
+    def test_reviewed_image_real_admission_and_drift_before_dispatch(self):
+        self.invoke('''
+import sqlite3, sys, tempfile
+from pathlib import Path
+from unittest import mock
+sys.path.insert(0,sys.argv[1])
+import hosted_jobfill_pair as hosted
+image='sha256:'+'a'*64
+other='sha256:'+'b'*64
+with tempfile.TemporaryDirectory() as d:
+    ctx=hosted.prepare(Path(d), reviewed_image_id=image)
+    from proctor import common, supervisor
+    settings=common.load_settings()
+    assert settings['runner']['reviewed_image_id']==image
+    assert hosted.reopen(ctx)['jobs']==ctx['jobs']
+    original=(Path(d)/'etc/settings.toml').read_text()
+    with mock.patch.object(supervisor,'docker',side_effect=AssertionError('daemon reached')):
+        for mode in ('missing-context','settings-drift'):
+            changed=dict(ctx)
+            if mode=='missing-context': changed.pop('reviewed_image_id')
+            else: (Path(d)/'etc/settings.toml').write_text(original.replace(image,other))
+            try: hosted.first_broker(changed,disposable_ack='I own this disposable Docker daemon')
+            except ValueError: pass
+            else: raise AssertionError('pin drift dispatched: '+mode)
+        (Path(d)/'etc/settings.toml').write_text(original)
+    conn=sqlite3.connect(Path(d)/'state/db/proctor.db')
+    assert conn.execute('SELECT count(*) FROM mock_pair_consumed').fetchone()[0]==0
+    assert conn.execute('SELECT count(*) FROM requests').fetchone()[0]==0
+    assert conn.execute('SELECT count(*) FROM attempts').fetchone()[0]==0
+    conn.close()
+    assert hosted.reopen(ctx)['jobs']==ctx['jobs']
+''')
+
     def test_fast_reviewed_runner_image_preflight(self):
         self.invoke('''
 import subprocess, sys
@@ -241,6 +370,7 @@ for case in ('missing_group','group_error','wrong_name','wrong_gid','invalid_gid
                            return_value=group_result), \\
          mock.patch.object(pwd,'getpwuid',side_effect=user_result if isinstance(user_result,Exception) else None,
                            return_value=user_result), \\
+         mock.patch.object(hosted,'_reviewed_image_preflight',return_value='sha256:'+'a'*64), \\
          mock.patch.object(hosted,'prepare',side_effect=RuntimeError('reached prepare')) as prepare, \\
          mock.patch.object(hosted,'first_broker',side_effect=AssertionError('broker called')):
         try:
@@ -302,7 +432,9 @@ base=snapshots(jobs,'baseline'); workers=snapshots(jobs,'worker')
 barrier={'both_alive':True,'no_results_before_release':True,
          'ready':[{'job_id':j,'attempt':j+'-attempt'} for j in jobs],
          'worker_containers':['a'*64,'b'*64]}
-with mock.patch.object(hosted,'prepare',return_value=ctx), \\
+with mock.patch.object(hosted,'_require_fresh_interpreter'), \\
+     mock.patch.object(hosted,'_reviewed_image_preflight',return_value='sha256:'+'a'*64), \\
+     mock.patch.object(hosted,'prepare',return_value=ctx), \\
      mock.patch.object(hosted,'first_broker'), \\
      mock.patch.object(hosted,'baseline_reopen',return_value=contextlib.nullcontext(gate)), \\
      mock.patch.object(supervisor,'docker_daemon_id',return_value='daemon'), \\
@@ -404,7 +536,7 @@ pairs=[[pin('one','1'),pin('two','2')],[pin('one','3'),pin('two','4')],
 def wait(g, ids, stage, daemon, claims, seconds):
     events.append('wait-'+stage+'-'+str(len(ids)))
     return pairs.pop(0)
-def prepare(root, *, runner_uid): events.append('prepare'); return ctx
+def prepare(root, *, runner_uid, reviewed_image_id): events.append('prepare'); return ctx
 def broker(c,**kw): assert c is ctx; events.append('broker')
 def reopen(c,**kw): assert c is ctx; events.append('reopen'); return contextlib.nullcontext(gate)
 def barrier(g,**kw):
@@ -412,7 +544,9 @@ def barrier(g,**kw):
     return {'both_alive':True,'no_results_before_release':True,'worker_containers':['3'*64,'4'*64],
             'ready':[{'job_id':j,'attempt':j+'-a'} for j in jobs]}
 def advance(g,c,*,phase,**kw): events.append(phase); return joined if phase!='launch' else None
-with mock.patch.object(hosted,'prepare',side_effect=prepare), mock.patch.object(hosted,'first_broker',side_effect=broker), \\
+# This sequence test preimports Proctor for mocks; admission is tested separately.
+with mock.patch.object(hosted,'_require_fresh_interpreter'), mock.patch.object(hosted,'_reviewed_image_preflight',return_value='sha256:'+'a'*64), \\
+     mock.patch.object(hosted,'prepare',side_effect=prepare), mock.patch.object(hosted,'first_broker',side_effect=broker), \\
      mock.patch.object(hosted,'baseline_reopen',side_effect=reopen), mock.patch.object(supervisor,'docker_daemon_id',return_value='daemon'), \\
      mock.patch.object(hosted,'_driver_wait',side_effect=wait), mock.patch.object(lab,'tick_jobfill_pair_docker',side_effect=barrier), \\
      mock.patch.object(hosted,'advance_sibling_checks',side_effect=advance):
@@ -433,7 +567,9 @@ gate.conn=DriftConn()
 def drift_advance(g,c,*,phase,**kw):
     if phase=='joined-collect': g.conn.drift=True
     return joined if phase!='launch' else None
-with mock.patch.object(hosted,'prepare',side_effect=prepare), mock.patch.object(hosted,'first_broker',side_effect=broker), \\
+# This sequence test preimports Proctor for mocks; admission is tested separately.
+with mock.patch.object(hosted,'_require_fresh_interpreter'), mock.patch.object(hosted,'_reviewed_image_preflight',return_value='sha256:'+'a'*64), \\
+     mock.patch.object(hosted,'prepare',side_effect=prepare), mock.patch.object(hosted,'first_broker',side_effect=broker), \\
      mock.patch.object(hosted,'baseline_reopen',side_effect=reopen), mock.patch.object(supervisor,'docker_daemon_id',return_value='daemon'), \\
      mock.patch.object(hosted,'_driver_wait',side_effect=wait), mock.patch.object(lab,'tick_jobfill_pair_docker',side_effect=barrier), \\
      mock.patch.object(hosted,'advance_sibling_checks',side_effect=drift_advance):
@@ -446,7 +582,9 @@ gate.conn.drift=False; events.clear()
 def final_daemon():
     if events and events[-1]=='joined-collect': gate.conn.drift=True
     return 'daemon'
-with mock.patch.object(hosted,'prepare',side_effect=prepare), mock.patch.object(hosted,'first_broker',side_effect=broker), \\
+# This sequence test preimports Proctor for mocks; admission is tested separately.
+with mock.patch.object(hosted,'_require_fresh_interpreter'), mock.patch.object(hosted,'_reviewed_image_preflight',return_value='sha256:'+'a'*64), \\
+     mock.patch.object(hosted,'prepare',side_effect=prepare), mock.patch.object(hosted,'first_broker',side_effect=broker), \\
      mock.patch.object(hosted,'baseline_reopen',side_effect=reopen), mock.patch.object(supervisor,'docker_daemon_id',side_effect=final_daemon), \\
      mock.patch.object(hosted,'_driver_wait',side_effect=wait), mock.patch.object(lab,'tick_jobfill_pair_docker',side_effect=barrier), \\
      mock.patch.object(hosted,'advance_sibling_checks',side_effect=advance):
@@ -1117,6 +1255,14 @@ import hosted_jobfill_pair as hosted
 import jobfill_pair_lab as lab
 from jobfill_lab_transport import LocalTransport
 fail_joined = FAIL_JOINED
+image = 'sha256:' + 'a'*64
+real_run = subprocess.run
+def scripted_inspect(args, **kwargs):
+    if args and args[0] == 'docker':
+        assert args == ['docker','image','inspect','--format','{{.Id}}',image]
+        assert kwargs['timeout'] == 5
+        return subprocess.CompletedProcess(args,0,image+'\\n','')
+    return real_run(args, **kwargs)
 class Scripted(LocalTransport):
     def __init__(self, *args):
         super().__init__(*args)
@@ -1134,6 +1280,9 @@ class Scripted(LocalTransport):
 
     def __call__(self,*args,**kwargs):
         self.calls.append(args)
+        if args[:2] == ('image','inspect'):
+            assert args == ('image','inspect','--format','{{.Id}}',image)
+            return subprocess.CompletedProcess(args,0,image+'\\n','')
         if args[0]=='ps':
             assert not self.created
             return subprocess.CompletedProcess(args,0,'','')
@@ -1154,8 +1303,8 @@ captured={}; verified=[]
 with preserved_failure_fixture() as directory:
     root=Path(directory)
     with contextlib.ExitStack() as stack:
-        def prepare(path, *, runner_uid):
-            context=real_prepare(path, runner_uid=runner_uid)
+        def prepare(path, *, runner_uid, reviewed_image_id):
+            context=real_prepare(path, runner_uid=runner_uid, reviewed_image_id=reviewed_image_id)
             from proctor import db,supervisor
             conn=hosted._connect(root)
             roles={jid:db.meta(db.job(conn,jid))['role'] for jid in context['jobs']}; conn.close()
@@ -1179,11 +1328,12 @@ with preserved_failure_fixture() as directory:
             captured['pre_join']=snapshot
             return real_join(gate,context)
         stack.enter_context(mock.patch.object(hosted,'prepare',side_effect=prepare))
+        stack.enter_context(mock.patch.object(hosted.subprocess,'run',side_effect=scripted_inspect))
         stack.enter_context(mock.patch.object(hosted,'_verify_joined_reopened',side_effect=verify))
         stack.enter_context(mock.patch.object(hosted,'_join_verified_pair',side_effect=join))
         result=None
         try:
-            result=hosted.run_docker_once(root,disposable_ack='I own this disposable Docker daemon',wait_seconds=30)
+            result=hosted.run_docker_once(root,disposable_ack='I own this disposable Docker daemon',reviewed_image_id=image,wait_seconds=30)
         except Exception as exc:
             from proctor.supervisor import Blocked
             if not fail_joined or not isinstance(exc, Blocked):
