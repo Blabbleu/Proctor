@@ -22,7 +22,7 @@ if [ -e "$out/report.json" ] || [ -L "$out/report.json" ]; then
 fi
 # mkdir is deliberately exclusive: a retry with the same attempt must fail.
 attempt_out="$out/fixture-$attempt"
-mkdir -- "$attempt_out" || exit 2
+mkdir -m 750 -- "$attempt_out" || exit 2
 worker="$(dirname -- "$(realpath -e -- "$0")")/jobfill_fixture_worker.py"
 "$worker" "$role" "$attempt_out" "$skill" --detached "$control" "$job" "$attempt" "$timeout" >&2
 # Publish without replacement, then leave exactly one link for the collector.

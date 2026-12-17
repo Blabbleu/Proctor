@@ -1,0 +1,50 @@
+name: Manual disposable activation
+on:
+  workflow_dispatch:
+    inputs:
+      reviewed_main_sha:
+        description: Full reviewed main commit SHA (must equal this dispatch SHA)
+        required: true
+        type: string
+      release_sha256:
+        description: Independently approved target flat-package SHA256
+        required: true
+        type: string
+permissions:
+  contents: read
+jobs:
+  activation:
+    if: ${{ github.repository == 'Blabbleu/Proctor' && github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Verify pins and run on the disposable hosted runner
+        env:
+          REVIEWED_SHA: ${{ inputs.reviewed_main_sha }}
+          RELEASE_SHA256: ${{ inputs.release_sha256 }}
+          EVENT_SHA: ${{ github.sha }}
+          REPOSITORY: ${{ github.repository }}
+          EVENT_REF: ${{ github.ref }}
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          set -euo pipefail
+          [[ "$REPOSITORY" == "Blabbleu/Proctor" && "$EVENT_REF" == "refs/heads/main" && "$EVENT_NAME" == "workflow_dispatch" ]]
+          stage=$(mktemp -d /tmp/proctor-activation.XXXXXXXX)
+          trap 'rm -rf -- "$stage"' EXIT
+          chmod 755 "$stage"
+          /usr/bin/python3 -B examples/manual_activation_stage.py \
+            --repo "$GITHUB_WORKSPACE" --destination "$stage/input"
+          sudo /usr/bin/python3 -B "$stage/input/checkout/examples/hosted_first_run.py" \
+            --i-understand-this-host-is-disposable \
+            --staged-release "$RELEASE_SHA256" \
+            --activate-from-package "$stage/input/prior/proctor" \
+            --activate-from-release 87d881c322b137711f3b5cf112f9ac6dcfc44503b2b5c25fa428f37777899b1c \
+            --receipt "$stage/receipt.json"
+          # The host script publishes only after its real cleanup and receipt gates.
+          test -f "$stage/receipt.json"
+          cat "$stage/receipt.json"
