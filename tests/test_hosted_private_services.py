@@ -746,6 +746,86 @@ time.sleep(300)  # remain healthy until the test stops the synthetic service
                 self.assertEqual(calls, expected_calls)
                 service.idle.assert_called_once_with()
 
+    def test_lifecycle_final_continuity_rejects_late_drift_and_allows_second_job(self):
+        from proctor import project_update, release
+        acknowledge = self.synthetic_acknowledger()
+        etc, state = self.root / 'etc', self.root / 'state'
+        current = self.runtime / 'proctor'
+        planner = state / 'orch/proctor-sample/state.json'
+        first, second = 'j0101-abcdef', 'j0101-123456'
+        tables = ('jobs', 'attempts', 'events', 'checks', 'tokens', 'usage',
+                  'gateway_blocks', 'outbox', 'requests', 'detached_launches')
+        cases = [('valid', None, None), ('planner', 'revalidate', None)]
+        cases += [('history', phase, 'checks') for phase in ('second', 'revalidate')]
+        cases += [('addition', 'revalidate', 'events')]
+        for kind, phase, table in cases:
+            with self.subTest(kind=kind, phase=phase, table=table):
+                for name in reversed(tables):
+                    self.conn.execute('DELETE FROM ' + name)
+                planner.unlink(missing_ok=True)
+                projects, settings = project_update.effective(current, etc, state)
+                calls = []
+                service = mock.Mock(healthy=mock.Mock(return_value=True), processes=[object()])
+                def activate(*args):
+                    calls.append('activate')
+                    return {'status': 'current'} if calls.count('activate') == 2 else {'status': 'updated', 'previous': 'prior'}
+                def mutate():
+                    if kind == 'planner':
+                        planner.write_bytes(planner.read_bytes() + b' ')
+                    elif kind == 'addition':
+                        db.event(self.conn, first, 'other', 'late addition')
+                    elif kind == 'history':
+                        predicates = {'jobs': ('id', first), 'attempts': ('job_id', first),
+                                      'events': ('msg', 'historical'), 'checks': ('job_id', first),
+                                      'tokens': ('job_id', first), 'usage': ('job_id', first),
+                                      'gateway_blocks': ('job_id', first), 'outbox': ('job_id', first),
+                                      'requests': ('job_id', first), 'detached_launches': ('attempt_id', first + '-a1')}
+                        column, value = predicates[table]
+                        changed = {'jobs': 'goal', 'attempts': 'note', 'events': 'msg', 'checks': 'name',
+                                   'tokens': 'hash', 'usage': 'note', 'gateway_blocks': 'reason',
+                                   'outbox': 'body', 'requests': 'payload', 'detached_launches': 'daemon_id'}
+                        self.conn.execute('UPDATE ' + table + ' SET ' + changed[table] + '=? WHERE ' + column + '=?',
+                                          ('drift', value))
+                def job(version):
+                    jid = first if version == 'new' else second
+                    calls.append('job:' + version)
+                    self.conn.execute('INSERT INTO jobs(id,project,title,goal,acceptance,harness,state,created_at) VALUES(?,?,?,?,?,?,?,?)',
+                                      (jid, 'proctor-sample', 't', 'g', '[]', 'mock', 'ready_for_review', 0))
+                    aid = jid + '-a1'
+                    self.conn.execute('INSERT INTO attempts(id,job_id,seq,round,kind,started_at) VALUES(?,?,?,?,?,?)',
+                                      (aid, jid, 1, 0, 'baseline', 0))
+                    release.record_attempt(self.conn, jid, aid, version, projects['proctor-sample'], settings)
+                    if version == 'new':
+                        db.event(self.conn, jid, 'other', 'historical')
+                        self.conn.execute('INSERT INTO checks(job_id,stage,name,command,required,status,ts) VALUES(?,?,?,?,?,?,?)', (jid, 'baseline', 'test', 'true', 1, 'pass', 0))
+                        self.conn.execute('INSERT INTO tokens(hash,job_id,attempt_id,created_at) VALUES(?,?,?,?)', ('token', jid, aid, 0))
+                        self.conn.execute('INSERT INTO usage(job_id,attempt_id,ts,day) VALUES(?,?,?,?)', (jid, aid, 0, 'day'))
+                        self.conn.execute('INSERT INTO gateway_blocks(job_id,attempt_id,ts,kind,reason) VALUES(?,?,?,?,?)', (jid, aid, 0, 'budget', 'test'))
+                        self.conn.execute('INSERT INTO outbox(job_id,created_at,body,status) VALUES(?,?,?,?)', (jid, 0, 'test', 'sent'))
+                        self.conn.execute('INSERT INTO requests(kind,job_id,payload,status,created_at) VALUES(?,?,?,?,?)', ('sync', jid, '{}', 'done', 0))
+                        self.conn.execute('INSERT INTO detached_launches(attempt_id,daemon_id) VALUES(?,?)', (aid, 'test'))
+                    elif phase == 'second':
+                        mutate()
+                    return {'job_id': jid}
+                def revalidate(receipt, version):
+                    calls.append('revalidate')
+                    if phase == 'revalidate':
+                        mutate()
+                    return dict(receipt)
+                with mock.patch.object(hosted, 'activate_staged', side_effect=activate):
+                    def run():
+                        return hosted.checked_activation_lifecycle(current, self.root / 'candidate', etc, state,
+                            'old', 'new', self.root / 'backups', service, job, revalidate, acknowledge)
+                    if kind == 'valid':
+                        self.assertEqual(run(), {'job_id': first})
+                        self.assertEqual(self.conn.execute('SELECT count(*) FROM jobs').fetchone()[0], 2)
+                        self.assertEqual(calls[-1], 'revalidate')
+                    else:
+                        with self.assertRaisesRegex(RuntimeError, 'planner state|first.job history'):
+                            run()
+                        if phase == 'revalidate':
+                            self.assertEqual(calls[-1], 'revalidate')
+
     @mock.patch.object(hosted, 'verify_attempt_releases', new=lambda *args: None)
     def test_reversal_refuses_changed_ledger(self):
         acknowledge = self.synthetic_acknowledger()

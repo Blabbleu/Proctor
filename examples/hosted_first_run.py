@@ -91,6 +91,24 @@ def checked_activation_lifecycle(current, candidate, etc, state, prior, expected
             return project_update.contents(conn)
         finally:
             conn.close()
+    def history(jid):
+        # Keep all rows belonging to the first job, while allowing a second job
+        # to append its own rows. Read all tables from one SQLite snapshot.
+        conn = db.connect_readonly(ledger)
+        try:
+            conn.execute('BEGIN')
+            result = {'jobs': [tuple(row) for row in conn.execute(
+                'SELECT * FROM jobs WHERE id=? ORDER BY rowid', (jid,))]}
+            for table in ('events', 'checks', 'attempts', 'tokens', 'usage',
+                          'gateway_blocks', 'outbox', 'requests'):
+                result[table] = [tuple(row) for row in conn.execute(
+                    'SELECT * FROM ' + table + ' WHERE job_id=? ORDER BY rowid', (jid,))]
+            result['detached_launches'] = [tuple(row) for row in conn.execute(
+                'SELECT * FROM detached_launches WHERE attempt_id IN '
+                '(SELECT id FROM attempts WHERE job_id=?) ORDER BY rowid', (jid,))]
+            return result
+        finally:
+            conn.close()
     def policy():
         try:
             projects, settings = project_update.effective(Path(current), Path(etc), Path(state))
@@ -142,6 +160,10 @@ def checked_activation_lifecycle(current, candidate, etc, state, prior, expected
     check_policy()
     services.idle()
     before = snapshot()
+    first_history = history(first['job_id'])
+    def check_history():
+        if history(first['job_id']) != first_history:
+            raise RuntimeError('first job history changed')
     reverse = activate_staged(current, Path(forward['previous']), etc, state, expected, prior, backups, services)
     if reverse.get('status') != 'updated' or snapshot() != before:
         raise RuntimeError('reversal changed ledger or failed')
@@ -150,6 +172,7 @@ def checked_activation_lifecycle(current, candidate, etc, state, prior, expected
     check_policy()
     second = job(prior)
     check_policy()
+    check_history()
     check_attempts(second, prior)
     if planner_state.read_bytes() != planner_bytes:
         raise RuntimeError('second job changed planner state')
@@ -161,6 +184,9 @@ def checked_activation_lifecycle(current, candidate, etc, state, prior, expected
     check_attempts(second, prior)
     snapshot()
     check_policy()
+    check_history()
+    if planner_state.read_bytes() != planner_bytes:
+        raise RuntimeError('revalidation changed planner state')
     return first
 
 
