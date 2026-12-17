@@ -327,6 +327,42 @@ def _bind_reviewed_blocking(gate, image):
     gate.run_blocking = MethodType(run_blocking, gate)
 
 
+def _verify_reviewed_job_images(conn, context, ids):
+    """Re-read all bound jobs; legacy non-hosted fixture calls have no pin."""
+    image = context.get('reviewed_image_id')
+    if image is None:
+        return
+    from proctor import db
+    if type(image) is not str or re.fullmatch(r'sha256:[0-9a-f]{64}', image) is None:
+        raise ValueError('invalid reviewed image pin')
+    for jid in ids:
+        row = db.job(conn, jid)
+        if row is None or row['image'] != image:
+            raise RuntimeError('hosted job runner image changed')
+
+
+def _bind_reviewed_detached(gate, image):
+    """Bind this lab's detached claims to the reviewed local runner image."""
+    from proctor import supervisor
+
+    def prepare(job, project, args):
+        _check_reviewed_pin({'reviewed_image_id': image}, gate.settings)
+        if job['image'] != image or args[-4] != image or args[0] != 'create':
+            raise ValueError('hosted detached runner image changed')
+        args.insert(1, '--pull=never')
+        expected = tuple(args)
+        policy = supervisor._policy_digest(project, gate.settings)
+        def verify(current, actual):
+            _check_reviewed_pin({'reviewed_image_id': image}, gate.settings)
+            if (current is None or current['image'] != image or job['image'] != image
+                    or tuple(actual) != expected or actual.count('--pull=never') != 1
+                    or supervisor._policy_digest(project, gate.settings) != policy):
+                raise ValueError('hosted detached runner claim changed')
+        return verify
+    gate._lab_detached_prepare = prepare
+    gate._lab_fail_closed = True
+
+
 def _retain_hosted_pair(gate, *, reviewed_image_id=None):
     """Install fixture-only retention on the exact barrier-compatible gate."""
     from types import MethodType
@@ -358,6 +394,7 @@ def _retain_hosted_pair(gate, *, reviewed_image_id=None):
     if reviewed_image_id is not None:
         _bind_reviewed_project_image(gate, reviewed_image_id)
         _bind_reviewed_blocking(gate, reviewed_image_id)
+        _bind_reviewed_detached(gate, reviewed_image_id)
     return gate
 
 
@@ -579,7 +616,9 @@ def _join_verified_pair(gate, context):
         raise RuntimeError('source worktree is not clean')
     source_refs = source_git('show-ref')
     ids = context['jobs']
+    _verify_reviewed_job_images(gate.conn, context, ids)
     gate.verify_sibling_join_evidence(ids)
+    _verify_reviewed_job_images(gate.conn, context, ids)
     rows = [db.job(gate.conn, jid) for jid in ids]
     candidates = [row['candidate_commit'] for row in rows]
     repo = root / 'join.git'
@@ -593,6 +632,7 @@ def _join_verified_pair(gate, context):
             raise RuntimeError('imported sibling ref changed')
     git('update-ref', 'refs/heads/main', base)
     _require_source_base(source, base)
+    _verify_reviewed_job_images(gate.conn, context, ids)
     joined = gate.join_verified_siblings(ids[0], ids[1], str(repo), *refs, 'refs/proctor/lab/combined')
     commit = joined['commit']
     if (joined['parents'] != candidates or joined['base'] != base or joined['landing_allowed'] is not False
@@ -628,10 +668,12 @@ def _join_verified_pair(gate, context):
     validator.settings = gate.settings
     if context.get('reviewed_image_id') is not None:
         _bind_reviewed_project_image(validator, context['reviewed_image_id'])
+        _bind_reviewed_detached(validator, context['reviewed_image_id'])
     _require_source_base(source, base)
     gate.verify_sibling_join_evidence(ids)
     if validator.admit_joined_validation(gate, commit) != jid:
         raise RuntimeError('joined admission failed')
+    _verify_reviewed_job_images(gate.conn, context, [*ids, jid])
     validator.enable_joined_check_evidence(gate, jid, commit)
     validator.mkdir(validator.jdir(jid) / 'in')
     validator.launch_checks(db.job(gate.conn, jid), context['project'], 'validate-r0', commit)
@@ -674,11 +716,15 @@ def _verify_joined_reopened(gate, context, joined, trusted):
                                              handoff_digest=context['handoff'], jobfill_release_dirs=controls,
                                              empty_initial_inventory=True)
             reopened.settings = settings
+            _verify_reviewed_job_images(conn, context, [*ids, jid])
             reopened.enable_sibling_join_evidence(ids)
+            _verify_reviewed_job_images(conn, context, [*ids, jid])
             identity = dict(identities[ids[0]], job=jid)
             checker = LabSupervisor(conn, side, root/'private', {jid: identity}, common.load_project)
             checker.settings = reopened.settings
-            return checker.verify_joined_result(reopened, trusted)
+            result = checker.verify_joined_result(reopened, trusted)
+            _verify_reviewed_job_images(conn, context, [*ids, jid])
+            return result
 
 
 def _observed_success(supervisor, row, attempt, cid, stage):

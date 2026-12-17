@@ -620,6 +620,9 @@ class Supervisor:
                         tmpfs_work=tmpfs_work)
         args[0] = "create"
         args += ["bash", "/opt/proctor/run.sh", mode]
+        # Optional fixture-only policy; ordinary supervisors have no hook.
+        prepare = getattr(self, "_lab_detached_prepare", None)
+        verify_lab_claim = prepare(job, project, args) if prepare is not None else None
         deadline = min(job["deadline"] or now() + minutes * 60, now() + minutes * 60)
         pending_check = job['step'] in ('await_baseline', 'await_validate') and mode == 'checks'
         original_intent = db.meta(job).get('prelaunch_check') if pending_check else None
@@ -646,6 +649,8 @@ class Supervisor:
         self.conn.execute("BEGIN IMMEDIATE")
         try:
             current = db.job(self.conn, jid)
+            if verify_lab_claim is not None:
+                verify_lab_claim(current, args)
             if current["cancel_requested"]:
                 self.conn.execute("ROLLBACK")
                 return None
@@ -1693,6 +1698,8 @@ class Supervisor:
         except ProjectError as e:
             self.finish(job["id"], "blocked_environment", f"project registry: {e}")
         except Exception as e:
+            if getattr(self, "_lab_fail_closed", False):
+                raise
             log.exception("job %s", job["id"])
             j = db.job(self.conn, job["id"])
             n = db.meta(j).get("internal_errors", 0) + 1

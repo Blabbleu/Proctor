@@ -29,6 +29,53 @@ def enough_real_disk():
 
 
 class ServiceBoundaryTests(unittest.TestCase):
+    def test_fast_detached_reviewed_image_claim_after_daemon_read(self):
+        self.invoke('''
+import sqlite3, subprocess, sys
+from unittest import mock
+sys.path.insert(0,sys.argv[1])
+import hosted_jobfill_pair as hosted
+from proctor import db, supervisor
+from proctor.running_pair import RunningPairSupervisor
+image='sha256:'+'a'*64; other='sha256:'+'b'*64
+for drift in (True, False):
+    conn=sqlite3.connect(':memory:',isolation_level=None); conn.row_factory=sqlite3.Row; db.init(conn)
+    conn.execute("INSERT INTO jobs(id,project,title,goal,acceptance,harness,state,created_at,notify,step,attempt_seq,deadline,image) VALUES ('j-one','example','t','g','[]','mock','preparing',1,0,'sync',0,9999999999,?)",(image,))
+    gate=RunningPairSupervisor.__new__(RunningPairSupervisor); gate.conn=conn; gate.mock_skill_worker=False
+    gate.settings={'runner':{'uid':12345,'reviewed_image_id':image}}
+    hosted._retain_hosted_pair(gate,reviewed_image_id=image)
+    calls=[]
+    def daemon():
+        if drift: conn.execute("UPDATE jobs SET image=? WHERE id='j-one'",(other,))
+        return 'daemon'
+    def docker(*args, **kw):
+        calls.append(args)
+        return subprocess.CompletedProcess(args,0,('d'*64+'\\n') if args[0]=='create' else '', '')
+    project={'runner':{'tmp_size':'1m','memory':'1g','cpus':1,'pids':32}}
+    with mock.patch.object(supervisor,'docker_daemon_id',side_effect=daemon), \
+         mock.patch.object(supervisor,'docker',side_effect=docker), \
+         mock.patch.object(supervisor,'proctor_gid',return_value=123), \
+         mock.patch.object(supervisor,'record_attempt'):
+        job=db.job(conn,'j-one')
+        try:
+            launch=lambda current: gate.launch(current,project,'worker-r0','worker',[],{})
+            result=gate.guard(job,launch) if drift else launch(job)
+        except (ValueError,RuntimeError,supervisor.Blocked):
+            if not drift: raise
+        else:
+            if drift: raise AssertionError('image drift accepted')
+            assert result=='j-one-a1'
+    count=conn.execute('SELECT count(*) FROM attempts').fetchone()[0]
+    claims=conn.execute('SELECT count(*) FROM detached_launches').fetchone()[0]
+    if drift:
+        assert count==claims==0 and not calls, (count,claims,calls)
+        assert db.job(conn,'j-one')['phase_container'] is None
+    else:
+        assert count==claims==1 and [a[0] for a in calls]==['create','start']
+        assert '--pull=never' in calls[0] and calls[0][-4:]==(image,'bash','/opt/proctor/run.sh','worker')
+    conn.close()
+''')
+
     def test_fast_hosted_blocking_reviewed_image_boundary(self):
         self.invoke('''
 import subprocess, sys
@@ -769,6 +816,43 @@ mock.patch.object(pwd, 'getpwuid', side_effect=_fixture_getpwuid).start()
                     raise RuntimeError('fixture failure')
             self.assertEqual((Path(failed) / 'evidence').read_text(), 'evidence')
 
+    def test_fast_reopened_verification_rejects_each_image_drift(self):
+        self.invoke('''
+import sqlite3, sys, tempfile
+from pathlib import Path
+from types import SimpleNamespace
+from unittest import mock
+sys.path.insert(0,sys.argv[1])
+import hosted_jobfill_pair as hosted
+from proctor import common, db
+image='sha256:'+'a'*64; other='sha256:'+'b'*64
+with tempfile.TemporaryDirectory() as d:
+    root=Path(d); (root/'state/db').mkdir(parents=True)
+    conn=hosted._connect(root); db.init(conn)
+    for jid in ('first','second','joined'):
+        conn.execute("INSERT INTO jobs(id,project,title,goal,acceptance,harness,state,created_at,image) VALUES (?,'example','t','g','[]','mock','validating',1,?)",(jid,image))
+    ids=['first','second']; joined={'validation_job':'joined','commit':'a'*40}
+    trusted={'job':'joined','candidate':'a'*40}
+    context={'root':d,'jobs':ids,'base':'c'*40,'definition':{},'project':{},'handoff':'pin','reviewed_image_id':image}
+    gate=SimpleNamespace(conn=conn,side_ledger=sqlite3.connect(':memory:'))
+    with mock.patch('proctor.pair_proof.PairProof'), \
+         mock.patch('proctor.running_pair.RunningPairSupervisor') as pair, \
+         mock.patch('proctor.lab_supervisor.LabSupervisor') as validator, \
+         mock.patch.object(common,'load_settings',return_value={'runner':{'reviewed_image_id':image}}):
+        validator.return_value.verify_joined_result.return_value=True
+        for drift in (None,'first','second','joined'):
+            if drift: conn.execute('UPDATE jobs SET image=? WHERE id=?',(other,drift))
+            try: result=hosted._verify_joined_reopened(gate,context,joined,trusted)
+            except (RuntimeError,ValueError):
+                if drift is None: raise
+            else:
+                if drift: raise AssertionError('reopened image drift accepted: '+drift)
+                assert result is True
+            if drift: conn.execute('UPDATE jobs SET image=? WHERE id=?',(image,drift))
+        assert validator.return_value.verify_joined_result.call_count==1
+    gate.side_ledger.close(); conn.close()
+''')
+
     def test_fast_join_verify_reopens_ledgers_and_gate(self):
         self.invoke('''
 import sqlite3, sys, tempfile
@@ -1495,8 +1579,22 @@ with preserved_failure_fixture() as directory:
         assert not any(a[0]=='run' and ('rm' in a or 'rm -rf' in ' '.join(a)) for a in adapter.calls)
         uid=424241 if os.geteuid()!=424241 else 424242
         assert all(spec[spec.index('--user')+1] == str(uid)+':'+str(os.getegid()) for spec in adapter.created.values())
+        # Both positive and deliberately failing integrated runs must exercise
+        # the reviewed image on every detached create, including joined checks.
+        assert len(adapter.created)==7
+        detached_jobs=[]
+        for spec in adapter.created.values():
+            assert spec[0]=='create' and spec.count('--pull=never')==1, spec
+            assert spec[-4:-1]==(image,'bash','/opt/proctor/run.sh'), spec
+            _,_,labels=adapter.options(spec)
+            detached_jobs.append(labels['proctor.job'])
+        assert set(ctx['jobs']).issubset(detached_jobs)
+        assert len(set(detached_jobs)-set(ctx['jobs']))==1
+        from proctor import db
         conn=hosted._connect(root)
         try:
+            for job_id in set(detached_jobs):
+                assert db.job(conn, job_id)['image']==image
             errors=[tuple(r) for r in conn.execute("SELECT job_id,kind,msg FROM events WHERE kind IN ('error','cleanup') ORDER BY id")]
             assert not errors, errors
             for sibling in ctx['jobs']:
