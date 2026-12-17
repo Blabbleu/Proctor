@@ -240,6 +240,11 @@ class ReceiptPublicationTest(unittest.TestCase):
         self.temp = self.enterContext(tempfile.TemporaryDirectory())
         self.root = Path(self.temp)
         self.destination = self.root / 'receipt.json'
+        self.prior_package = self.root / 'prior' / 'proctor'
+        self.prior_package.mkdir(parents=True)
+        (self.prior_package / 'cli.py').write_text('# private receipt fixture\n')
+        from proctor.release import release_id
+        self.prior_release = release_id(self.prior_package)
         self.receipt = {'job_id': 'j0101-abcdef', 'passed': True}
         self.workspaces = []
         self.cleanup_error = False
@@ -341,11 +346,12 @@ class ReceiptPublicationTest(unittest.TestCase):
                 mock.patch.object(hosted, 'verified_receipt', return_value=self.receipt),
                 mock.patch.object(db, 'job', return_value={'state': 'ready_for_review'}),
                 mock.patch.object(project_update, 'stage', side_effect=lambda source, dest: dest.mkdir()),
-                mock.patch.object(project_update, 'payload', return_value='old'),
+                mock.patch.object(project_update, 'payload', return_value=self.prior_release),
             ):
                 stack.enter_context(patcher)
             if self.mode == 'activation':
-                hosted.run_host(self.destination, staged_release='new', prior_package='/prior', prior_release='old')
+                hosted.run_host(self.destination, staged_release='new', prior_package=self.prior_package,
+                                prior_release=self.prior_release)
             else:
                 hosted.run_host(self.destination, rehearse_start_crash=self.mode == 'crash')
 
@@ -358,6 +364,12 @@ class ReceiptPublicationTest(unittest.TestCase):
         self.assertFalse(Path(self.workspaces[0].name).exists())
         self.assertEqual(self.destination.stat().st_mode & 0o777, 0o600)
         self.assertEqual(list(self.root.glob('.proctor-receipt-*')), [])
+
+    def test_wrong_prior_generation_never_publishes_receipt(self):
+        self.prior_release = '0' * 64
+        with self.assertRaisesRegex(ValueError, 'prior generation does not match release'):
+            self.run_fixture()
+        self.assertFalse(self.destination.exists())
 
     def test_link_time_destination_race_preserves_other_writer(self):
         original_link = self.link_hook
@@ -553,7 +565,12 @@ class PrivateServicesTest(unittest.TestCase):
 role, module, ledger, mode = sys.argv[1:]
 if mode == 'exit': sys.exit(9)
 st = os.stat(ledger)
-print('ACTIVATION_CHILD '+json.dumps({'module':module,'sha256':hashlib.sha256(pathlib.Path(module).read_bytes()).hexdigest(),'ledger':[st.st_dev,st.st_ino]}),flush=True)
+generation = {p.name:hashlib.sha256(p.read_bytes()).hexdigest() for p in sorted(pathlib.Path(module).parent.glob('*.py'))}
+marker = {'module':str(pathlib.Path(module).resolve()),'sha256':hashlib.sha256(pathlib.Path(module).read_bytes()).hexdigest(),'generation':generation,'ledger':[st.st_dev,st.st_ino]}
+if mode == 'wrong_generation': marker['generation']['common.py'] = '0' * 64
+print('ACTIVATION_CHILD '+json.dumps(marker),flush=True)
+if mode == 'duplicate':
+    print('ACTIVATION_CHILD '+json.dumps(marker),flush=True)
 if role == 'supervisor': print('startup recovery complete',flush=True)
 if mode == 'silent': time.sleep(10)
 time.sleep(300)  # remain healthy until the test stops the synthetic service
@@ -592,7 +609,123 @@ time.sleep(300)  # remain healthy until the test stops the synthetic service
         self.assertTrue(all(p.poll() is not None for p in self.spawned))
         self.assertFalse(service.healthy())
 
-    def test_activation_reverses_with_synthetic_terminal_history_for_idle_gate(self):
+    def test_focused_duplicate_readiness_is_rejected(self):
+        self.modes['broker'] = 'duplicate'
+        service = self.service()
+        with self.assertRaisesRegex(RuntimeError, 'identity|marker'):
+            service.start()
+        self.assertTrue(all(p.poll() is not None for p in self.spawned))
+
+    def test_focused_interior_drift_during_launch_is_rejected(self):
+        package = self.runtime / 'proctor'
+        package.unlink()
+        shutil.copytree(hosted.ROOT / 'proctor', package, ignore=shutil.ignore_patterns('__pycache__'))
+        service = self.service()
+        spawn = service.popen
+        def drift(*args, **kwargs):
+            process = spawn(*args, **kwargs)
+            if len(self.spawned) == 2:
+                with (package / 'common.py').open('ab') as stream:
+                    stream.write(b'\n# drift during startup\n')
+            return process
+        service.popen = drift
+        with self.assertRaisesRegex(RuntimeError, 'generation|identity'):
+            service.start()
+        self.assertTrue(all(p.poll() is not None for p in self.spawned))
+
+    def test_focused_real_instrumentation_repeated_connections_attest_once(self):
+        package = self.runtime / 'proctor'
+        package.unlink()
+        package.mkdir()
+        (package / '__init__.py').write_text('')
+        (package / 'db.py').write_text(
+            'import os, sqlite3\ndef connect():\n'
+            '    return sqlite3.connect(os.path.join(os.environ["PROCTOR_STATE"], "db/proctor.db"))\n')
+        (package / 'supervisor.py').write_text(
+            'import time\nfrom . import db\ndef main():\n'
+            '    a = db.connect(); b = db.connect()\n'
+            '    print("startup recovery complete", flush=True)\n    time.sleep(300)\n')
+        (package / 'broker.py').write_text(
+            'import time\ndef broker_loop(connect):\n'
+            '    a = connect(); b = connect()\n    time.sleep(300)\n')
+        env = dict(os.environ, PROCTOR_STATE=str(self.root / 'state'))
+        service = hosted.PrivateServices(self.runtime, self.ledger, self.logs,
+            {'supervisor': env, 'broker': env},
+            command=lambda role: ['/usr/bin/python3', '-B', '-u', '-c', hosted.ACTIVATION_CHILD, role],
+            timeout=3)
+        self.addCleanup(service.stop)
+        service.start()
+        self.assertTrue(service.healthy())
+        for role, stream in self.logs.items():
+            stream.flush()
+            lines = [line for line in Path(stream.name).read_text().splitlines()
+                     if line.startswith('ACTIVATION_CHILD ')]
+            self.assertEqual(len(lines), 1, role)
+            self.assertIn('generation', json.loads(lines[0].split(' ', 1)[1]))
+
+    def test_focused_wrong_child_generation_with_same_entrypoint_is_rejected(self):
+        self.modes['broker'] = 'wrong_generation'
+        service = self.service()
+        with self.assertRaisesRegex(RuntimeError, 'identity|generation'):
+            service.start()
+
+    def test_focused_fenced_start_rejects_wrong_candidate_interior(self):
+        from proctor import project_update
+        package = self.runtime / 'proctor'
+        package.unlink()
+        shutil.copytree(hosted.ROOT / 'proctor', package, ignore=shutil.ignore_patterns('__pycache__'))
+        candidate = self.root / 'candidate/proctor'
+        candidate.parent.mkdir()
+        shutil.copytree(package, candidate)
+        with (candidate / 'common.py').open('ab') as out:
+            out.write(b'\n# approved target\n')
+        prior, expected = project_update.payload(package), project_update.payload(candidate)
+        service = self.service()
+        def fake_activation(*args):
+            shutil.rmtree(package)
+            shutil.copytree(candidate, package)
+            (package / 'cli.py').write_bytes(project_update.STUB)
+            with (package / 'common.py').open('ab') as out:
+                out.write(b'\n# unapproved interior\n')
+            service.start()
+            return {'status': 'updated'}
+        with mock.patch.object(project_update, 'plan', return_value={'status': 'compatible'}), \
+             mock.patch.object(project_update, 'activate', side_effect=fake_activation):
+            with self.assertRaisesRegex(RuntimeError, 'generation|identity'):
+                hosted.activate_staged(package, candidate, self.root / 'etc', self.root / 'state',
+                                       prior, expected, self.root / 'backups', service)
+
+    def test_focused_candidate_changed_after_payload_validation_is_rejected(self):
+        from proctor import project_update
+        package = self.runtime / 'proctor'
+        package.unlink()
+        shutil.copytree(hosted.ROOT / 'proctor', package, ignore=shutil.ignore_patterns('__pycache__'))
+        candidate = self.root / 'candidate/proctor'
+        candidate.parent.mkdir()
+        shutil.copytree(package, candidate)
+        with (candidate / 'common.py').open('ab') as out:
+            out.write(b'\n# approved\n')
+        prior, expected = project_update.payload(package), project_update.payload(candidate)
+        service = self.service()
+        def plan(*args):
+            with (candidate / 'common.py').open('ab') as out:
+                out.write(b'\n# changed after validation\n')
+            return {'status': 'compatible'}
+        with mock.patch.object(project_update, 'plan', side_effect=plan), \
+             mock.patch.object(project_update, 'activate', return_value={'status': 'updated'}):
+            with self.assertRaisesRegex((ValueError, RuntimeError), 'generation|release'):
+                hosted.activate_staged(package, candidate, self.root / 'etc', self.root / 'state',
+                                       prior, expected, self.root / 'backups', service)
+
+    def test_focused_late_duplicate_revokes_health(self):
+        service = self.service()
+        service.start()
+        self.assertTrue(service.healthy())
+        self.logs['broker'].write('ACTIVATION_CHILD {}\n')
+        self.logs['broker'].flush()
+        self.assertFalse(service.healthy())
+
+    def test_focused_activation_reverses_with_synthetic_terminal_history_for_idle_gate(self):
         from proctor import project_update
         from proctor.release import release_id
 

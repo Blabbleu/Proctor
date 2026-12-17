@@ -2,6 +2,7 @@
 """Disposable-host Docker smoke for the real mock-only supervisor lifecycle."""
 import argparse
 import grp
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -68,6 +69,17 @@ def activate_staged(current, candidate, etc, state, prior, expected, backups, se
     plan = project_update.plan(current, candidate, etc, state, expected, backups)
     if plan['status'] not in ('compatible', 'current'):
         raise ValueError('activation plan ' + plan['status'])
+    if isinstance(services, PrivateServices) and plan['status'] != 'current':
+        from proctor.release import fingerprint
+        target = package_generation(candidate)
+        if fingerprint(target) != expected:
+            raise ValueError('target generation does not match release')
+        target['cli.py'] = hashlib.sha256(project_update.STUB).hexdigest()
+        services.expected_generation = target
+        try:
+            return project_update.activate(current, candidate, etc, state, active, expected, backups, services)
+        finally:
+            services.expected_generation = None
     return project_update.activate(current, candidate, etc, state, active, expected, backups, services)
 
 
@@ -575,24 +587,44 @@ def verified_receipt(conn, jid, mirror, retired_attempt=None, expected_release=N
     return {'schema': 1, 'project': 'proctor-sample', 'job_id': jid, 'candidate_sha': sha, 'check': 'sample', 'passed': True}
 
 
+def package_generation(package):
+    return {p.name: hashlib.sha256(p.read_bytes()).hexdigest()
+            for p in sorted(Path(package).glob('*.py'))}
+
+
 # Activation children run the real supervisor and broker, including Docker
 # inventory. This instrumentation verifies their package and open ledger only.
 ACTIVATION_CHILD = '''
 import hashlib, json, os, pathlib, sys
+package = pathlib.Path.cwd() / "proctor"
+def generation():
+    return {p.name: hashlib.sha256(p.read_bytes()).hexdigest()
+            for p in sorted(package.glob("*.py"))}
+before = generation()
 from proctor import db, supervisor, broker
+if generation() != before:
+    raise RuntimeError("package changed during imports")
 role = sys.argv[1]
 module = supervisor if role == "supervisor" else broker
 connect = db.connect
+reported = False
 def observed(*args, **kwargs):
+    global reported
     conn = connect(*args, **kwargs)
+    if reported:
+        return conn
     ledger = pathlib.Path(os.environ["PROCTOR_STATE"]) / "db/proctor.db"
     st = ledger.stat()
     if not any(os.path.exists(p) and os.stat(p).st_ino == st.st_ino and os.stat(p).st_dev == st.st_dev
                for p in pathlib.Path("/proc/self/fd").iterdir()):
         raise RuntimeError("open ledger descriptor missing")
+    current = generation()
+    if current != before:
+        raise RuntimeError("package changed before readiness")
     print("ACTIVATION_CHILD " + json.dumps({"module": str(pathlib.Path(module.__file__).resolve()),
           "sha256": hashlib.sha256(pathlib.Path(module.__file__).read_bytes()).hexdigest(),
-          "ledger": [st.st_dev, st.st_ino]}), flush=True)
+          "generation": current, "ledger": [st.st_dev, st.st_ino]}), flush=True)
+    reported = True
     return conn
 db.connect = observed
 if role == "supervisor": supervisor.main()
@@ -612,6 +644,8 @@ class PrivateServices:
         st = self.ledger.stat()
         self.identity = [st.st_dev, st.st_ino]
         self.ready = False
+        self.expected_generation = None
+        self.offsets, self.markers = {}, {}
 
     @staticmethod
     def _command(role):
@@ -619,12 +653,15 @@ class PrivateServices:
         return ['runuser', '-u', 'proctor', '--', *argv] if role == 'supervisor' else argv
 
     def start(self):
-        import hashlib
         if self.processes:
             raise RuntimeError('private processes already running')
         self.ready = False
         offsets = {}
+        package = self.runtime / 'proctor'
+        pinned_generation = self.expected_generation or package_generation(package)
         try:
+            if package_generation(package) != pinned_generation:
+                raise RuntimeError('private package generation mismatch before startup')
             for role in ('supervisor', 'broker'):
                 stream = self.logs[role]
                 stream.flush()
@@ -646,15 +683,22 @@ class PrivateServices:
                     raise RuntimeError('real Docker startup inventory held')
                 if ('startup recovery complete' in texts['supervisor'] and
                         all('ACTIVATION_CHILD ' in texts[role] for role in ('supervisor', 'broker'))):
+                    if package_generation(package) != pinned_generation:
+                        raise RuntimeError('private package generation changed during startup')
                     for role in ('supervisor', 'broker'):
                         lines = [line.split('ACTIVATION_CHILD ', 1)[1] for line in texts[role].splitlines()
                                  if line.startswith('ACTIVATION_CHILD ')]
+                        if len(lines) != 1:
+                            raise RuntimeError('private child marker count mismatch')
                         observed = json.loads(lines[0])
                         module = self.runtime / 'proctor' / (role + '.py')
-                        expected = {'module': str(module), 'sha256': hashlib.sha256(module.read_bytes()).hexdigest(),
+                        expected = {'module': str(module.resolve()), 'sha256': hashlib.sha256(module.read_bytes()).hexdigest(),
+                                    'generation': pinned_generation,
                                     'ledger': self.identity}
                         if observed != expected:
                             raise RuntimeError('private child identity mismatch')
+                        self.markers[role] = lines[0]
+                    self.offsets = offsets
                     self.ready = True
                     if not self.healthy():
                         raise RuntimeError('private processes not healthy')
@@ -676,9 +720,19 @@ class PrivateServices:
     def healthy(self):
         try:
             current = self.ledger.stat()
-            return (self.ready and len(self.processes) == 2 and all(p.poll() is None for p in self.processes)
-                    and self.identity == [current.st_dev, current.st_ino])
-        except OSError:
+            if not (self.ready and len(self.processes) == 2 and all(p.poll() is None for p in self.processes)
+                    and self.identity == [current.st_dev, current.st_ino]):
+                return False
+            for role, stream in self.logs.items():
+                stream.flush()
+                with open(stream.name, encoding='utf-8', errors='replace') as source:
+                    source.seek(self.offsets[role])
+                    lines = [line.split('ACTIVATION_CHILD ', 1)[1]
+                             for line in source.read().splitlines() if line.startswith('ACTIVATION_CHILD ')]
+                if lines != [self.markers[role]]:
+                    return False
+            return True
+        except (OSError, KeyError):
             return False
 
     def stop(self):
@@ -886,7 +940,12 @@ claude_binary = "/bin/false"
                     services = PrivateServices(runtime, state / 'db/proctor.db',
                                                {'supervisor': log, 'broker': broker_log},
                                                {'supervisor': env, 'broker': broker_env}, processes)
+                    from proctor.release import fingerprint
+                    services.expected_generation = package_generation(prior_package)
+                    if fingerprint(services.expected_generation) != prior_release:
+                        raise ValueError('prior generation does not match release')
                     services.start()
+                    services.expected_generation = None
                     first = processes[0]
                 def execute_job(expected_release, observe=None):
                     nonlocal jid
