@@ -303,8 +303,145 @@ def baseline_reopen(context, *, disposable_ack=None):
         side.close()
 
 
+def _require_source_base(source, base):
+    """Hold if the disposable source's main branch is not the approved base."""
+    try:
+        result = subprocess.run(['/usr/bin/git', '-C', str(source), 'rev-parse',
+                                 '--verify', 'refs/heads/main^{commit}'],
+                                env={'PATH': '/usr/bin:/bin', 'HOME': '/dev/null',
+                                     'GIT_CONFIG_NOSYSTEM': '1', 'GIT_CONFIG_GLOBAL': '/dev/null',
+                                     'GIT_TERMINAL_PROMPT': '0', 'GIT_OPTIONAL_LOCKS': '0'},
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                check=True, timeout=30)
+        if result.stdout.decode('ascii').strip() != base:
+            raise ValueError('source base moved')
+    except (OSError, ValueError, UnicodeError, subprocess.SubprocessError) as exc:
+        raise RuntimeError('approved source base unavailable or moved') from exc
+
+
+def _join_verified_pair(gate, context):
+    """Create and independently check the private join, then launch its check.
+
+    The caller owns both ledgers and all fixture paths exclusively; any failure
+    leaves the transition held and the partial evidence intact.
+    """
+    root = Path(context['root'])
+    source = root / 'source'
+    base = context['base']
+    _require_source_base(source, base)
+    from proctor import common, db, private_git_lab
+    from proctor.lab_supervisor import LabSupervisor
+
+    env = {'PATH': '/usr/bin:/bin', 'HOME': '/dev/null', 'GIT_CONFIG_NOSYSTEM': '1',
+           'GIT_CONFIG_GLOBAL': '/dev/null', 'GIT_TERMINAL_PROMPT': '0', 'GIT_OPTIONAL_LOCKS': '0'}
+    def command(*args, input=None, extra_env=None):
+        return subprocess.run(args, input=input, env=dict(env, **(extra_env or {})),
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                              timeout=30, check=True).stdout
+    def source_git(*args):
+        return command('/usr/bin/git', '-C', str(source), *args)
+    def git(*args, input=None, extra_env=None):
+        return command('/usr/bin/git', '--no-replace-objects', '--git-dir', str(repo),
+                       *args, input=input, extra_env=extra_env)
+
+    if source_git('status', '--porcelain', '-z'):
+        raise RuntimeError('source worktree is not clean')
+    source_refs = source_git('show-ref')
+    ids = context['jobs']
+    gate.verify_sibling_join_evidence(ids)
+    rows = [db.job(gate.conn, jid) for jid in ids]
+    candidates = [row['candidate_commit'] for row in rows]
+    repo = root / 'join.git'
+    command('/usr/bin/git', 'init', '--bare', '-q', str(repo))
+    repo.chmod(0o700)
+    refs = ('refs/heads/title', 'refs/heads/company')
+    for row, ref in zip(rows, refs):
+        original = 'refs/proctor/' + row['id'] + '/r0'
+        git('fetch', '-q', '--no-tags', str(gate.job_mirror(row)), original + ':' + ref)
+        if git('rev-parse', '--verify', ref + '^{commit}').decode().strip() != row['candidate_commit']:
+            raise RuntimeError('imported sibling ref changed')
+    git('update-ref', 'refs/heads/main', base)
+    _require_source_base(source, base)
+    joined = gate.join_verified_siblings(ids[0], ids[1], str(repo), *refs, 'refs/proctor/lab/combined')
+    commit = joined['commit']
+    if (joined['parents'] != candidates or joined['base'] != base or joined['landing_allowed'] is not False
+            or git('show', '-s', '--format=%P', commit).decode().split() != candidates
+            or git('show', '-s', '--format=%T', commit).decode().strip() != joined['tree']):
+        raise RuntimeError('joined commit identity mismatch')
+    # Independently construct the expected tree from the approved base and
+    # the exact checked sibling blobs, not from the merge output.
+    index_env = {'GIT_INDEX_FILE': str(root / 'independent-index')}
+    git('read-tree', base, extra_env=index_env)
+    for side, candidate in zip(('left', 'right'), candidates):
+        for path in joined['changed_paths'][side]:
+            entry = git('ls-tree', '-z', candidate, '--', path)
+            header, name = entry.rstrip(b'\0').split(b'\t', 1)
+            mode, kind, oid = header.decode('ascii').split()
+            if name.decode('utf-8') != path or kind != 'blob' or mode not in ('100644', '100755'):
+                raise RuntimeError('sibling tree entry invalid')
+            git('update-index', '--add', '--cacheinfo', mode + ',' + oid + ',' + path, extra_env=index_env)
+    if git('write-tree', extra_env=index_env).decode().strip() != joined['tree']:
+        raise RuntimeError('joined tree mismatch')
+    _require_source_base(source, base)
+    gate.verify_sibling_join_evidence(ids)
+    if source_git('status', '--porcelain', '-z') or source_git('show-ref') != source_refs:
+        raise RuntimeError('source changed during join')
+    jid = gate.joined_validation_id(gate, commit)
+    identity = dict(gate.identities[ids[0]], job=jid)
+    bundle = root / 'joined-base.bundle'
+    source_git('bundle', 'create', str(bundle), 'refs/heads/main')
+    mirror = private_git_lab.import_bundle(gate.side_ledger, root/'private', str(bundle), identity)
+    command('/usr/bin/git', '--git-dir', str(mirror), 'fetch', '-q', '--no-tags', str(repo),
+            'refs/proctor/lab/combined:refs/proctor/lab/combined')
+    validator = LabSupervisor(gate.conn, gate.side_ledger, root/'private', {jid: identity}, common.load_project)
+    validator.settings = gate.settings
+    _require_source_base(source, base)
+    gate.verify_sibling_join_evidence(ids)
+    if validator.admit_joined_validation(gate, commit) != jid:
+        raise RuntimeError('joined admission failed')
+    validator.enable_joined_check_evidence(gate, jid, commit)
+    validator.mkdir(validator.jdir(jid) / 'in')
+    validator.launch_checks(db.job(gate.conn, jid), context['project'], 'validate-r0', commit)
+    pin = json.loads(gate.side_ledger.execute('SELECT binding FROM lab_joined_launches WHERE job=?', (jid,)).fetchone()[0])
+    trusted = {key: pin[key] for key in ('job', 'attempt', 'stage', 'candidate', 'launch_id')}
+    gate._hosted_join = (validator, dict(joined, validation_job=jid), trusted, source_refs)
+    return dict(joined, validation_job=jid)
+
+
+def _verify_joined_reopened(gate, context, joined, trusted):
+    """Verify the retained launch against newly opened, bound lab ledgers."""
+    from proctor import common
+    from proctor.lab_supervisor import LabSupervisor
+    from proctor.pair_proof import PairProof
+    from proctor.running_pair import RunningPairSupervisor
+
+    root = Path(context['root'])
+    ids, base = context['jobs'], context['base']
+    jid = joined['validation_job']
+    if trusted['job'] != jid or trusted['candidate'] != joined['commit']:
+        raise RuntimeError('trusted joined launch changed')
+    identities = {job: {'job': job, 'project': 'example', 'source': str(root/'source'),
+                        'base': base, 'branch': 'main'} for job in ids}
+    controls = {job: str(root/('control-'+job)) for job in ids}
+    with contextlib.closing(_connect(root)) as conn:
+        with contextlib.closing(sqlite3.connect(root/'side.sqlite', isolation_level=None)) as side:
+            if conn is gate.conn or side is gate.side_ledger:
+                raise RuntimeError('independent ledger connections required')
+            proof = PairProof(context['definition'], context['project'], base, ids)
+            reopened = RunningPairSupervisor(conn, side, root/'private', identities, common.load_project,
+                                             ids, proof, mock_skill_worker=True,
+                                             handoff_digest=context['handoff'], jobfill_release_dirs=controls,
+                                             empty_initial_inventory=True)
+            reopened.settings = common.load_settings()
+            reopened.enable_sibling_join_evidence(ids)
+            identity = dict(identities[ids[0]], job=jid)
+            checker = LabSupervisor(conn, side, root/'private', {jid: identity}, common.load_project)
+            checker.settings = reopened.settings
+            return checker.verify_joined_result(reopened, trusted)
+
+
 def advance_sibling_checks(gate, context, *, phase, disposable_ack=None):
-    """Run exactly one pair tick after both bound children exited successfully.
+    """Advance the bound pair, then collect its separate joined validation.
 
     Only the exact supervisor yielded by baseline_reopen is accepted. A failed
     preflight or partial tick is a hold, not a retry or recovery interface.
@@ -315,11 +452,34 @@ def advance_sibling_checks(gate, context, *, phase, disposable_ack=None):
     from proctor.running_pair import RunningPairSupervisor
     if (type(gate) is not RunningPairSupervisor or gate.startup_ready is not True
             or getattr(gate, '_hosted_context', None) is not context
-            or phase not in ('launch', 'collect')
+            or phase not in ('launch', 'collect', 'joined-collect')
             or getattr(gate, '_hosted_transition', None) != phase
             or tuple(gate.pair) != tuple(context['jobs'])):
         raise ValueError('unbound or out-of-order pair transition')
     gate._hosted_transition = 'held'
+    if phase == 'joined-collect':
+        validator, joined, trusted, source_refs = gate._hosted_join
+        source = Path(context['root']) / 'source'
+        _require_source_base(source, context['base'])
+        gate.verify_sibling_join_evidence(context['jobs'])
+        row = db.job(gate.conn, joined['validation_job'])
+        if row is None or row['cancel_requested']:
+            raise RuntimeError('joined validation unavailable or cancelled')
+        validator.step_container(row, context['project'])
+        if not _verify_joined_reopened(gate, context, joined, trusted):
+            raise RuntimeError('joined validation not verified')
+        _require_source_base(source, context['base'])
+        gate.verify_sibling_join_evidence(context['jobs'])
+        env = {'PATH': '/usr/bin:/bin', 'HOME': '/dev/null', 'GIT_CONFIG_NOSYSTEM': '1',
+               'GIT_CONFIG_GLOBAL': '/dev/null', 'GIT_TERMINAL_PROMPT': '0', 'GIT_OPTIONAL_LOCKS': '0'}
+        def source_git(*args):
+            return subprocess.run(['/usr/bin/git', '-C', str(source), *args], env=env,
+                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                  check=True, timeout=30).stdout
+        if source_git('status', '--porcelain', '-z') or source_git('show-ref') != source_refs:
+            raise RuntimeError('source changed during joined validation')
+        gate._hosted_transition = 'done'
+        return dict(joined)
     rows = [db.job(gate.conn, jid) for jid in gate.pair]
     expected = ('implementing', 'worker', 'worker-r0') if phase == 'launch' else ('validating', 'validate', 'validate-r0')
     daemon = supervisor.docker_daemon_id()
@@ -375,4 +535,7 @@ def advance_sibling_checks(gate, context, *, phase, disposable_ack=None):
         raise RuntimeError('pair transition incomplete')
     if phase == 'collect':
         gate.verify_sibling_join_evidence(context['jobs'])
-    gate._hosted_transition = 'collect' if phase == 'launch' else 'done'
+        joined = _join_verified_pair(gate, context)
+        gate._hosted_transition = 'joined-collect'
+        return joined
+    gate._hosted_transition = 'collect'

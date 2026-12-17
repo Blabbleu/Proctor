@@ -1,12 +1,26 @@
 """Real private admission and handoff; no Docker is used in these tests."""
+import contextlib
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tempfile
 import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
+
+
+@contextlib.contextmanager
+def preserved_failure_fixture(parent=None):
+    path = tempfile.mkdtemp(prefix='hosted-pair-', dir=parent)
+    try:
+        yield path
+    except BaseException:
+        print('preserved failed fixture:', path, flush=True)
+        raise
+    else:
+        shutil.rmtree(path)
 
 
 def enough_real_disk():
@@ -19,6 +33,116 @@ class ServiceBoundaryTests(unittest.TestCase):
         proc = subprocess.run([sys.executable, '-B', '-c', script, str(ROOT / 'examples')],
                               text=True, capture_output=True, timeout=timeout, env=os.environ.copy())
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+
+    def test_fast_fixture_cleanup_preserves_only_failures(self):
+        factory = globals().get('preserved_failure_fixture')
+        self.assertTrue(callable(factory), 'failure-preserving fixture manager missing')
+        with tempfile.TemporaryDirectory() as parent:
+            with factory(parent) as success:
+                self.assertTrue(Path(success).is_dir())
+            self.assertFalse(Path(success).exists())
+            with self.assertRaisesRegex(RuntimeError, 'fixture failure'):
+                with factory(parent) as failed:
+                    (Path(failed) / 'evidence').write_text('evidence')
+                    raise RuntimeError('fixture failure')
+            self.assertEqual((Path(failed) / 'evidence').read_text(), 'evidence')
+
+    def test_fast_join_verify_reopens_ledgers_and_gate(self):
+        self.invoke('''
+import sqlite3, sys, tempfile
+from pathlib import Path
+from types import SimpleNamespace
+from unittest import mock
+sys.path.insert(0, sys.argv[1])
+import hosted_jobfill_pair as hosted
+from proctor import common, supervisor
+from proctor.pair_proof import PairProof
+from proctor.running_pair import RunningPairSupervisor
+from proctor.lab_supervisor import LabSupervisor
+assert callable(getattr(hosted, '_verify_joined_reopened', None)), 'independent verification missing'
+with tempfile.TemporaryDirectory() as d:
+    root=Path(d); (root/'state/db').mkdir(parents=True)
+    old_main=sqlite3.connect(':memory:'); old_side=sqlite3.connect(':memory:')
+    ids=['first','second']; joined={'validation_job':'joined','commit':'a'*40}
+    trusted={'job':'joined','attempt':'joined-a1','stage':'validate-r0','candidate':'a'*40,'launch_id':'b'*64}
+    context={'root':d,'jobs':ids,'base':'c'*40,'definition':{},'project':{},'handoff':'pin'}
+    gate=SimpleNamespace(conn=old_main,side_ledger=old_side,identities={
+        ids[0]:{'job':ids[0], 'project':'example', 'source':str(root/'source'), 'base':context['base'], 'branch':'main'}})
+    with mock.patch('proctor.pair_proof.PairProof') as proof, \\
+         mock.patch('proctor.running_pair.RunningPairSupervisor') as pair, \\
+         mock.patch('proctor.lab_supervisor.LabSupervisor') as validator, \\
+         mock.patch.object(common,'load_settings',return_value={}), \\
+         mock.patch.object(supervisor,'docker',side_effect=AssertionError('daemon called')):
+        reopened=pair.return_value; checker=validator.return_value
+        def verify(actual_gate, actual_trusted):
+            assert actual_gate is reopened and actual_trusted is trusted
+            main, side = pair.call_args.args[:2]
+            assert main is not old_main and side is not old_side and main is not side
+            assert validator.call_args.args[:2] == (main, side)
+            reopened.enable_sibling_join_evidence.assert_called_once_with(ids)
+            return True
+        checker.verify_joined_result.side_effect=verify
+        assert hosted._verify_joined_reopened(gate, context, joined, trusted) is True
+        checker.verify_joined_result.assert_called_once()
+        checker.launch_checks.assert_not_called()
+        reopened.tick.assert_not_called(); reopened.startup_reconcile.assert_not_called()
+    old_main.close(); old_side.close()
+''')
+
+    def test_fast_join_source_base_hold(self):
+        self.invoke('''
+import subprocess, sys, tempfile
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+import hosted_jobfill_pair as hosted
+assert callable(getattr(hosted, '_require_source_base', None)), 'source base gate missing'
+with tempfile.TemporaryDirectory() as d:
+    source = Path(d)
+    def git(*args):
+        return subprocess.run(['/usr/bin/git', '-C', str(source), *args], check=True,
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE).stdout.decode().strip()
+    git('init', '-q', '-b', 'main')
+    git('config', 'user.name', 'Offline Lab')
+    git('config', 'user.email', 'lab@localhost')
+    (source/'fixture').write_text('base')
+    git('add', 'fixture'); git('commit', '-qm', 'base')
+    base = git('rev-parse', 'refs/heads/main')
+    hosted._require_source_base(source, base)
+    (source/'fixture').write_text('moved')
+    git('commit', '-qam', 'moved')
+    try:
+        hosted._require_source_base(source, base)
+    except RuntimeError:
+        pass
+    else:
+        raise AssertionError('moved source base accepted')
+''')
+
+    def test_fast_join_holds_before_creating_private_repo_on_moved_base(self):
+        self.invoke('''
+import subprocess, sys, tempfile
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+import hosted_jobfill_pair as hosted
+assert callable(getattr(hosted, '_join_verified_pair', None)), 'checked join entry missing'
+with tempfile.TemporaryDirectory() as d:
+    root = Path(d); source = root/'source'; source.mkdir()
+    def git(*args):
+        return subprocess.run(['/usr/bin/git', '-C', str(source), *args], check=True,
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE).stdout.decode().strip()
+    git('init', '-q', '-b', 'main'); git('config', 'user.name', 'Offline Lab')
+    git('config', 'user.email', 'lab@localhost')
+    (source/'fixture').write_text('base'); git('add', 'fixture'); git('commit', '-qm', 'base')
+    base = git('rev-parse', 'HEAD')
+    (source/'fixture').write_text('moved'); git('commit', '-qam', 'moved')
+    try:
+        hosted._join_verified_pair(None, {'root': str(root), 'base': base})
+    except RuntimeError:
+        pass
+    else:
+        raise AssertionError('moved source accepted')
+    assert not (root/'join.git').exists()
+''')
 
     def test_fast_sibling_preflight_rejects_bad_evidence(self):
         self.invoke('''
@@ -274,8 +398,11 @@ import sys,tempfile,subprocess,json,time
 from pathlib import Path
 from unittest import mock
 sys.path.insert(0,sys.argv[1])
+sys.path.insert(0,str(Path(sys.argv[1]).parent/'tests'))
+from test_jobfill_service_boundary import preserved_failure_fixture
 import hosted_jobfill_pair as hosted
-with tempfile.TemporaryDirectory() as d:
+with preserved_failure_fixture() as d:
+    print('fixture:', d, flush=True)
     root=Path(d); ctx=hosted.prepare(root)
     from proctor import supervisor,db
     import jobfill_pair_lab as lab
@@ -318,7 +445,37 @@ with tempfile.TemporaryDirectory() as d:
                 assert len(adapter.starts)==6
                 for cid in adapter.starts[4:6]:
                     assert adapter.children[cid].wait(timeout=20)==0
-                hosted.advance_sibling_checks(gate, ctx, phase='collect', disposable_ack='I own this disposable Docker daemon')
+                joined = hosted.advance_sibling_checks(gate, ctx, phase='collect', disposable_ack='I own this disposable Docker daemon')
+                assert joined['parents'] == candidates and joined['landing_allowed'] is False
+                assert lab.command('git', '--git-dir', str(root/'join.git'), 'show', '-s', '--format=%P', joined['commit']).decode().split() == candidates
+                assert lab.command('git', '--git-dir', str(root/'join.git'), 'show', '-s', '--format=%T', joined['commit']).decode().strip() == joined['tree']
+                for name in ('title', 'company'):
+                    assert lab.command('git', '--git-dir', str(root/'join.git'), 'show', joined['commit']+':'+name+'.py').decode() == lab.OUTPUTS[name]
+                assert lab.command('git', '-C', str(root/'source'), 'rev-parse', 'refs/heads/main').decode().strip() == ctx['base']
+                assert not lab.command('git', '-C', str(root/'source'), 'status', '--porcelain')
+                jid = joined['validation_job']
+                assert jid not in ctx['jobs'] and len(adapter.starts) == 7
+                assert adapter.children[adapter.starts[-1]].wait(timeout=20) == 0
+                from proctor.lab_supervisor import LabSupervisor
+                from proctor.running_pair import RunningPairSupervisor
+                original_verify = LabSupervisor.verify_joined_result
+                verifications = []
+                def verify_reopened(checker, reopened, launch):
+                    assert type(reopened) is RunningPairSupervisor and reopened is not gate
+                    assert checker is not gate._hosted_join[0]
+                    assert checker.conn is reopened.conn and checker.side_ledger is reopened.side_ledger
+                    assert checker.conn is not gate.conn and checker.side_ledger is not gate.side_ledger
+                    assert reopened._join_evidence_jobs == tuple(ctx['jobs'])
+                    assert launch is gate._hosted_join[2]
+                    verifications.append(reopened)
+                    with mock.patch.object(supervisor, 'docker', side_effect=AssertionError('verification called daemon')):
+                        return original_verify(checker, reopened, launch)
+                with mock.patch.object(LabSupervisor, 'verify_joined_result', new=verify_reopened):
+                    result = hosted.advance_sibling_checks(gate, ctx, phase='joined-collect', disposable_ack='I own this disposable Docker daemon')
+                assert len(verifications) == 1
+                assert result['commit'] == joined['commit'] and result['validation_job'] == jid
+                checks = [tuple(r) for r in gate.conn.execute("SELECT name,commit_sha,exit_code,status,required FROM checks WHERE job_id=? AND stage='validate-r0'", (jid,))]
+                assert checks == [('registered', joined['commit'], 0, 'pass', 1)], checks
                 for row in rows:
                     checks=[tuple(r) for r in gate.conn.execute("SELECT name,commit_sha,exit_code,status,required FROM checks WHERE job_id=? AND stage='validate-r0'",(row['id'],))]
                     assert checks==[('registered',row['candidate_commit'],0,'pass',1)], checks
@@ -336,6 +493,18 @@ with tempfile.TemporaryDirectory() as d:
                 else:
                     raise AssertionError('wrong sibling order accepted')
                 assert gate.verify_sibling_join_evidence(ctx['jobs']) is True
+                # Cancellation after both checks invalidates even an already
+                # collected joined result; never repair or retry this fixture.
+                gate.conn.execute('UPDATE jobs SET cancel_requested=1 WHERE id=?', (ctx['jobs'][0],))
+                _, stored_join, trusted, _ = gate._hosted_join
+                try:
+                    with mock.patch.object(LabSupervisor, 'verify_joined_result', new=verify_reopened):
+                        hosted._verify_joined_reopened(gate, ctx, stored_join, trusted)
+                except Blocked:
+                    pass
+                else:
+                    raise AssertionError('late sibling cancellation accepted')
+                assert len(verifications) == 2
     finally:
         adapter.close()
 ''', timeout=180)
