@@ -91,6 +91,19 @@ def checked_activation_lifecycle(current, candidate, etc, state, prior, expected
             return project_update.contents(conn)
         finally:
             conn.close()
+    def policy():
+        try:
+            projects, settings = project_update.effective(Path(current), Path(etc), Path(state))
+            inventory = sorted(p.name for p in (Path(etc) / 'projects').iterdir() if p.is_dir())
+            if inventory != sorted(projects) or any(projects[key]['id'] != key for key in inventory):
+                raise ValueError('registration mismatch')
+            return project_update.fingerprint([projects, settings])
+        except Exception as exc:
+            raise RuntimeError('policy continuity could not be verified') from exc
+    baseline = policy()
+    def check_policy():
+        if policy() != baseline:
+            raise RuntimeError('policy continuity changed')
     forward = activate_staged(current, candidate, etc, state, prior, expected, backups, services)
     if forward.get('status') != 'updated' or not services.healthy():
         raise RuntimeError('private activation did not complete')
@@ -98,7 +111,9 @@ def checked_activation_lifecycle(current, candidate, etc, state, prior, expected
     repeat = activate_staged(current, candidate, etc, state, prior, expected, backups, services)
     if repeat.get('status') != 'current' or services.processes != children or not services.healthy():
         raise RuntimeError('activation repeat was not a no-op')
+    check_policy()
     first = job(expected)
+    check_policy()
     if acknowledge is None:
         raise RuntimeError('planner acknowledgement required')
     acknowledge(first)
@@ -116,6 +131,7 @@ def checked_activation_lifecycle(current, candidate, etc, state, prior, expected
             raise ValueError('planner acknowledgement mismatch')
     except (OSError, KeyError, TypeError, ValueError, RecursionError, OverflowError) as exc:
         raise RuntimeError('planner acknowledgement invalid') from exc
+    check_policy()
     services.idle()
     before = snapshot()
     reverse = activate_staged(current, Path(forward['previous']), etc, state, expected, prior, backups, services)
@@ -123,7 +139,9 @@ def checked_activation_lifecycle(current, candidate, etc, state, prior, expected
         raise RuntimeError('reversal changed ledger or failed')
     if planner_state.read_bytes() != planner_bytes:
         raise RuntimeError('reversal changed planner state')
+    check_policy()
     second = job(prior)
+    check_policy()
     if planner_state.read_bytes() != planner_bytes:
         raise RuntimeError('second job changed planner state')
     if first['job_id'] == second['job_id']:
@@ -131,6 +149,7 @@ def checked_activation_lifecycle(current, candidate, etc, state, prior, expected
     if revalidate(first, expected) != first:
         raise ValueError('first receipt changed after reversal')
     snapshot()
+    check_policy()
     return first
 
 

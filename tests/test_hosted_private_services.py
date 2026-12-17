@@ -384,7 +384,94 @@ time.sleep(300)  # remain healthy until the test stops the synthetic service
                                   ('revalidate', new, ids[0])])
         self.assertEqual(len(self.spawned), 6)
 
+    def test_lifecycle_refuses_effective_cap_drift_after_first_job(self):
+        run, calls = self.lifecycle_policy_fixture('first')
+        with self.assertRaisesRegex(RuntimeError, 'policy continuity'):
+            run()
+        self.assertEqual(calls, [('activate', 'old', 'new'), ('activate', 'old', 'new'), ('job', 'new')])
+
+    def lifecycle_policy_fixture(self, drift):
+        acknowledge = self.synthetic_acknowledger()
+        projects = self.root / 'etc/projects'
+        idle = projects / 'idle-project'
+        idle.mkdir()
+        config = hosted.project_config(self.root / 'source', activation=True).replace('proctor-sample', 'idle-project')
+        (idle / 'project.toml').write_text(config)
+        service = mock.Mock(healthy=mock.Mock(return_value=True), processes=[object()])
+        current = self.root / 'installed/proctor'
+        current.mkdir(parents=True)
+        prior_reader = (hosted.ROOT / 'proctor/common.py').read_bytes()
+        next_reader = prior_reader + b'\n# synthetic next generation\n'
+        if drift == 'forward_reader':
+            next_reader = next_reader.replace(
+                b'        return tomllib.load(fh)\n\n\nclass ProjectError',
+                b"        settings = tomllib.load(fh)\n    settings.setdefault('budget', {})['per_task_usd'] = 1\n    return settings\n\n\nclass ProjectError")
+            self.assertNotEqual(next_reader, prior_reader + b'\n# synthetic next generation\n')
+        (current / 'common.py').write_bytes(prior_reader)
+        calls = []
+        def activate(*args):
+            calls.append(('activate', args[4], args[5]))
+            if len(calls) == 1:
+                (current / 'common.py').write_bytes(next_reader)
+            if args[4] == 'new':
+                (current / 'common.py').write_bytes(prior_reader)
+            if args[4] == 'new' and drift == 'reverse':
+                (idle / 'project.toml').write_text(config.replace('idle-project', 'idle-renamed'))
+                idle.rename(projects / 'idle-renamed')
+            return {'status': 'current'} if len(calls) == 2 else {'status': 'updated', 'previous': 'prior'}
+        def job(release):
+            self.assertEqual((current / 'common.py').read_bytes(), next_reader if release == 'new' else prior_reader)
+            calls.append(('job', release))
+            if (release, drift) in (('new', 'first'), ('old', 'second')):
+                (self.root / 'etc/settings.toml').write_text('[budget]\nper_task_usd=1\n')
+            return {'job_id': 'j0101-abcdef' if release == 'new' else 'j0101-123456'}
+        def revalidate(receipt, release):
+            calls.append(('revalidate', release))
+            if drift == 'receipt':
+                (self.root / 'etc/settings.toml').write_text('[budget]\nper_task_usd=1\n')
+            return receipt
+        def run():
+            with mock.patch.object(hosted, 'activate_staged', side_effect=activate):
+                return hosted.checked_activation_lifecycle(current, self.root / 'candidate',
+                    self.root / 'etc', self.root / 'state', 'old', 'new', self.root / 'backups',
+                    service, job, revalidate, acknowledge)
+        return run, calls
+
+    def test_lifecycle_refuses_changed_installed_reader_before_first_job(self):
+        run, calls = self.lifecycle_policy_fixture('forward_reader')
+        with self.assertRaisesRegex(RuntimeError, 'policy continuity'):
+            run()
+        self.assertEqual(calls, [('activate', 'old', 'new'), ('activate', 'old', 'new')])
+
+    def test_lifecycle_refuses_changed_idle_registration_on_reverse(self):
+        run, calls = self.lifecycle_policy_fixture('reverse')
+        with self.assertRaisesRegex(RuntimeError, 'policy continuity'):
+            run()
+        self.assertEqual(calls, [('activate', 'old', 'new'), ('activate', 'old', 'new'),
+                                 ('job', 'new'), ('activate', 'new', 'old')])
+
+    def test_lifecycle_unchanged_effective_policy_returns_receipt(self):
+        run, calls = self.lifecycle_policy_fixture(None)
+        self.assertEqual(run(), {'job_id': 'j0101-abcdef'})
+        self.assertEqual(calls, [('activate', 'old', 'new'), ('activate', 'old', 'new'),
+                                 ('job', 'new'), ('activate', 'new', 'old'), ('job', 'old'),
+                                 ('revalidate', 'new')])
+
+    def test_lifecycle_refuses_policy_drift_after_second_job(self):
+        run, calls = self.lifecycle_policy_fixture('second')
+        with self.assertRaisesRegex(RuntimeError, 'policy continuity'):
+            run()
+        self.assertEqual(calls[-1], ('job', 'old'))
+
+    def test_lifecycle_refuses_policy_drift_after_revalidation(self):
+        run, calls = self.lifecycle_policy_fixture('receipt')
+        with self.assertRaisesRegex(RuntimeError, 'policy continuity'):
+            run()
+        self.assertEqual(calls[-1], ('revalidate', 'new'))
+
     def test_lifecycle_refuses_missing_planner_acknowledgement(self):
+        # The policy gate reads a real private fixture, including for negative controls.
+        self.synthetic_acknowledger()
         # Synthetic jobs isolate the lifecycle contract; no planner decision is made.
         service = mock.Mock()
         service.healthy.return_value = True
