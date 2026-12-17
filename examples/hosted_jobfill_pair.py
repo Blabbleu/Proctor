@@ -319,6 +319,94 @@ def _require_source_base(source, base):
         raise RuntimeError('approved source base unavailable or moved') from exc
 
 
+def _joined_validator_class():
+    """Keep joined collection on the pinned runner, without recovery paths."""
+    from proctor import supervisor
+    from proctor.lab_supervisor import LabSupervisor
+
+    class HostedJoinedValidator(LabSupervisor):
+        def detached_claim(self, job):
+            claim = super().detached_claim(job)
+            bound = getattr(self, '_hosted_collect', None)
+            if bound is not None:
+                trusted = bound['trusted']
+                if (job['id'] != trusted['job'] or job['current_attempt'] != trusted['attempt']
+                        or claim is None or claim['container_id'] != bound['container_id']
+                        or claim['retiring'] != 0 or claim['daemon_id'] != bound['daemon']):
+                    raise RuntimeError('joined claim changed during collection')
+            return claim
+
+        def cancel_observation(self, target, job, attempt):
+            observed = super().cancel_observation(target, job, attempt)
+            bound = getattr(self, '_hosted_collect', None)
+            if bound is not None:
+                if (target != bound['container_id'] or not observed or observed[0] != target
+                        or not supervisor.exit_observed(observed[1]) or observed[1]['ExitCode'] != 0
+                        or observed[1].get('OOMKilled', False)):
+                    raise RuntimeError('joined collection exit unverified')
+                current = _joined_collect_preflight(bound['gate'], bound['context'], bound['joined'], bound['trusted'])
+                if dict(current) != dict(job):
+                    raise RuntimeError('joined job changed during observation')
+            return observed
+
+        def retire_unstarted(self, *args, **kwargs):
+            if getattr(self, '_hosted_collect', None) is not None:
+                raise RuntimeError('joined retirement forbidden')
+            return super().retire_unstarted(*args, **kwargs)
+
+        def recover_missing(self, *args, **kwargs):
+            if getattr(self, '_hosted_collect', None) is not None:
+                raise RuntimeError('joined recovery forbidden')
+            return super().recover_missing(*args, **kwargs)
+
+        def launch_checks(self, *args, **kwargs):
+            if getattr(self, '_hosted_collect', None) is not None:
+                raise RuntimeError('joined check retry forbidden')
+            return super().launch_checks(*args, **kwargs)
+
+        def launch_worker(self, *args, **kwargs):
+            if getattr(self, '_hosted_collect', None) is not None:
+                raise RuntimeError('joined worker retry forbidden')
+            return super().launch_worker(*args, **kwargs)
+
+    return HostedJoinedValidator
+
+
+def _pin_joined_container(gate, jid, commit, pin):
+    """Bind the just-launched check to its own live ledger and daemon claim."""
+    from proctor import db, supervisor
+    if (pin.get('job') != jid or pin.get('candidate') != commit or pin.get('stage') != 'validate-r0'
+            or not isinstance(pin.get('attempt'), str)
+            or not isinstance(pin.get('launch_id'), str) or not re.fullmatch(r'[0-9a-f]{64}', pin['launch_id'])):
+        raise RuntimeError('joined launch pin invalid')
+    daemon = supervisor.docker_daemon_id()
+    if not daemon:
+        raise RuntimeError('joined daemon unavailable')
+    aid = pin['attempt']
+    def snapshot():
+        attempts = gate.conn.execute('SELECT id,job_id,status,container,kind FROM attempts WHERE id=?', (aid,)).fetchall()
+        claims = gate.conn.execute('SELECT container_id,retiring,daemon_id FROM detached_launches WHERE attempt_id=?', (aid,)).fetchall()
+        launches = gate.side_ledger.execute('SELECT binding FROM lab_joined_launches WHERE job=?', (jid,)).fetchall()
+        row = db.job(gate.conn, jid)
+        try:
+            same_pin = len(launches) == 1 and json.loads(launches[0][0]) == pin
+        except (TypeError, ValueError):
+            same_pin = False
+        if (row is None or (row['state'], row['step'], row['round']) != ('validating', 'validate', 0)
+                or row['cancel_requested'] or row['harness'] != 'mock' or row['candidate_commit'] != commit
+                or row['current_attempt'] != aid or not row['phase_container'] or dict(row).get('kill_reason')
+                or not same_pin or len(attempts) != 1 or len(claims) != 1
+                or tuple(attempts[0]) != (aid, jid, 'running', row['phase_container'], 'validate-r0')
+                or claims[0][1:] != (0, daemon) or not isinstance(claims[0][0], str)
+                or not re.fullmatch(r'[0-9a-f]{64}', claims[0][0])):
+            raise RuntimeError('joined launch claim unavailable')
+        return dict(row), tuple(attempts[0]), tuple(claims[0])
+    before = snapshot()
+    if supervisor.docker_daemon_id() != daemon or snapshot() != before:
+        raise RuntimeError('joined launch changed while pinning')
+    return daemon, before[2][0]
+
+
 def _join_verified_pair(gate, context):
     """Create and independently check the private join, then launch its check.
 
@@ -330,7 +418,6 @@ def _join_verified_pair(gate, context):
     base = context['base']
     _require_source_base(source, base)
     from proctor import common, db, private_git_lab
-    from proctor.lab_supervisor import LabSupervisor
 
     env = {'PATH': '/usr/bin:/bin', 'HOME': '/dev/null', 'GIT_CONFIG_NOSYSTEM': '1',
            'GIT_CONFIG_GLOBAL': '/dev/null', 'GIT_TERMINAL_PROMPT': '0', 'GIT_OPTIONAL_LOCKS': '0'}
@@ -393,7 +480,7 @@ def _join_verified_pair(gate, context):
     mirror = private_git_lab.import_bundle(gate.side_ledger, root/'private', str(bundle), identity)
     command('/usr/bin/git', '--git-dir', str(mirror), 'fetch', '-q', '--no-tags', str(repo),
             'refs/proctor/lab/combined:refs/proctor/lab/combined')
-    validator = LabSupervisor(gate.conn, gate.side_ledger, root/'private', {jid: identity}, common.load_project)
+    validator = _joined_validator_class()(gate.conn, gate.side_ledger, root/'private', {jid: identity}, common.load_project)
     validator.settings = gate.settings
     _require_source_base(source, base)
     gate.verify_sibling_join_evidence(ids)
@@ -402,8 +489,14 @@ def _join_verified_pair(gate, context):
     validator.enable_joined_check_evidence(gate, jid, commit)
     validator.mkdir(validator.jdir(jid) / 'in')
     validator.launch_checks(db.job(gate.conn, jid), context['project'], 'validate-r0', commit)
-    pin = json.loads(gate.side_ledger.execute('SELECT binding FROM lab_joined_launches WHERE job=?', (jid,)).fetchone()[0])
+    launches = gate.side_ledger.execute('SELECT binding FROM lab_joined_launches WHERE job=?', (jid,)).fetchall()
+    if len(launches) != 1:
+        raise RuntimeError('joined launch pin unavailable')
+    pin = json.loads(launches[0][0])
     trusted = {key: pin[key] for key in ('job', 'attempt', 'stage', 'candidate', 'launch_id')}
+    # Retain the full ID independently; never recover or collect by name.
+    gate._hosted_join_container = _pin_joined_container(gate, jid, commit, pin)
+    gate._hosted_join_launch = pin
     gate._hosted_join = (validator, dict(joined, validation_job=jid), trusted, source_refs)
     return dict(joined, validation_job=jid)
 
@@ -440,6 +533,66 @@ def _verify_joined_reopened(gate, context, joined, trusted):
             return checker.verify_joined_result(reopened, trusted)
 
 
+def _observed_success(supervisor, row, attempt, cid, stage):
+    observed = supervisor.docker('inspect', '--type', 'container', '--format',
+        '{{.Id}}\t{{.Name}}\t{{json .State}}\t{{json .Config.Labels}}', cid, timeout=5)
+    try:
+        actual, name, raw_state, raw_labels = observed.stdout.strip().split('\t')
+        state, labels = json.loads(raw_state), json.loads(raw_labels)
+        return (observed.returncode == 0 and actual == cid and name == '/' + attempt['container']
+                and supervisor.exit_observed(state) and type(state['ExitCode']) is int
+                and state['ExitCode'] == 0 and not state.get('OOMKilled', False)
+                and labels['proctor.job'] == row['id'] and labels['proctor.attempt'] == attempt['id']
+                and labels['proctor.phase'] == stage)
+    except (ValueError, TypeError, KeyError, AttributeError):
+        return False
+
+
+def _joined_collect_preflight(gate, context, joined, trusted):
+    from proctor import db, supervisor
+    identity = getattr(gate, '_hosted_join_container', None)
+    pin = getattr(gate, '_hosted_join_launch', None)
+    if (not isinstance(identity, tuple) or len(identity) != 2 or not isinstance(pin, dict)
+            or any(pin.get(k) != trusted.get(k) for k in ('job', 'attempt', 'stage', 'candidate', 'launch_id'))
+            or trusted.get('job') != joined['validation_job'] or trusted.get('candidate') != joined['commit']
+            or trusted.get('stage') != 'validate-r0'):
+        raise RuntimeError('joined launch identity unavailable')
+    daemon, cid = identity
+    if (not daemon or not isinstance(cid, str) or not re.fullmatch(r'[0-9a-f]{64}', cid)
+            or supervisor.docker_daemon_id() != daemon):
+        raise RuntimeError('joined daemon identity unavailable')
+    jid, aid = trusted['job'], trusted['attempt']
+    def snapshot():
+        attempts = gate.conn.execute('SELECT id,job_id,status,container,kind FROM attempts WHERE id=?', (aid,)).fetchall()
+        claims = gate.conn.execute('SELECT container_id,retiring,daemon_id FROM detached_launches WHERE attempt_id=?', (aid,)).fetchall()
+        launches = gate.side_ledger.execute('SELECT binding FROM lab_joined_launches WHERE job=?', (jid,)).fetchall()
+        row = db.job(gate.conn, jid)
+        try:
+            same_pin = len(launches) == 1 and json.loads(launches[0][0]) == pin
+        except (TypeError, ValueError):
+            same_pin = False
+        if (row is None or (row['state'], row['step'], row['round']) != ('validating', 'validate', 0)
+                or row['cancel_requested'] or row['harness'] != 'mock'
+                or row['current_attempt'] != aid or row['candidate_commit'] != trusted['candidate']
+                or not row['phase_container'] or dict(row).get('kill_reason')):
+            raise RuntimeError('joined job unavailable')
+        if (row is None or not same_pin or len(attempts) != 1 or len(claims) != 1
+                or tuple(attempts[0]) != (aid, jid, 'running', row['phase_container'], trusted['stage'])
+                or tuple(claims[0]) != (cid, 0, daemon)):
+            raise RuntimeError('joined attempt or claim unavailable')
+        return dict(row), tuple(attempts[0]), tuple(claims[0])
+    before = snapshot()
+    if not _observed_success(supervisor, before[0], dict(zip(('id','job_id','status','container','kind'), before[1])), cid, trusted['stage']):
+        raise RuntimeError('joined exit unverified')
+    if supervisor.docker_daemon_id() != daemon:
+        raise RuntimeError('joined daemon changed during preflight')
+    gate.verify_sibling_join_evidence(context['jobs'])
+    after = snapshot()
+    if after != before:
+        raise RuntimeError('joined launch changed during preflight')
+    return after[0]
+
+
 def advance_sibling_checks(gate, context, *, phase, disposable_ack=None):
     """Advance the bound pair, then collect its separate joined validation.
 
@@ -462,9 +615,10 @@ def advance_sibling_checks(gate, context, *, phase, disposable_ack=None):
         source = Path(context['root']) / 'source'
         _require_source_base(source, context['base'])
         gate.verify_sibling_join_evidence(context['jobs'])
-        row = db.job(gate.conn, joined['validation_job'])
-        if row is None or row['cancel_requested']:
-            raise RuntimeError('joined validation unavailable or cancelled')
+        row = _joined_collect_preflight(gate, context, joined, trusted)
+        daemon, cid = gate._hosted_join_container
+        validator._hosted_collect = dict(gate=gate, context=context, joined=joined, trusted=trusted,
+                                         daemon=daemon, container_id=cid)
         validator.step_container(row, context['project'])
         if not _verify_joined_reopened(gate, context, joined, trusted):
             raise RuntimeError('joined validation not verified')
@@ -504,18 +658,7 @@ def advance_sibling_checks(gate, context, *, phase, disposable_ack=None):
         raise RuntimeError('pair container identities invalid')
     snapshots = []
     for row, attempt, claim in pending:
-        observed = supervisor.docker('inspect', '--type', 'container', '--format',
-            '{{.Id}}\t{{.Name}}\t{{json .State}}\t{{json .Config.Labels}}', claim[0], timeout=5)
-        try:
-            cid, name, raw_state, raw_labels = observed.stdout.strip().split('\t')
-            state, labels = json.loads(raw_state), json.loads(raw_labels)
-            valid = (observed.returncode == 0 and cid == claim[0] and name == '/' + attempt['container']
-                     and supervisor.exit_observed(state) and state['ExitCode'] == 0
-                     and labels['proctor.job'] == row['id'] and labels['proctor.attempt'] == attempt['id']
-                     and labels['proctor.phase'] == expected[2])
-        except (ValueError, TypeError, KeyError, AttributeError):
-            valid = False
-        if not valid:
+        if not _observed_success(supervisor, row, attempt, claim[0], expected[2]):
             raise RuntimeError('pair exit unverified')
         snapshots.append((dict(row), tuple(attempt), tuple(claim)))
     if supervisor.docker_daemon_id() != daemon:

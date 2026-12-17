@@ -144,6 +144,254 @@ with tempfile.TemporaryDirectory() as d:
     assert not (root/'join.git').exists()
 ''')
 
+    def test_fast_joined_launch_pins_exact_original_claim(self):
+        self.invoke('''
+import json, sqlite3, sys
+from types import SimpleNamespace
+from unittest import mock
+sys.path.insert(0, sys.argv[1])
+import hosted_jobfill_pair as hosted
+from proctor import db, supervisor
+trusted = dict(job='joined', attempt='joined-a1', stage='validate-r0', candidate='a'*40, launch_id='b'*64)
+for case in ('good', 'wrong_job', 'wrong_sha', 'wrong_attempt', 'lost', 'retiring', 'daemon_swapped'):
+    conn=sqlite3.connect(':memory:'); conn.row_factory=sqlite3.Row
+    conn.execute('CREATE TABLE attempts (id TEXT, job_id TEXT, status TEXT, container TEXT, kind TEXT)')
+    conn.execute('CREATE TABLE detached_launches (attempt_id TEXT, container_id TEXT, retiring INTEGER, daemon_id TEXT)')
+    conn.execute('INSERT INTO attempts VALUES (?,?,?,?,?)', ('joined-a1','joined','running','name','validate-r0'))
+    if case != 'lost': conn.execute('INSERT INTO detached_launches VALUES (?,?,?,?)', ('joined-a1','d'*64,case=='retiring','daemon'))
+    row=dict(id='joined',state='validating',step='validate',round=0,cancel_requested=0,harness='mock',
+             current_attempt='joined-a1',phase_container='name',candidate_commit='a'*40)
+    pin=dict(trusted)
+    if case == 'wrong_job': pin['job']='other'
+    if case == 'wrong_sha': pin['candidate']='f'*40
+    if case == 'wrong_attempt': row['current_attempt']='joined-a2'
+    side=sqlite3.connect(':memory:')
+    side.execute('CREATE TABLE lab_joined_launches (job TEXT, binding TEXT)')
+    side.execute('INSERT INTO lab_joined_launches VALUES (?,?)', ('joined', json.dumps(pin)))
+    gate=SimpleNamespace(conn=conn, side_ledger=side)
+    daemons=iter(['daemon', 'different' if case=='daemon_swapped' else 'daemon'])
+    with mock.patch.object(db,'job',return_value=row), mock.patch.object(supervisor,'docker_daemon_id',side_effect=lambda: next(daemons)):
+        try:
+            result=hosted._pin_joined_container(gate, 'joined', 'a'*40, pin)
+        except RuntimeError:
+            assert case != 'good', case
+        else:
+            assert case == 'good', case
+            assert result == ('daemon', 'd'*64)
+    conn.close(); side.close()
+''')
+
+    def test_fast_joined_inner_missing_claim_never_inspects_name(self):
+        self.invoke('''
+import sqlite3, sys
+from unittest import mock
+sys.path.insert(0,sys.argv[1])
+import hosted_jobfill_pair as hosted
+from proctor import supervisor
+from proctor.lab_supervisor import LabSupervisor
+factory = getattr(hosted, '_joined_validator_class', lambda: LabSupervisor)
+validator = factory().__new__(factory())
+validator.conn = sqlite3.connect(':memory:'); validator.conn.row_factory = sqlite3.Row
+validator.conn.execute('CREATE TABLE detached_launches (attempt_id TEXT, container_id TEXT, retiring INTEGER, daemon_id TEXT)')
+validator._guard_pinned_check = lambda *args: None
+validator._hosted_collect = {'daemon':'daemon', 'container_id':'d'*64,
+                             'trusted':{'job':'joined','attempt':'joined-a1'}}
+row = {'id':'joined','step':'validate','round':0,'phase_container':'name','current_attempt':'joined-a1'}
+with mock.patch.object(supervisor, 'inspect', side_effect=AssertionError('inspected by name')):
+    try:
+        validator.step_container(row, {})
+    except RuntimeError:
+        pass
+    else:
+        raise AssertionError('missing inner claim accepted')
+''')
+
+    def test_fast_joined_inner_observation_requires_fresh_success(self):
+        self.invoke('''
+import json, sys
+from types import SimpleNamespace
+from unittest import mock
+sys.path.insert(0,sys.argv[1])
+import hosted_jobfill_pair as hosted
+from proctor import supervisor
+cls=hosted._joined_validator_class()
+for case in ('positive','exit_failure','unproven','changed_claim','cancelled'):
+    validator=cls.__new__(cls)
+    job={'id':'joined','current_attempt':'joined-a1','phase_container':'proctor-joined-1-validate-r0'}
+    attempt={'id':'joined-a1','seq':1}
+    validator._hosted_collect={'trusted':{'job':'joined','attempt':'joined-a1'}, 'daemon':'daemon',
+       'container_id':'d'*64, 'gate':object(), 'context':object(), 'joined':object()}
+    state=dict(Status='exited', Running=False, Paused=False, Restarting=False, Dead=False,
+               Pid=1 if case=='unproven' else 0, ExitCode=1 if case=='exit_failure' else 0)
+    labels={'proctor.job':'joined','proctor.attempt':'joined-a1','proctor.phase':'validate-r0'}
+    output='\\t'.join(('d'*64,'/'+job['phase_container'],json.dumps(state),json.dumps(labels)))
+    with mock.patch.object(supervisor,'docker',return_value=SimpleNamespace(returncode=0,stdout=output)), \\
+         mock.patch.object(hosted,'_joined_collect_preflight',side_effect=RuntimeError('hold') if case in ('changed_claim','cancelled') else None,
+                           return_value=job) as recheck:
+        try: result=validator.cancel_observation('d'*64,job,attempt)
+        except RuntimeError: assert case!='positive', case
+        else:
+            assert case=='positive' and result[0]=='d'*64, case
+            assert recheck.call_count==1
+''')
+
+    def test_fast_joined_step_cannot_retry(self):
+        self.invoke('''
+import sys
+sys.path.insert(0,sys.argv[1])
+import hosted_jobfill_pair as hosted
+cls=hosted._joined_validator_class()
+validator=cls.__new__(cls)
+validator._hosted_collect = {'trusted': {'job':'joined','attempt':'joined-a1'},
+                             'daemon':'daemon', 'container_id':'d'*64}
+for forbidden in ('retire_unstarted','recover_missing','launch_checks','launch_worker'):
+    try:
+        getattr(validator, forbidden)({}, {})
+    except RuntimeError:
+        pass
+    else:
+        raise AssertionError('retry not blocked: '+forbidden)
+''')
+
+    def test_fast_joined_collect_missing_claim_never_steps(self):
+        self.invoke('''
+import json, sqlite3, sys
+from types import SimpleNamespace
+from unittest import mock
+sys.path.insert(0, sys.argv[1])
+import hosted_jobfill_pair as hosted
+from proctor import db, supervisor
+from proctor.running_pair import RunningPairSupervisor
+conn = sqlite3.connect(':memory:'); conn.row_factory = sqlite3.Row
+side = sqlite3.connect(':memory:')
+side.execute('CREATE TABLE lab_joined_launches (job TEXT, binding TEXT)')
+conn.execute('CREATE TABLE attempts (id TEXT, job_id TEXT, status TEXT, container TEXT, kind TEXT)')
+conn.execute('CREATE TABLE detached_launches (attempt_id TEXT, container_id TEXT, retiring INTEGER, daemon_id TEXT)')
+conn.execute('INSERT INTO attempts VALUES (?,?,?,?,?)', ('joined-a1','joined','running','name','validate-r0'))
+row = dict(id='joined', state='validating', step='validate', round=0, cancel_requested=0,
+           harness='mock', current_attempt='joined-a1', phase_container='name', candidate_commit='a'*40)
+ctx = {'jobs':['one','two'], 'root':'/unused', 'base':'b'*40, 'project':{}}
+gate = RunningPairSupervisor.__new__(RunningPairSupervisor)
+gate.conn, gate.side_ledger, gate.pair, gate.startup_ready = conn, side, tuple(ctx['jobs']), True
+gate._hosted_context, gate._hosted_transition = ctx, 'joined-collect'
+gate.verify_sibling_join_evidence = mock.Mock()
+validator = SimpleNamespace(step_container=mock.Mock())
+trusted = dict(job='joined', attempt='joined-a1', stage='validate-r0', candidate='a'*40, launch_id='c'*64)
+side.execute('INSERT INTO lab_joined_launches VALUES (?,?)', ('joined', json.dumps(trusted)))
+gate._hosted_join_launch = dict(trusted)
+gate._hosted_join = (validator, {'validation_job':'joined','commit':'a'*40}, trusted, b'')
+gate._hosted_join_container = ('daemon', 'd'*64)
+with mock.patch.object(hosted, '_require_source_base'), \\
+     mock.patch.object(hosted, '_verify_joined_reopened', return_value=False), \\
+     mock.patch.object(db, 'job', return_value=row), \\
+     mock.patch.object(supervisor, 'docker_daemon_id', return_value='daemon'):
+    try:
+        hosted.advance_sibling_checks(gate, ctx, phase='joined-collect',
+             disposable_ack='I own this disposable Docker daemon')
+    except RuntimeError:
+        pass
+    else:
+        raise AssertionError('missing claim accepted')
+validator.step_container.assert_not_called()
+assert gate._hosted_transition == 'held'
+conn.close()
+''')
+
+    def test_fast_joined_collect_preflight_matrix(self):
+        self.invoke('''
+import json, sqlite3, sys
+from types import SimpleNamespace
+from unittest import mock
+sys.path.insert(0, sys.argv[1])
+import hosted_jobfill_pair as hosted
+from proctor import db, supervisor
+from proctor.running_pair import RunningPairSupervisor
+
+cases = ('positive', 'lost', 'replaced', 'retiring', 'daemon_missing', 'daemon_changed',
+         'inspect_failed', 'exit_failed', 'exit_unproven', 'oom', 'label_wrong', 'phase_missing',
+         'attempt_changed', 'sha_changed', 'pin_changed', 'cancel_last_read',
+         'claim_replaced_last_observation', 'sibling_hold', 'sibling_cancel_last_daemon')
+for case in cases:
+    conn = sqlite3.connect(':memory:'); conn.row_factory = sqlite3.Row
+    side = sqlite3.connect(':memory:')
+    conn.execute('CREATE TABLE attempts (id TEXT, job_id TEXT, status TEXT, container TEXT, kind TEXT)')
+    conn.execute('CREATE TABLE detached_launches (attempt_id TEXT, container_id TEXT, retiring INTEGER, daemon_id TEXT)')
+    side.execute('CREATE TABLE lab_joined_launches (job TEXT, binding TEXT)')
+    conn.execute('INSERT INTO attempts VALUES (?,?,?,?,?)', ('joined-a1','joined','running','name','validate-r0'))
+    conn.execute('INSERT INTO detached_launches VALUES (?,?,?,?)', ('joined-a1','d'*64,0,'daemon'))
+    row = dict(id='joined', state='validating', step='validate', round=0, cancel_requested=0,
+               harness='mock', current_attempt='joined-a1', phase_container='name', candidate_commit='a'*40)
+    ctx = {'jobs':['one','two'], 'root':'/unused', 'base':'b'*40, 'project':{}}
+    gate = RunningPairSupervisor.__new__(RunningPairSupervisor)
+    gate.conn, gate.side_ledger, gate.pair, gate.startup_ready = conn, side, tuple(ctx['jobs']), True
+    gate._hosted_context, gate._hosted_transition = ctx, 'joined-collect'
+    gate.verify_sibling_join_evidence = mock.Mock()
+    validator = SimpleNamespace(step_container=mock.Mock())
+    trusted = dict(job='joined', attempt='joined-a1', stage='validate-r0', candidate='a'*40, launch_id='c'*64)
+    gate._hosted_join_launch = dict(trusted)
+    side.execute('INSERT INTO lab_joined_launches VALUES (?,?)', ('joined', json.dumps(trusted)))
+    gate._hosted_join = (validator, {'validation_job':'joined','commit':'a'*40}, trusted, b'refs')
+    gate._hosted_join_container = ('daemon', 'd'*64)
+    if case == 'lost': conn.execute('DELETE FROM detached_launches')
+    if case == 'replaced': conn.execute('UPDATE detached_launches SET container_id=?', ('e'*64,))
+    if case == 'retiring': conn.execute('UPDATE detached_launches SET retiring=1')
+    if case == 'phase_missing': row['phase_container'] = None
+    if case == 'attempt_changed': row['current_attempt'] = 'joined-a2'
+    if case == 'sha_changed': row['candidate_commit'] = 'f'*40
+    if case == 'pin_changed': side.execute('UPDATE lab_joined_launches SET binding=?', (json.dumps(dict(trusted, launch_id='f'*64)),))
+    sibling = {'cancelled':False}
+    def sibling_check(jobs):
+        if case == 'sibling_hold' or sibling['cancelled']: raise RuntimeError('sibling hold')
+    gate.verify_sibling_join_evidence.side_effect = sibling_check
+    calls = {'daemon':0, 'job':0, 'inspect':0}
+    def daemon():
+        calls['daemon'] += 1
+        if case == 'daemon_missing': return None
+        if case == 'daemon_changed' and calls['daemon'] == 2: return 'replacement'
+        if case == 'sibling_cancel_last_daemon' and calls['daemon'] == 2:
+            sibling['cancelled'] = True
+        if case == 'claim_replaced_last_observation' and calls['daemon'] == 2:
+            conn.execute('UPDATE detached_launches SET container_id=?', ('e'*64,))
+        return 'daemon'
+    def job(connection, jid):
+        calls['job'] += 1
+        if case == 'cancel_last_read' and calls['job'] == 2: row['cancel_requested'] = 1
+        return dict(row)
+    def docker(*args, **kwargs):
+        assert args[0] == 'inspect' and args[-1] == 'd'*64, args
+        calls['inspect'] += 1
+        state = dict(Status='exited', Running=False, Paused=False, Restarting=False, Dead=False,
+                     ExitCode=1 if case == 'exit_failed' else 0,
+                     Pid=10 if case == 'exit_unproven' else 0, OOMKilled=case == 'oom')
+        labels = {'proctor.job':'joined', 'proctor.attempt':'joined-a1',
+                  'proctor.phase':'worker-r0' if case == 'label_wrong' else 'validate-r0'}
+        return SimpleNamespace(returncode=1 if case == 'inspect_failed' else 0,
+             stdout='\\t'.join(('d'*64, '/name', json.dumps(state), json.dumps(labels))))
+    def source_run(args, **kwargs):
+        return SimpleNamespace(stdout=b'refs' if 'show-ref' in args else b'')
+    with mock.patch.object(hosted, '_require_source_base'), \\
+         mock.patch.object(hosted, '_verify_joined_reopened', return_value=True), \\
+         mock.patch.object(hosted.subprocess, 'run', side_effect=source_run), \\
+         mock.patch.object(db, 'job', side_effect=job), \\
+         mock.patch.object(supervisor, 'docker_daemon_id', side_effect=daemon), \\
+         mock.patch.object(supervisor, 'docker', side_effect=docker):
+        try:
+            result = hosted.advance_sibling_checks(gate, ctx, phase='joined-collect',
+                    disposable_ack='I own this disposable Docker daemon')
+        except RuntimeError:
+            assert case != 'positive', case
+        else:
+            assert case == 'positive', case
+            assert result['validation_job'] == 'joined'
+    if case == 'positive':
+        validator.step_container.assert_called_once()
+        assert gate._hosted_transition == 'done' and calls['inspect'] == 1
+    else:
+        validator.step_container.assert_not_called()
+        assert gate._hosted_transition == 'held', case
+    conn.close(); side.close()
+''')
+
     def test_fast_sibling_preflight_rejects_bad_evidence(self):
         self.invoke('''
 import json, sqlite3, sys
