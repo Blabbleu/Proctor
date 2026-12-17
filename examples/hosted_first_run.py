@@ -97,13 +97,20 @@ def checked_activation_lifecycle(current, candidate, etc, state, prior, expected
             inventory = sorted(p.name for p in (Path(etc) / 'projects').iterdir() if p.is_dir())
             if inventory != sorted(projects) or any(projects[key]['id'] != key for key in inventory):
                 raise ValueError('registration mismatch')
-            return project_update.fingerprint([projects, settings])
+            return (project_update.fingerprint([projects, settings]),
+                    project_update.fingerprint([projects['proctor-sample'], settings]))
         except Exception as exc:
             raise RuntimeError('policy continuity could not be verified') from exc
     baseline = policy()
     def check_policy():
         if policy() != baseline:
             raise RuntimeError('policy continuity changed')
+    def check_attempts(receipt, release):
+        conn = db.connect_readonly(ledger)
+        try:
+            verify_attempt_releases(conn, receipt['job_id'], release, baseline[1])
+        finally:
+            conn.close()
     forward = activate_staged(current, candidate, etc, state, prior, expected, backups, services)
     if forward.get('status') != 'updated' or not services.healthy():
         raise RuntimeError('private activation did not complete')
@@ -114,6 +121,7 @@ def checked_activation_lifecycle(current, candidate, etc, state, prior, expected
     check_policy()
     first = job(expected)
     check_policy()
+    check_attempts(first, expected)
     if acknowledge is None:
         raise RuntimeError('planner acknowledgement required')
     acknowledge(first)
@@ -142,12 +150,15 @@ def checked_activation_lifecycle(current, candidate, etc, state, prior, expected
     check_policy()
     second = job(prior)
     check_policy()
+    check_attempts(second, prior)
     if planner_state.read_bytes() != planner_bytes:
         raise RuntimeError('second job changed planner state')
     if first['job_id'] == second['job_id']:
         raise ValueError('reversal job must be distinct')
     if revalidate(first, expected) != first:
         raise ValueError('first receipt changed after reversal')
+    check_attempts(first, expected)
+    check_attempts(second, prior)
     snapshot()
     check_policy()
     return first
@@ -176,8 +187,8 @@ print(json.dumps({"paths": [str(pathlib.Path(m.__file__).resolve()) for m in (br
         raise ValueError('CLI release mismatch')
 
 
-def verify_attempt_releases(conn, jid, expected):
-    """Require an unambiguous release event for every actual attempt."""
+def verify_attempt_releases(conn, jid, expected, expected_policy=None):
+    """Require unambiguous release and, when pinned, policy for every attempt."""
     attempts = [row['id'] for row in conn.execute('SELECT id FROM attempts WHERE job_id=?', (jid,))]
     rows = conn.execute("SELECT data FROM events WHERE job_id=? AND kind='runtime'", (jid,)).fetchall()
     try:
@@ -185,7 +196,9 @@ def verify_attempt_releases(conn, jid, expected):
         identities = [event['attempt'] for event in events]
         if (not attempts or len(events) != len(attempts) or len(set(identities)) != len(identities)
                 or set(identities) != set(attempts)
-                or any(event['release_sha256'] != expected for event in events)):
+                or any(event['release_sha256'] != expected or
+                       (expected_policy is not None and event['policy_sha256'] != expected_policy)
+                       for event in events)):
             raise ValueError
     except (ValueError, TypeError, KeyError):
         raise ValueError('attempt runtime release evidence mismatch') from None

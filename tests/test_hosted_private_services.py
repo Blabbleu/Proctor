@@ -233,6 +233,96 @@ class PrivateServicesTest(unittest.TestCase):
         self.modes = {'supervisor': 'ready', 'broker': 'ready'}
         self.spawned = []
 
+    def test_activated_attempt_policy_evidence_each_direction_and_revalidation(self):
+        from proctor import project_update, release
+        acknowledge = self.synthetic_acknowledger()
+        etc, state = self.root / 'etc', self.root / 'state'
+        idle = etc / 'projects/idle-project'
+        idle.mkdir()
+        (idle / 'project.toml').write_text(hosted.project_config(self.root / 'source').replace('proctor-sample', 'idle-project'))
+        current = self.runtime / 'proctor'
+        projects, settings = project_update.effective(current, etc, state)
+        pin = release.fingerprint([projects['proctor-sample'], settings])
+        self.assertNotEqual(pin, release.fingerprint([projects, settings]))
+        # Ask the installed CLI's actual command reader, not this process's imports.
+        code = ("from proctor import cli, release; "
+                "print(release.fingerprint([cli._commands.load_project('proctor-sample'), "
+                "cli._commands.load_settings()]))")
+        cli_pin = subprocess.run(['/usr/bin/python3', '-B', '-c', code], cwd=self.runtime,
+            env=dict(os.environ, PROCTOR_ETC=str(etc), PROCTOR_STATE=str(state)),
+            capture_output=True, text=True, timeout=30, check=True).stdout.strip()
+        self.assertEqual(pin, cli_pin)
+        settings_file = etc / 'settings.toml'
+        original = settings_file.read_text()
+        service = mock.Mock(healthy=mock.Mock(return_value=True), processes=[object()])
+        cases = ('valid', 'forward_missing', 'forward_wrong', 'forward_transient',
+                 'reverse_missing', 'reverse_wrong', 'reverse_transient', 'revalidate_missing', 'revalidate_wrong',
+                 'revalidate_reverse_missing', 'revalidate_reverse_wrong')
+        for case in cases:
+            with self.subTest(case=case):
+                self.conn.execute('DELETE FROM events')
+                self.conn.execute('DELETE FROM attempts')
+                self.conn.execute("DELETE FROM jobs WHERE id='j0101-123456'")
+                calls = []
+                def activate(*args):
+                    calls.append('activate')
+                    return {'status': 'current'} if calls.count('activate') == 2 else {'status': 'updated', 'previous': 'prior'}
+                def job(version):
+                    direction = 'forward' if version == 'new' else 'reverse'
+                    jid = 'j0101-abcdef' if direction == 'forward' else 'j0101-123456'
+                    self.conn.execute("INSERT OR IGNORE INTO jobs(id,project,title,goal,acceptance,harness,state,created_at) VALUES(?,?,?,?,?,?,?,?)",
+                                      (jid, 'proctor-sample', 't', 'g', '[]', 'mock', 'ready_for_review', 0))
+                    for seq in range(3):
+                        aid = f'{jid}-a{seq}'
+                        self.conn.execute('INSERT INTO attempts(id,job_id,seq,round,kind,started_at) VALUES(?,?,?,?,?,?)',
+                                          (aid, jid, seq, 0, 'baseline', 0))
+                        if seq == 1 and case == direction + '_transient':
+                            settings_file.write_text('[budget]\nper_task_usd=1\n')
+                            p, s = project_update.effective(current, etc, state)
+                            settings_file.write_text(original)
+                        else:
+                            p, s = projects, settings
+                        release.record_attempt(self.conn, jid, aid, version, p['proctor-sample'], s)
+                        if seq == 1 and case in (direction + '_missing', direction + '_wrong'):
+                            row = self.conn.execute('SELECT id,data FROM events ORDER BY id DESC LIMIT 1').fetchone()
+                            event = json.loads(row['data'])
+                            if case.endswith('missing'):
+                                del event['policy_sha256']
+                            else:
+                                event['policy_sha256'] = '0' * 64
+                            self.conn.execute('UPDATE events SET data=? WHERE id=?', (json.dumps(event), row['id']))
+                    return {'job_id': jid}
+                def revalidate(receipt, version):
+                    if case.startswith('revalidate_'):
+                        jid = 'j0101-123456' if case.startswith('revalidate_reverse_') else receipt['job_id']
+                        row = self.conn.execute("SELECT id,data FROM events WHERE job_id=? AND kind='runtime' ORDER BY id LIMIT 1", (jid,)).fetchone()
+                        event = json.loads(row['data'])
+                        if case.endswith('missing'):
+                            del event['policy_sha256']
+                        else:
+                            event['policy_sha256'] = '0' * 64
+                        self.conn.execute('UPDATE events SET data=? WHERE id=?', (json.dumps(event), row['id']))
+                    return receipt
+                def run():
+                    with mock.patch.object(hosted, 'activate_staged', side_effect=activate):
+                        return hosted.checked_activation_lifecycle(current, self.root / 'candidate', etc, state,
+                            'old', 'new', self.root / 'backups', service, job, revalidate, acknowledge)
+                if case == 'valid':
+                    self.assertEqual(run(), {'job_id': 'j0101-abcdef'})
+                else:
+                    with self.assertRaisesRegex(ValueError, 'attempt runtime.*evidence mismatch'):
+                        run()
+                self.assertEqual(settings_file.read_text(), original)
+
+    def test_historical_attempt_release_evidence_does_not_require_policy(self):
+        jid = 'j0101-abcdef'
+        self.conn.execute('INSERT INTO attempts(id,job_id,seq,round,kind,started_at) VALUES(?,?,?,?,?,?)',
+                          (jid + '-a1', jid, 1, 0, 'baseline', 0))
+        db.event(self.conn, jid, 'runtime', 'historical', attempt=jid + '-a1', release_sha256='old')
+        hosted.verify_attempt_releases(self.conn, jid, 'old')
+        with self.assertRaisesRegex(ValueError, 'attempt runtime.*evidence mismatch'):
+            hosted.verify_attempt_releases(self.conn, jid, 'old', 'policy')
+
     def service(self):
         def command(role):
             code = '''import hashlib,json,os,pathlib,sys,time
@@ -325,6 +415,9 @@ time.sleep(300)  # remain healthy until the test stops the synthetic service
         self.assertEqual(len(self.spawned), 6)
         self.assertTrue(all(p.poll() is not None for p in self.spawned[:4]))
 
+    # These older lifecycle fixtures synthesize jobs without launch records;
+    # the policy-evidence test above exercises the real verifier separately.
+    @mock.patch.object(hosted, 'verify_attempt_releases', new=lambda *args: None)
     def test_checked_lifecycle_switches_and_reverses_before_return(self):
         from proctor.release import release_id
         current = self.runtime / 'proctor'
@@ -431,7 +524,8 @@ time.sleep(300)  # remain healthy until the test stops the synthetic service
                 (self.root / 'etc/settings.toml').write_text('[budget]\nper_task_usd=1\n')
             return receipt
         def run():
-            with mock.patch.object(hosted, 'activate_staged', side_effect=activate):
+            with mock.patch.object(hosted, 'activate_staged', side_effect=activate), \
+                    mock.patch.object(hosted, 'verify_attempt_releases'):
                 return hosted.checked_activation_lifecycle(current, self.root / 'candidate',
                     self.root / 'etc', self.root / 'state', 'old', 'new', self.root / 'backups',
                     service, job, revalidate, acknowledge)
@@ -469,6 +563,7 @@ time.sleep(300)  # remain healthy until the test stops the synthetic service
             run()
         self.assertEqual(calls[-1], ('revalidate', 'new'))
 
+    @mock.patch.object(hosted, 'verify_attempt_releases', new=lambda *args: None)
     def test_lifecycle_refuses_missing_planner_acknowledgement(self):
         # The policy gate reads a real private fixture, including for negative controls.
         self.synthetic_acknowledger()
@@ -528,6 +623,7 @@ time.sleep(300)  # remain healthy until the test stops the synthetic service
             self.assertEqual(json.loads(result.stdout), {'job': receipt['job_id'], 'outcome': 'noted'})
         return acknowledge
 
+    @mock.patch.object(hosted, 'verify_attempt_releases', new=lambda *args: None)
     def test_lifecycle_failures_stop_before_success(self):
         acknowledge = self.synthetic_acknowledger()
         for failure in ('first', 'second', 'duplicate', 'revalidate'):
@@ -565,6 +661,7 @@ time.sleep(300)  # remain healthy until the test stops the synthetic service
                     expected_calls += [('revalidate', 'new')]
                 self.assertEqual(calls, expected_calls)
 
+    @mock.patch.object(hosted, 'verify_attempt_releases', new=lambda *args: None)
     def test_lifecycle_rejects_ambiguous_planner_acknowledgements(self):
         self.synthetic_acknowledger()  # synthetic ledger row; no CLI call in these controls
         path = self.root / 'state/orch/proctor-sample/state.json'
@@ -612,6 +709,7 @@ time.sleep(300)  # remain healthy until the test stops the synthetic service
                 self.assertEqual(calls, ['activate', 'activate', 'job:new', 'acknowledge'])
                 service.idle.assert_not_called()
 
+    @mock.patch.object(hosted, 'verify_attempt_releases', new=lambda *args: None)
     def test_lifecycle_refuses_planner_bytes_changed_at_each_later_phase(self):
         acknowledge_cli = self.synthetic_acknowledger()
         path = self.root / 'state/orch/proctor-sample/state.json'
@@ -648,6 +746,7 @@ time.sleep(300)  # remain healthy until the test stops the synthetic service
                 self.assertEqual(calls, expected_calls)
                 service.idle.assert_called_once_with()
 
+    @mock.patch.object(hosted, 'verify_attempt_releases', new=lambda *args: None)
     def test_reversal_refuses_changed_ledger(self):
         acknowledge = self.synthetic_acknowledger()
         service = mock.Mock()
