@@ -3,6 +3,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import sys
 import time
@@ -48,11 +49,14 @@ transport.mkdir(mode=0o700)
 adapter = LocalTransport(transport, {job_id: 'title'},
                          {'title': 'def normalize(value):\n    return " ".join(value.split())\n'})
 s = supervisor.Supervisor()
-settings = s.settings
-settings.setdefault('runner', {})['uid'] = os.getuid()
-settings['runner']['min_free_disk_gb'] = 0.001
-settings['harness'] = {'claude_binary': '/nonexistent/claude'}
-
+def fixture_root_rm(path):
+    path = Path(path)
+    if path not in (root / 'state/jobs' / job_id / 'work', root / 'state/jobs' / job_id / 'home'):
+        raise RuntimeError('unexpected fixture cleanup path')
+    if path.is_symlink() or not path.is_dir():
+        raise RuntimeError('unsafe fixture cleanup path')
+    shutil.rmtree(path)
+s.root_rm = fixture_root_rm
 (root / 'state/xfer').mkdir(exist_ok=True)
 (root / 'state/repos').mkdir(exist_ok=True)
 
@@ -67,8 +71,7 @@ def owner_git(owner, cwd, *args, **kwargs):
     return subprocess.run(['git', '-C', cwd, *args], text=True, timeout=20, **kwargs)
 
 try:
-    with mock.patch('proctor.supervisor.load_settings', return_value=settings), \
-         mock.patch('grp.getgrnam', side_effect=KeyError('proctor')), \
+    with mock.patch('grp.getgrnam', side_effect=KeyError('proctor')), \
          mock.patch('proctor.supervisor.proctor_gid', return_value=12345), \
          mock.patch('proctor.supervisor.docker', side_effect=adapter), \
          mock.patch('proctor.supervisor.docker_daemon_id', return_value='offline-daemon'), \
@@ -112,6 +115,8 @@ try:
         if len(registration) != 1 or registration[0]['name'] != 'registered' or registration[0].get('required') is not True:
             raise RuntimeError('unexpected check registration')
         rows = s.conn.execute("SELECT stage,name,command,required,status,exit_code,commit_sha FROM checks WHERE job_id=? ORDER BY stage", (job_id,)).fetchall()
+        if s.conn.execute("SELECT 1 FROM events WHERE job_id=? AND kind='error' LIMIT 1", (job_id,)).fetchone():
+            raise RuntimeError('supervisor reported an internal error')
         checks = {r['stage']: dict(r) for r in rows}
         if (len(rows) != 2 or set(checks) != {'baseline', 'validate-r0'} or not job['candidate_commit']
                 or job['candidate_commit'] == job['base_commit']):

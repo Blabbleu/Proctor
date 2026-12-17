@@ -15,16 +15,118 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
+import tomllib
+from contextlib import ExitStack
 from types import SimpleNamespace
 from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
+HISTORICAL_PAIR = (
+    ('5bea3e6c0871b740e661fa4d2b072979a23b2930', '2fc73f69e3e27e61aa5df572263d0535a6ab6702'),
+    ('8c9ac9e50f63aa61b7e627f811cd4327b599cb87', '3d68b5cbac390d8393225fcea8868f67c4228391'),
+)
+HISTORICAL_RELEASES = (
+    '87d881c322b137711f3b5cf112f9ac6dcfc44503b2b5c25fa428f37777899b1c',
+    '4e6f796456ea80f97f2ffd81ac60dab627b47d77ff77627a826c270fbc170390',
+)
+
+
+def verify_attempt_releases(conn, job, expected, expected_policy=None):
+    attempts = [row[0] for row in conn.execute(
+        'SELECT id FROM attempts WHERE job_id=? ORDER BY id', (job,))]
+    label = 'attempt release and policy' if expected_policy is not None else 'attempt release'
+    try:
+        events = [json.loads(data) for (data,) in conn.execute(
+            "SELECT data FROM events WHERE job_id=? AND kind='runtime'", (job,))]
+        identities = [item['attempt'] for item in events]
+        if (not attempts or len(set(attempts)) != len(attempts)
+                or len(events) != len(attempts) or len(set(identities)) != len(identities)
+                or set(identities) != set(attempts)
+                or any(item['release_sha256'] != expected or
+                       (expected_policy is not None and item['policy_sha256'] != expected_policy)
+                       for item in events)):
+            raise ValueError
+    except (ValueError, TypeError, KeyError):
+        raise RuntimeError(label + ' evidence mismatch') from None
+    return attempts
+
+
+def verify_final_attempts(conn, jobs, expected_policy):
+    return {job: verify_attempt_releases(conn, job, release, expected_policy)
+            for job, release in jobs}
+
+
+def prepare_fixture_settings(path, uid):
+    """Put fixture-only execution settings on disk before policy is pinned."""
+    path = Path(path)
+    text = path.read_text()
+    settings = tomllib.loads(text)
+    if 'runner' in settings or 'harness' in settings or type(uid) is not int or uid <= 0:
+        raise RuntimeError('unexpected fixture settings')
+    path.write_text(text + '\n[runner]\nuid = %d\nmin_free_disk_gb = 0.001\n'
+                    '[harness]\nclaude_binary = "/nonexistent/claude"\n' % uid)
+
+
+def installed_policy(project_update, current, etc, state):
+    """Read the active package's effective policy, never runtime events."""
+    try:
+        projects, settings = project_update.effective(Path(current), Path(etc), Path(state))
+        inventory = sorted(p.name for p in (Path(etc) / 'projects').iterdir() if p.is_dir())
+        if inventory != ['example'] or sorted(projects) != inventory or projects['example']['id'] != 'example':
+            raise ValueError('registration mismatch')
+        return project_update.fingerprint([projects['example'], settings])
+    except Exception as exc:
+        raise RuntimeError('installed policy could not be verified') from exc
+
+
+def load_historical_pair(repo, old_dir, new_dir):
+    """Read only regular, flat blobs from the two fixed local Git trees."""
+    def git(*args):
+        result = subprocess.run(['git', '-C', str(repo), *args], stdin=subprocess.DEVNULL,
+                                capture_output=True, timeout=60,
+                                env=dict(os.environ, GIT_NO_LAZY_FETCH='1', GIT_TERMINAL_PROMPT='0'))
+        if result.returncode:
+            raise RuntimeError('historical Git objects missing or unavailable')
+        return result.stdout
+
+    packages = []
+    for commit, tree in HISTORICAL_PAIR:
+        entry = git('ls-tree', commit, '--', 'proctor').decode('ascii').strip()
+        if entry != '040000 tree ' + tree + '\tproctor':
+            raise RuntimeError('historical commit tree mismatch')
+        blobs = []
+        for entry in git('ls-tree', '-z', tree).split(b'\0'):
+            if not entry:
+                continue
+            meta, name = entry.split(b'\t', 1)
+            mode, kind, oid = meta.split(b' ')
+            if mode != b'100644' or kind != b'blob' or not name.endswith(b'.py') or b'/' in name:
+                raise RuntimeError('historical package contains non-regular or unexpected entry')
+            blobs.append((name.decode('ascii'), git('cat-file', 'blob', oid.decode('ascii'))))
+        if not blobs:
+            raise RuntimeError('historical package is empty')
+        packages.append(blobs)
+    for destination, blobs in zip((old_dir, new_dir), packages):
+        destination.mkdir()
+        for name, data in blobs:
+            (destination / name).write_bytes(data)
 
 
 def main():
-    if sys.argv[1:] not in ([], ['--fail-candidate-check']):
-        raise SystemExit('usage: upgrade_rehearsal.py [--fail-candidate-check]')
-    fail_candidate = bool(sys.argv[1:])
+    if sys.argv[1:] not in ([], ['--fail-candidate-check'], ['--real-startup-probe'],
+                            ['--real-startup-kill-broker'], ['--real-startup-healthy'],
+                            ['--real-startup-checked'],
+                            ['--real-startup-checked', '--fail-candidate-check'],
+                            ['--real-startup-checked', '--notify-first'],
+                            ['--real-startup-checked', '--historical-pair'],
+                            ['--real-startup-checked', '--historical-pair', '--fail-candidate-check'],
+                            ['--real-startup-checked', '--historical-pair', '--notify-first']):
+        raise SystemExit('usage: upgrade_rehearsal.py [--fail-candidate-check|--real-startup-probe|--real-startup-kill-broker|--real-startup-healthy|--real-startup-checked]')
+    fail_candidate = '--fail-candidate-check' in sys.argv[1:]
+    notify_first = '--notify-first' in sys.argv[1:]
+    checked = sys.argv[1:2] == ['--real-startup-checked']
+    historical = '--historical-pair' in sys.argv[1:]
+    real_probe = sys.argv[1:] in (['--real-startup-probe'], ['--real-startup-kill-broker'], ['--real-startup-healthy'])
     if os.geteuid() == 0:
         raise RuntimeError('run as an ordinary user')
     os.umask(0o022)  # package exchange verifies standard package modes
@@ -57,13 +159,18 @@ def main():
         return p.stdout
 
     current, candidate = root / 'live/proctor', root / 'release/proctor'
-    shutil.copytree(ROOT / 'proctor', current, ignore=shutil.ignore_patterns('__pycache__'))
-    shutil.copytree(ROOT / 'proctor', candidate, ignore=shutil.ignore_patterns('__pycache__'))
+    if historical:
+        load_historical_pair(ROOT, current, candidate)
+    else:
+        shutil.copytree(ROOT / 'proctor', current, ignore=shutil.ignore_patterns('__pycache__'))
+        shutil.copytree(ROOT / 'proctor', candidate, ignore=shutil.ignore_patterns('__pycache__'))
     shutil.copytree(ROOT / 'runner', root / 'live/runner', ignore=shutil.ignore_patterns('__pycache__'))
     shutil.copytree(ROOT / 'images/base', root / 'live/images/base')
-    with (current / 'commands.py').open('ab') as f:
-        f.write(b'\n# synthetic earlier release for offline rehearsal\n')
+    if not historical:
+        with (current / 'commands.py').open('ab') as f:
+            f.write(b'\n# synthetic earlier release for offline rehearsal\n')
     shutil.copytree(ROOT / 'config', etc)
+    prepare_fixture_settings(etc / 'settings.toml', os.getuid())
     project = etc / 'projects/example/project.toml'
     text = project.read_text().replace('/srv/projects/example', str(root / 'source'))
     text = text.replace('[orchestrator]\nenabled = false', '[orchestrator]\nenabled = true')
@@ -89,20 +196,51 @@ def main():
     (state / 'run/supervisor.lock').touch()
     ledger = state / 'db/proctor.db'
     conn = sqlite3.connect(ledger, isolation_level=None)
+    probe_stack = ExitStack()
     try:
         if conn.execute('PRAGMA journal_mode=WAL').fetchone()[0] != 'wal':
             raise RuntimeError('WAL unavailable')
         db.init(conn)
         identity = (ledger.stat().st_dev, ledger.stat().st_ino)
         old, new = release_id(current), release_id(candidate)
+        if historical and (old, new) != HISTORICAL_RELEASES:
+            raise RuntimeError('historical package release identity mismatch')
         if old == new:
             raise RuntimeError('release identities must differ')
+        expected_policy = installed_policy(project_update, current, etc, state) if checked else None
+        def check_policy():
+            if checked and installed_policy(project_update, current, etc, state) != expected_policy:
+                raise RuntimeError('installed policy continuity changed')
+        if real_probe:
+            from upgrade_probe import run
+            report = run(root, env, current, candidate, etc, state, conn, old, new, project_update,
+                         kill_broker=sys.argv[1:] == ['--real-startup-kill-broker'],
+                         healthy_inventory=sys.argv[1:] == ['--real-startup-healthy'])
+            (root / 'real-startup-probe.json').write_text(json.dumps(report, indent=2, sort_keys=True) + '\n')
+            print(json.dumps(report, sort_keys=True))
+            return
+        real_services = handoff = recover = generations = ledger_identity = None
+        handoffs = []
+        recovered = False
+        if checked:
+            from upgrade_probe import checked_context
+            (real_services, handoff, recover, generations, ledger_identity,
+             old_commands, new_commands) = probe_stack.enter_context(
+                checked_context(root, env, current, candidate, etc, state, conn, old, new, project_update))
         calls = []
         class SimulatedServices:
-            def idle(self): calls.append('idle')
-            def stop(self): calls.append('stop')
-            def start(self): calls.append('start')
-            def healthy(self): calls.append('healthy'); return True
+            def idle(self):
+                calls.append('idle')
+                if real_services: return real_services.idle()
+            def stop(self):
+                calls.append('stop')
+                if real_services: return real_services.stop()
+            def start(self):
+                calls.append('start')
+                if real_services: return real_services.start()
+            def healthy(self):
+                calls.append('healthy')
+                return real_services.healthy() if real_services else True
         services = SimulatedServices()
         backups = root / 'backups'
         def plan(package, digest):
@@ -112,6 +250,10 @@ def main():
         def cli(*args):
             return command('/usr/bin/python3', '-IB', str(current / 'cli.py'), *args)
         def submit(title):
+            if notify_first and title == 'offline first':
+                return json.loads(cli('--json', 'submit', 'example', 'offline fixture',
+                                      '-a', 'fixture only', '--title', title,
+                                      '--harness', 'mock', '--mock', 'good'))['id']
             return json.loads(cli('--json', 'orch', 'submit', 'example', '--title', title,
                                   '--goal', 'offline fixture', '-a', 'fixture only',
                                   '--harness', 'mock', '--mock', 'good'))['id']
@@ -128,6 +270,9 @@ def main():
             raise RuntimeError('repeat activation was not a no-op')
         if json.loads(cli('--json', 'version'))['release_sha256'] != new:
             raise RuntimeError('CLI did not report target release')
+        check_policy()
+        if checked:
+            handoffs.append(handoff())
         first = submit('offline first')
         busy = plan(Path(forward['previous']), old)
         (root / 'busy-preflight.json').write_text(json.dumps(busy, indent=2, sort_keys=True))
@@ -147,6 +292,8 @@ def main():
         first_checks = json.loads(command('/usr/bin/python3', '-IB',
                                             str(ROOT / 'examples/upgrade_checked_baseline.py'),
                                             str(root), str(root / 'live'), first, str(ROOT / 'examples')))
+        check_policy()
+        first_attempts = verify_attempt_releases(conn, first, new, expected_policy) if checked else []
         cli('--json', 'orch', 'reject', first, '--reason', 'offline fixture review')
         planner = state / 'orch/example/state.json'
         planner_before = planner.read_bytes()
@@ -165,8 +312,11 @@ def main():
         (root / 'first-history-before-reverse.json').write_text(json.dumps(history_before, indent=2))
         reverse_plan = plan(Path(forward['previous']), old)
         (root / 'reverse-preflight.json').write_text(json.dumps(reverse_plan, indent=2, sort_keys=True))
+        outbox_hold = {'pending': conn.execute("SELECT count(*) FROM outbox WHERE status NOT IN ('sent','skipped')").fetchone()[0],
+                       'transport': 'notifications held by offline probe' if checked else 'bounded job pass'}
+        (root / 'outbox-hold.json').write_text(json.dumps(outbox_hold, indent=2, sort_keys=True))
         if reverse_plan['status'] != 'compatible':
-            raise RuntimeError('reverse refused: ' + reverse_plan['status'])
+            raise RuntimeError('reverse refused: ' + reverse_plan['status'] + ' ' + repr(reverse_plan['busy']))
         # Keep the real updater and its estimates; change only the available-byte
         # observation for this private fixture while exercising both entry points.
         previous = Path(forward['previous'])
@@ -213,21 +363,28 @@ def main():
                  'activation_error': activation_error, 'unchanged': before_space == after_space,
                  'before': before_space, 'after': after_space}
         (root / 'low-space-reversal.json').write_text(json.dumps(space, indent=2, sort_keys=True))
+        if checked:
+            recovered = recover()
         reverse = activate(Path(forward['previous']), new, old)
         retained = planner.read_bytes() == planner_before
         if reverse['status'] != 'updated' or not retained or release_id(current) != old:
             raise RuntimeError('reverse or planner retention failed')
         if json.loads(cli('--json', 'version'))['release_sha256'] != old:
             raise RuntimeError('CLI did not report reversed release')
+        check_policy()
         history_after = job_history(first)
         (root / 'first-history-after-reverse.json').write_text(json.dumps(history_after, indent=2))
         history_retained = history_before == history_after
         if not history_retained:
             raise RuntimeError('first job history changed during reversal')
+        if checked:
+            handoffs.append(handoff())
         second = submit('offline after reversal')
         second_checks = json.loads(command('/usr/bin/python3', '-IB',
                                              str(ROOT / 'examples/upgrade_checked_baseline.py'),
                                              str(root), str(root / 'live'), second, str(ROOT / 'examples')))
+        check_policy()
+        second_attempts = verify_attempt_releases(conn, second, old, expected_policy) if checked else []
         row = conn.execute('SELECT state FROM jobs WHERE id=?', (second,)).fetchone()
         same = identity == (ledger.stat().st_dev, ledger.stat().st_ino)
         if not same or not row or row[0] != 'ready_for_review' or first == second:
@@ -253,10 +410,32 @@ def main():
                   'low_space_reversal': space,
                   'repeat': repeat['status'], 'cap_refused': True, 'service_hooks': 'simulated',
                   'job_execution': 'local simulated transport and trusted fixture worker', 'service_calls': calls}
+        if historical:
+            report['package_provenance'] = [
+                {'commit': commit, 'proctor_tree': tree, 'release_sha256': digest}
+                for (commit, tree), digest in zip(HISTORICAL_PAIR, HISTORICAL_RELEASES)]
+        if checked:
+            probe_stack.close()
+            report.update(handoffs=handoffs, ledger=ledger_identity, generations=generations,
+                          pre_reverse_recovery_healthy=recovered, service_hooks='private processes',
+                          outbox_hold=outbox_hold, probe_cleanup_complete=True,
+                          old_commands_sha256=old_commands, new_commands_sha256=new_commands)
+        if checked:
+            check_policy()
+            final_attempts = verify_final_attempts(conn, [(first, new), (second, old)], expected_policy)
+            if final_attempts != {first: first_attempts, second: second_attempts}:
+                raise RuntimeError('attempt inventory changed after verification')
+            report['policy_sha256'] = expected_policy
+            report['attempt_releases'] = {
+                first: {'release_sha256': new, 'policy_sha256': expected_policy, 'attempts': final_attempts[first]},
+                second: {'release_sha256': old, 'policy_sha256': expected_policy, 'attempts': final_attempts[second]}}
         (root / 'summary.json').write_text(json.dumps(report, indent=2, sort_keys=True) + '\n')
         print(json.dumps(report, sort_keys=True))
     finally:
-        conn.close()
+        try:
+            probe_stack.close()
+        finally:
+            conn.close()
 
 
 if __name__ == '__main__':

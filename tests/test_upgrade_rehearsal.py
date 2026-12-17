@@ -14,6 +14,253 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 class UpgradeRehearsalTest(unittest.TestCase):
+    def test_real_startup_checked_handoff_cleanup_failure_prevents_success(self):
+        tmp = self.enterContext(tempfile.TemporaryDirectory())
+        code = '''
+import contextlib, runpy, sys
+sys.path.insert(0, sys.argv[1])
+import upgrade_probe
+original = upgrade_probe.checked_context
+@contextlib.contextmanager
+def failing_cleanup(*args):
+    with original(*args) as hooks:
+        yield hooks
+    raise RuntimeError("injected cleanup failure")
+upgrade_probe.checked_context = failing_cleanup
+script = sys.argv[2]
+sys.argv = [script, "--real-startup-checked"]
+runpy.run_path(script, run_name="__main__")
+'''
+        result = subprocess.run(
+            [sys.executable, '-B', '-c', code, str(ROOT / 'examples'),
+             str(ROOT / 'examples/upgrade_rehearsal.py')], text=True, capture_output=True,
+            timeout=180, env=dict(os.environ, TMPDIR=tmp))
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('injected cleanup failure', result.stderr)
+        self.assertEqual(result.stdout.strip(), '')
+        roots = list(Path(tmp).glob('proctor-upgrade-rehearsal-*'))
+        self.assertEqual(len(roots), 1)
+        self.assertFalse((roots[0] / 'summary.json').exists())
+        self.assertEqual(len(list((roots[0] / 'backups').glob('update-*/receipt.json'))), 2)
+
+    def test_real_startup_checked_pending_notification_holds_reversal(self):
+        tmp = self.enterContext(tempfile.TemporaryDirectory())
+        result = subprocess.run(
+            [sys.executable, '-B', str(ROOT / 'examples/upgrade_rehearsal.py'),
+             '--real-startup-checked', '--notify-first'],
+            text=True, capture_output=True, timeout=180, env=dict(os.environ, TMPDIR=tmp))
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(result.stdout.strip(), '')
+        roots = list(Path(tmp).glob('proctor-upgrade-rehearsal-*'))
+        self.assertEqual(len(roots), 1, result.stderr)
+        root = roots[0]
+        self.assertFalse((root / 'summary.json').exists())
+        plan = json.loads((root / 'reverse-preflight.json').read_text())
+        self.assertEqual(plan['status'], 'busy')
+        self.assertGreater(plan['busy']['pending_outbox'], 0)
+        self.assertEqual(len(list((root / 'backups').glob('update-*/receipt.json'))), 1)
+        with closing(sqlite3.connect((root / 'state/db/proctor.db').as_uri() + '?mode=ro', uri=True)) as conn:
+            self.assertGreater(conn.execute("select count(*) from outbox where status='pending'").fetchone()[0], 0)
+            self.assertEqual(conn.execute('select stage,status from checks order by stage').fetchall(),
+                             [('baseline', 'pass'), ('validate-r0', 'pass')])
+
+    def test_real_startup_checked_failed_candidate_holds_without_reverse(self):
+        tmp = self.enterContext(tempfile.TemporaryDirectory())
+        result = subprocess.run(
+            [sys.executable, '-B', str(ROOT / 'examples/upgrade_rehearsal.py'),
+             '--real-startup-checked', '--fail-candidate-check'],
+            text=True, capture_output=True, timeout=180, env=dict(os.environ, TMPDIR=tmp))
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(result.stdout.strip(), '')
+        roots = list(Path(tmp).glob('proctor-upgrade-rehearsal-*'))
+        self.assertEqual(len(roots), 1, result.stderr)
+        root = roots[0]
+        self.assertFalse((root / 'summary.json').exists())
+        self.assertEqual(len(list((root / 'backups').glob('update-*/receipt.json'))), 1)
+        with closing(sqlite3.connect((root / 'state/db/proctor.db').as_uri() + '?mode=ro', uri=True)) as conn:
+            self.assertEqual(conn.execute('select state from jobs').fetchall(), [('failed',)])
+            self.assertEqual(conn.execute('select stage,status from checks order by stage').fetchall(),
+                             [('baseline', 'pass'), ('validate-r0', 'fail')])
+            self.assertEqual(conn.execute('pragma integrity_check').fetchone()[0], 'ok')
+
+    def test_real_startup_checked_handoff_and_jobs_on_same_ledger(self):
+        tmp = self.enterContext(tempfile.TemporaryDirectory())
+        result = subprocess.run(
+            [sys.executable, '-B', str(ROOT / 'examples/upgrade_rehearsal.py'), '--real-startup-checked'],
+            text=True, capture_output=True, timeout=180, env=dict(os.environ, TMPDIR=tmp))
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        report = json.loads(result.stdout)
+        self.assertEqual((report['forward'], report['repeat'], report['reverse']),
+                         ('updated', 'current', 'updated'))
+        self.assertTrue(report['same_ledger'])
+        self.assertTrue(report['first_job_history_retained'])
+        self.assertTrue(report['planner_retained'])
+        self.assertTrue(report['cap_refused'])
+        self.assertEqual(len(report['handoffs']), 2)
+        for handoff in report['handoffs']:
+            self.assertEqual(set(handoff['children']), {'supervisor', 'broker'})
+            self.assertTrue(all(child['exited'] and isinstance(child['exit_code'], int)
+                                for child in handoff['children'].values()))
+            self.assertEqual(handoff['ledger'], report['ledger'])
+        self.assertTrue(report['pre_reverse_recovery_healthy'])
+        self.assertEqual(len(report['generations']), 4)
+        old_hash = report['old_commands_sha256']
+        new_hash = report['new_commands_sha256']
+        self.assertNotEqual(old_hash, new_hash)
+        for generation, expected, expected_release in zip(
+                report['generations'], (old_hash, new_hash, new_hash, old_hash),
+                (report['old_release'], report['new_release'], report['new_release'], report['old_release'])):
+            self.assertEqual(set(generation), {'supervisor', 'broker'})
+            for child in generation.values():
+                self.assertEqual(child['package_identity'], expected_release)
+                self.assertEqual(child['cli_fenced'], generation in report['generations'][1:2] + report['generations'][3:4])
+                self.assertEqual(child['commands_sha256'], expected)
+                self.assertEqual(child['ledger'], report['ledger'])
+                self.assertTrue(child['exited'])
+                self.assertIsInstance(child['exit_code'], int)
+        self.assertTrue(report['probe_cleanup_complete'])
+        for key in ('first_checks', 'post_reverse_checks'):
+            checks = report[key]
+            self.assertEqual(checks['baseline']['commit_sha'], checks['base_commit'])
+            self.assertEqual(checks['candidate']['commit_sha'], checks['candidate_commit'])
+            self.assertEqual(checks['baseline']['status'], 'pass')
+            self.assertEqual(checks['candidate']['status'], 'pass')
+            self.assertNotEqual(checks['base_commit'], checks['candidate_commit'])
+        root = Path(report['artifact_root'])
+        self.assertEqual(json.loads((root / 'summary.json').read_text()), report)
+        self.assertNotIn('package_provenance', report)
+        self.assertIn('policy_sha256', report)
+        self.assertIn('attempt_releases', report)
+        from proctor import project_update
+        projects, settings = project_update.effective(root / 'live/proctor', root / 'etc', root / 'state')
+        self.assertEqual(set(projects), {'example'})
+        policy = project_update.fingerprint([projects['example'], settings])
+        self.assertEqual(report['policy_sha256'], policy)
+        with closing(sqlite3.connect((root / 'state/db/proctor.db').as_uri() + '?mode=ro', uri=True)) as conn:
+            self.assertEqual(conn.execute('select count(*) from jobs').fetchone()[0], 2)
+            self.assertEqual(conn.execute("select count(*) from events where kind='error'").fetchone()[0], 0)
+            self.assertEqual(conn.execute('pragma integrity_check').fetchone()[0], 'ok')
+            for job, release in ((report['first_job'], report['new_release']),
+                                 (report['post_reverse_job'], report['old_release'])):
+                attempts = [row[0] for row in conn.execute(
+                    'SELECT id FROM attempts WHERE job_id=? ORDER BY id', (job,))]
+                events = [json.loads(row[0]) for row in conn.execute(
+                    "SELECT data FROM events WHERE job_id=? AND kind='runtime'", (job,))]
+                self.assertTrue(attempts)
+                self.assertEqual(len(events), len(attempts))
+                self.assertEqual(sorted(event['attempt'] for event in events), attempts)
+                for event in events:
+                    self.assertEqual(event['policy_sha256'], policy)
+                    self.assertEqual(event['release_sha256'], release)
+                self.assertEqual(report['attempt_releases'][job],
+                                 {'release_sha256': release, 'policy_sha256': policy, 'attempts': attempts})
+
+    def test_real_healthy_process_upgrade_repeat_and_reversal(self):
+        tmp = self.enterContext(tempfile.TemporaryDirectory())
+        result = subprocess.run(
+            [sys.executable, '-B', str(ROOT / 'examples/upgrade_rehearsal.py'), '--real-startup-healthy'],
+            text=True, capture_output=True, timeout=120, env=dict(os.environ, TMPDIR=tmp))
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        report = json.loads(result.stdout)
+        self.assertEqual((report['forward'], report['repeat'], report['reverse']),
+                         ('updated', 'current', 'updated'))
+        self.assertEqual(report['cli_versions'], [report['old_release'], report['new_release'], report['old_release']])
+        self.assertEqual(report['cli_during_start'], [75, 75])
+        self.assertEqual(report['admission_during_start'], [75, 75])
+        self.assertEqual(report['admission_before_children'], [75, 75])
+        self.assertEqual(report['partial_admissions'], [75, 75])
+        self.assertEqual(report['fence_counts_during_start'], [9, 9])
+        self.assertEqual(report['fence_count_after'], 0)
+        self.assertEqual(report['ledger_before'], report['ledger_after'])
+        self.assertTrue(report['ledger_unchanged'])
+        root = Path(report['artifact_root'])
+        self.assertEqual(root.parent, Path(tmp).resolve())
+        receipts = list((root / 'backups').glob('update-*/receipt.json'))
+        self.assertEqual(len(receipts), 2)
+        self.assertEqual([json.loads(p.read_text())['status'] for p in receipts], ['updated', 'updated'])
+        with closing(sqlite3.connect((root / 'state/db/proctor.db').as_uri() + '?mode=ro', uri=True)) as conn:
+            self.assertEqual(conn.execute('PRAGMA journal_mode').fetchone()[0], 'wal')
+            self.assertEqual(conn.execute('SELECT count(*) FROM jobs').fetchone()[0], 0)
+            self.assertEqual(conn.execute('PRAGMA integrity_check').fetchone()[0], 'ok')
+        self.assertEqual(len(report['generations']), 3)
+        for i, generation in enumerate(report['generations']):
+            self.assertEqual(set(generation), {'supervisor', 'broker'})
+            self.assertFalse(generation['supervisor']['startup_hold'])
+            self.assertGreater(generation['supervisor']['inventory_lookups'], 0)
+            for role, child in generation.items():
+                self.assertEqual(child['ledger'], report['ledger'])
+                self.assertEqual(child['transport_blocked'], ['socket', 'subprocess'])
+                self.assertTrue(child['module'].startswith(report['live_package'] + '/'))
+                self.assertTrue(child['exited'])
+                self.assertIsInstance(child['exit_code'], int)
+                self.assertEqual(child['commands_sha256'], report['new_commands_sha256'] if i == 1 else report['old_commands_sha256'])
+        for role in ('supervisor', 'broker'):
+            self.assertEqual(len({generation[role]['pid'] for generation in report['generations']}), 3)
+
+    def test_real_fenced_startup_holds_when_docker_inventory_is_unavailable(self):
+        tmp = self.enterContext(tempfile.TemporaryDirectory())
+        result = subprocess.run(
+            [sys.executable, '-B', str(ROOT / 'examples/upgrade_rehearsal.py'), '--real-startup-probe'],
+            text=True, capture_output=True, timeout=120, env=dict(os.environ, TMPDIR=tmp))
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        report = json.loads(result.stdout)
+        self.assertEqual(report['outcome'], 'hold')
+        self.assertIn('new runtime not healthy', report['error'])
+        self.assertEqual(report['receipt_status'], 'hold')
+        self.assertEqual(report['cli_during_start'], 75)
+        self.assertEqual(report['cli_after_hold'], 75)
+        self.assertEqual(report['fence_count'], 9)
+        self.assertEqual(report['repeat'], 'current')
+        self.assertTrue(report['early_refusal'])
+        self.assertEqual(report['health_reason'], 'supervisor inventory hold')
+        self.assertEqual(report['generations'][0]['supervisor']['commands_sha256'], report['old_commands_sha256'])
+        self.assertEqual(report['generations'][1]['supervisor']['commands_sha256'], report['new_commands_sha256'])
+        self.assertNotEqual(report['old_commands_sha256'], report['new_commands_sha256'])
+        self.assertEqual(len(report['generations']), 2)
+        for generation in report['generations']:
+            self.assertEqual(set(generation), {'supervisor', 'broker'})
+            for child in generation.values():
+                self.assertEqual(child['ledger'], report['ledger'])
+                self.assertEqual(child['transport_blocked'], ['socket', 'subprocess'])
+                self.assertTrue(child['module'].startswith(report['live_package'] + '/'))
+                self.assertTrue(child['exited'])
+            self.assertTrue(generation['supervisor']['startup_hold'])
+        self.assertNotEqual(report['generations'][0]['supervisor']['pid'],
+                            report['generations'][1]['supervisor']['pid'])
+        self.assertNotEqual(report['generations'][0]['broker']['pid'],
+                            report['generations'][1]['broker']['pid'])
+
+    def test_real_fenced_startup_holds_when_broker_dies(self):
+        tmp = self.enterContext(tempfile.TemporaryDirectory())
+        result = subprocess.run(
+            [sys.executable, '-B', str(ROOT / 'examples/upgrade_rehearsal.py'), '--real-startup-kill-broker'],
+            text=True, capture_output=True, timeout=120, env=dict(os.environ, TMPDIR=tmp))
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        report = json.loads(result.stdout)
+        self.assertEqual(report['health_reason'], 'broker exited')
+        self.assertEqual(report['receipt_status'], 'hold')
+        self.assertEqual(report['cli_after_hold'], 75)
+        self.assertEqual(report['fence_count'], 9)
+        self.assertTrue(all(child['exited'] for generation in report['generations']
+                            for child in generation.values()))
+
+    def test_service_probe_rejects_symlinked_ledger_before_import(self):
+        parent = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        root = parent / 'proctor-upgrade-rehearsal-negative'
+        root.mkdir(mode=0o700)
+        for name in ('home', 'tmp', 'etc', 'state', 'live'):
+            (root / name).mkdir()
+        (root / 'state/db').symlink_to('/etc')
+        env = {'PATH': '/usr/bin:/bin', 'HOME': str(root / 'home'), 'TMPDIR': str(root / 'tmp'),
+               'PROCTOR_ETC': str(root / 'etc'), 'PROCTOR_STATE': str(root / 'state'),
+               'GIT_CONFIG_NOSYSTEM': '1', 'GIT_TERMINAL_PROMPT': '0', 'LANG': 'C.UTF-8'}
+        result = subprocess.run([sys.executable, '-IB', str(ROOT / 'examples/upgrade_service_probe.py'),
+                                 str(root), 'supervisor', str(root / 'marker')],
+                                env=env, text=True, capture_output=True, timeout=10)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('unsafe rehearsal invocation', result.stderr)
+        self.assertFalse((root / 'marker').exists())
+
     def test_checked_baseline_rejects_direct_non_fixture_invocation(self):
         result = subprocess.run(
             [sys.executable, '-IB', str(ROOT / 'examples/upgrade_checked_baseline.py'),

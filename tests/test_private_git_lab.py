@@ -40,6 +40,78 @@ class PrivateGitLabTest(unittest.TestCase):
     def materialize(self):
         return lab.import_bundle(self.db, self.stores, self.bundle, self.identity)
 
+    def test_hosted_import_is_readable_by_service_group_under_restrictive_umask(self):
+        import sys
+        sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'examples'))
+        import hosted_jobfill_pair as hosted
+        old = os.umask(0o077)
+        try:
+            importer = getattr(hosted, '_hosted_import_bundle', lab.import_bundle)
+            mirror = importer(self.db, self.stores, self.bundle, self.identity)
+        finally:
+            os.umask(old)
+        self.assertEqual(mirror.parent.stat().st_mode & 0o077, 0)
+        for current, dirs, files in os.walk(mirror):
+            for path in [Path(current), *(Path(current) / name for name in files)]:
+                mode = path.stat().st_mode
+                self.assertTrue(mode & 0o040, str(path))
+                if path.is_dir():
+                    self.assertTrue(mode & 0o010, str(path))
+                else:
+                    self.assertFalse(mode & 0o020, str(path))
+
+    def test_hosted_mirror_preflight_rejects_unsafe_entries_without_mutation(self):
+        import sys
+        from unittest import mock
+        sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'examples'))
+        import hosted_jobfill_pair as hosted
+        mirror = hosted._hosted_import_bundle(self.db, self.stores, self.bundle, self.identity)
+        preflight = getattr(hosted, '_hosted_mirror_preflight', lambda path: None)
+        preflight(mirror)
+        victim = mirror / 'HEAD'
+        victim.chmod(0o600)
+        before = victim.stat().st_mode
+        with self.assertRaises(ValueError):
+            preflight(mirror)
+        self.assertEqual(victim.stat().st_mode, before)
+        victim.chmod(0o640)
+        for kind in ('symlink', 'fifo', 'gid', 'uid'):
+            with self.subTest(kind=kind):
+                path = mirror / 'unsafe'
+                if kind == 'symlink':
+                    path.symlink_to(victim)
+                elif kind == 'fifo':
+                    os.mkfifo(path)
+                with mock.patch.object(hosted.os, 'getegid', return_value=os.getegid() + 1 if kind == 'gid' else os.getegid()), \
+                     mock.patch.object(hosted.os, 'geteuid', return_value=os.geteuid() + 1 if kind == 'uid' else os.geteuid()):
+                    with self.assertRaises(ValueError):
+                        preflight(mirror)
+                if kind in ('symlink', 'fifo'):
+                    path.unlink()
+
+    def test_hosted_mount_input_rejects_unsafe_file_and_accepts_read_only_control(self):
+        import sys
+        sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'examples'))
+        import hosted_jobfill_pair as hosted
+        mirror = hosted._hosted_import_bundle(self.db, self.stores, self.bundle, self.identity)
+        directory = self.root / 'input'
+        directory.mkdir(mode=0o750)
+        directory.chmod(0o750)
+        f = directory / 'checks.json'
+        f.write_text('{}')
+        f.chmod(0o640)
+        args = ['create', '-v', str(mirror)+':/mirror:ro', '-v', str(directory)+':/job/in:ro']
+        hosted._hosted_check_mounts(args, 'checks')
+        f.chmod(0o660)
+        with self.assertRaises(ValueError):
+            hosted._hosted_check_mounts(args, 'checks')
+        self.assertEqual(f.stat().st_mode & 0o777, 0o660)
+        f.unlink()
+        f.symlink_to(mirror / 'HEAD')
+        with self.assertRaises(ValueError):
+            hosted._hosted_check_mounts(args, 'checks')
+        self.assertTrue(f.is_symlink())
+
     def test_import_and_reopen_exact_store(self):
         path = self.materialize()
         self.assertEqual(lab.resolve(self.db, self.stores, self.identity), path)

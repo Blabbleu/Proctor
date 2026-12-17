@@ -1,6 +1,8 @@
 """Offline create-boundary tests for the opt-in detached fixture wiring."""
 import copy
 import json
+import os
+import stat
 import shlex
 import subprocess
 import time
@@ -63,6 +65,44 @@ class FixtureLaunchTests(unittest.TestCase):
                         [(str(inp), '/job/in', 'ro'), (str(out), '/job/out', 'rw'),
                          (str(work), '/work', 'rw'), *extra_mounts], env or {'PROCTOR_HARNESS': 'mock'})
 
+    def test_fixture_launch_inputs_are_group_readable_with_restrictive_umask(self):
+        r = self.fixture_runner(jobfill_release_dirs=self.controls)
+        jid = self.ids[0]
+        old = os.umask(0o077)
+        try:
+            self.launch(r, jid)
+        finally:
+            os.umask(old)
+        inp = Path(self.tmp.name) / ('input-' + jid)
+        for name in ('skill-payload.json', 'skill-pin', 'fixture-skill.txt',
+                     'jobfill-original.sh', 'mock-skill-wrapper.sh'):
+            with self.subTest(name=name):
+                mode = stat.S_IMODE((inp / name).stat().st_mode)
+                self.assertEqual(mode, 0o640)
+        out = Path(self.tmp.name) / ('output-' + jid)
+        self.assertEqual(stat.S_IMODE(out.stat().st_mode), 0o2770)
+        create = next(x for x in self.calls if x[0] == 'create')
+        volumes = [create[i+1] for i, x in enumerate(create[:-1]) if x == '-v']
+        self.assertIn(self.controls[jid] + ':/job/fixture-control:ro', volumes)
+        mounts = {v.split(':')[1]: (Path(v.split(':')[0]), v.split(':')[2]) for v in volumes}
+        source = Path(__file__).resolve().parents[1]
+        for destination, original, mode in (
+            ('/opt/proctor/jobfill/jobfill_fixture_runner.sh', source / 'examples/jobfill_fixture_runner.sh', 0o640),
+            ('/opt/proctor/jobfill/jobfill_fixture_worker.py', source / 'examples/jobfill_fixture_worker.py', 0o750),
+            ('/opt/proctor/mock/skill-verifier.py', source / 'proctor/mock_skill_worker.py', 0o640),
+        ):
+            path, access = mounts[destination]
+            with self.subTest(destination=destination):
+                self.assertEqual(path.parent, inp)
+                self.assertEqual(access, 'ro')
+                self.assertEqual(stat.S_IMODE(path.stat().st_mode), mode)
+                self.assertEqual(path.read_bytes(), original.read_bytes())
+        self.assertEqual((inp / 'jobfill-original.sh').read_text(),
+                         '#!/bin/bash\nexec bash /opt/proctor/jobfill/jobfill_fixture_runner.sh '
+                         f'title {jid} /job/out /job/in/fixture-skill.txt /job/fixture-control 60\n')
+        wrapper = (inp / 'mock-skill-wrapper.sh').read_text()
+        self.assertLess(wrapper.index('skill-verifier.py'), wrapper.index('original.sh'))
+
     def test_opt_in_create_contains_bound_read_only_fixture_after_skill_verifier(self):
         r = self.fixture_runner(jobfill_release_dirs=self.controls)
         jid = self.ids[0]
@@ -124,7 +164,11 @@ class FixtureLaunchTests(unittest.TestCase):
     def test_created_company_wrapper_executes_bound_adapter_offline(self):
         r = self.fixture_runner(jobfill_release_dirs=self.controls)
         jid = self.ids[1]
-        aid = self.launch(r, jid)
+        old = os.umask(0o077)
+        try:
+            aid = self.launch(r, jid)
+        finally:
+            os.umask(old)
         create = next(x for x in self.calls if x[0] == 'create')
         volumes = [create[i + 1] for i, x in enumerate(create[:-1]) if x == '-v']
         mounts = {v.split(':')[1]: (v.split(':')[0], v.split(':')[2]) for v in volumes}
@@ -150,7 +194,7 @@ class FixtureLaunchTests(unittest.TestCase):
         cmd = 'bash "$1" > "$2/worker.jsonl" 2> "$2/worker.stderr"'
         proc = subprocess.Popen(['/bin/bash', '-c', cmd, 'runner', str(wrapper_file), str(out)],
                                 cwd=work, env={'PATH': '/usr/bin:/bin', 'PROCTOR_ATTEMPT': aid},
-                                stdin=subprocess.DEVNULL)
+                                stdin=subprocess.DEVNULL, preexec_fn=lambda: os.umask(0o077))
         try:
             ready_path = out / ('fixture-' + aid) / 'ready'
             deadline = time.monotonic() + 5
