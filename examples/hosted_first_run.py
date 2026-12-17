@@ -38,6 +38,39 @@ def stage_runtime(source, workspace, expected):
     return slot
 
 
+def validate_activation_inputs(prior_package, prior, expected):
+    """Check both reviewed flat packages before creating disposable resources."""
+    from proctor import project_update
+    if (not re.fullmatch(r'[0-9a-f]{64}', prior or '') or
+            not re.fullmatch(r'[0-9a-f]{64}', expected or '') or prior == expected):
+        raise ValueError('distinct source and target release pins required')
+    if not Path(prior_package).is_absolute():
+        raise ValueError('prior package path must be absolute')
+    if project_update.payload(ROOT / 'proctor') != expected:
+        raise ValueError('target release mismatch')
+    if project_update.payload(Path(prior_package)) != prior:
+        raise ValueError('prior release mismatch')
+    if not all(project_update.guarded(p) for p in (Path(prior_package), ROOT / 'proctor')):
+        raise ValueError('prior or target CLI guard unavailable')
+
+
+def activate_staged(current, candidate, etc, state, prior, expected, backups, services):
+    """Run the actual planner and activation with explicitly pinned releases."""
+    from proctor import project_update
+    if (not re.fullmatch(r'[0-9a-f]{64}', prior or '') or
+            not re.fullmatch(r'[0-9a-f]{64}', expected or '') or prior == expected):
+        raise ValueError('distinct source and target release pins required')
+    active = project_update.payload(current)
+    if active not in (prior, expected):
+        raise ValueError('source release mismatch')
+    if project_update.payload(candidate) != expected:
+        raise ValueError('target release mismatch')
+    plan = project_update.plan(current, candidate, etc, state, expected, backups)
+    if plan['status'] not in ('compatible', 'current'):
+        raise ValueError('activation plan ' + plan['status'])
+    return project_update.activate(current, candidate, etc, state, active, expected, backups, services)
+
+
 def verify_runtime(slot, expected, env):
     """Verify actual staged imports and stable CLI in fresh interpreters."""
     from proctor.release import release_id
@@ -200,6 +233,31 @@ def verified_receipt(conn, jid, mirror, retired_attempt=None, expected_release=N
     return {'schema': 1, 'project': 'proctor-sample', 'job_id': jid, 'candidate_sha': sha, 'check': 'sample', 'passed': True}
 
 
+# Activation children run the real supervisor and broker, including Docker
+# inventory. This instrumentation verifies their package and open ledger only.
+ACTIVATION_CHILD = '''
+import hashlib, json, os, pathlib, sys
+from proctor import db, supervisor, broker
+role = sys.argv[1]
+module = supervisor if role == "supervisor" else broker
+connect = db.connect
+def observed(*args, **kwargs):
+    conn = connect(*args, **kwargs)
+    ledger = pathlib.Path(os.environ["PROCTOR_STATE"]) / "db/proctor.db"
+    st = ledger.stat()
+    if not any(os.path.exists(p) and os.stat(p).st_ino == st.st_ino and os.stat(p).st_dev == st.st_dev
+               for p in pathlib.Path("/proc/self/fd").iterdir()):
+        raise RuntimeError("open ledger descriptor missing")
+    print("ACTIVATION_CHILD " + json.dumps({"module": str(pathlib.Path(module.__file__).resolve()),
+          "sha256": hashlib.sha256(pathlib.Path(module.__file__).read_bytes()).hexdigest(),
+          "ledger": [st.st_dev, st.st_ino]}), flush=True)
+    return conn
+db.connect = observed
+if role == "supervisor": supervisor.main()
+else: broker.broker_loop(db.connect)
+'''
+
+
 # Fixed, fixture-local instrumentation: it wraps only supervisor.docker, not
 # PATH, the image, or any candidate-controlled code. Both processes otherwise
 # run the real supervisor entrypoint and real Docker commands.
@@ -248,8 +306,14 @@ def verify_created_snapshot(conn, jid, cid, item):
     return attempt['id']
 
 
-def run_host(receipt_path, rehearse_start_crash=False, staged_release=None):
+def run_host(receipt_path, rehearse_start_crash=False, staged_release=None, prior_package=None, prior_release=None):
     """Run the real supervisor and broker on a disposable registry, with optional fault injection."""
+    if (prior_package is None) != (prior_release is None) or (prior_package is not None and staged_release is None):
+        raise ValueError('activation requires both prior pins and a staged target')
+    if prior_package is not None:
+        if rehearse_start_crash:
+            raise ValueError('activation cannot be combined with crash rehearsal')
+        validate_activation_inputs(prior_package, prior_release, staged_release)
     def cmd(*args, **kwargs):
         return subprocess.run(args, check=True, text=True, timeout=60, **kwargs)
 
@@ -278,6 +342,7 @@ def run_host(receipt_path, rehearse_start_crash=False, staged_release=None):
     processes = []
     jid = None
     receipt = None
+    activation_done = False
     workspace = ProtectedTemporaryDirectory(prefix='proctor-host-')
     with workspace as tmp:
         root = Path(tmp)
@@ -332,17 +397,31 @@ claude_binary = "/bin/false"
             state = root / 'state'
             state.mkdir(mode=0o775)
             os.chown(state, uid, gid)
-            for name in ('db', 'run', 'repos', 'jobs', 'xfer', 'build'):
+            for name in ('db', 'run', 'repos', 'jobs', 'xfer', 'build', 'orch'):
                 p = state / name
                 p.mkdir(mode=0o775)
                 os.chown(p, uid, gid)
+            if prior_package is not None:
+                lock = state / 'run' / 'supervisor.lock'
+                lock.touch()
+                os.chown(lock, uid, gid)
             env.update(PROCTOR_ETC=str(etc), PROCTOR_STATE=str(state), HOME=str(service_home))
             broker_env = dict(env, HOME=str(broker_home))
             runtime = ROOT
             if staged_release is not None:
                 runtime = stage_runtime(ROOT, root, staged_release)
                 verify_runtime(runtime, staged_release, env)
-                print(f'Staged startup (not an upgrade switch): release {staged_release}', flush=True)
+                if prior_package is None:
+                    print(f'Staged startup (not an upgrade switch): release {staged_release}', flush=True)
+                else:
+                    from proctor import project_update
+                    candidate = root / 'candidate'
+                    candidate.mkdir(mode=0o755)
+                    (runtime / 'proctor').rename(candidate / 'proctor')
+                    project_update.stage(Path(prior_package), runtime / 'proctor')
+                    if project_update.payload(runtime / 'proctor') != prior_release:
+                        raise ValueError('prior package changed during staging')
+                    verify_runtime(runtime, prior_release, env)
             os.environ.update(PROCTOR_ETC=str(etc), PROCTOR_STATE=str(state))
             from proctor import db
             conn = db.connect(state / 'db' / 'proctor.db')
@@ -351,13 +430,96 @@ claude_binary = "/bin/false"
             log = open(root / 'supervisor.log', 'w+', encoding='utf-8', errors='replace')
             broker_log = open(root / 'broker.log', 'w+', encoding='utf-8', errors='replace')
             try:
-                supervisor_args = ['/usr/bin/python3', '-m', 'proctor.supervisor']
-                if rehearse_start_crash:
-                    supervisor_args = ['/usr/bin/python3', '-c', CONTROLLER, 'crash', '', '']
-                first = subprocess.Popen(['runuser', '-u', 'proctor', '--', *supervisor_args], cwd=runtime, env=env, stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
-                processes.append(first)
-                broker_code = 'from proctor import db; from proctor.broker import broker_loop; broker_loop(db.connect)'
-                processes.append(subprocess.Popen(['/usr/bin/python3', '-c', broker_code], cwd=runtime, env=broker_env, stdout=broker_log, stderr=subprocess.STDOUT, start_new_session=True))
+                if prior_package is None:
+                    supervisor_args = ['/usr/bin/python3', '-m', 'proctor.supervisor']
+                    if rehearse_start_crash:
+                        supervisor_args = ['/usr/bin/python3', '-c', CONTROLLER, 'crash', '', '']
+                    first = subprocess.Popen(['runuser', '-u', 'proctor', '--', *supervisor_args], cwd=runtime, env=env, stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
+                    processes.append(first)
+                    broker_code = 'from proctor import db; from proctor.broker import broker_loop; broker_loop(db.connect)'
+                    processes.append(subprocess.Popen(['/usr/bin/python3', '-c', broker_code], cwd=runtime, env=broker_env, stdout=broker_log, stderr=subprocess.STDOUT, start_new_session=True))
+                else:
+                    import hashlib
+                    ledger = state / 'db/proctor.db'
+                    st = ledger.stat()
+                    identity = [st.st_dev, st.st_ino]
+                    offsets = {}
+                    class PrivateServices:
+                        def start(self):
+                            if processes:
+                                raise RuntimeError('private processes already running')
+                            for role, stream, child_env in (('supervisor', log, env), ('broker', broker_log, broker_env)):
+                                stream.flush()
+                                offsets[role] = os.fstat(stream.fileno()).st_size
+                                argv = ['/usr/bin/python3', '-u', '-c', ACTIVATION_CHILD, role]
+                                if role == 'supervisor':
+                                    argv = ['runuser', '-u', 'proctor', '--', *argv]
+                                processes.append(subprocess.Popen(argv, cwd=runtime, env=child_env, stdout=stream,
+                                                                  stderr=subprocess.STDOUT, start_new_session=True))
+                            deadline = time.monotonic() + 60
+                            while time.monotonic() < deadline:
+                                if any(p.poll() is not None for p in processes):
+                                    raise RuntimeError('private process exited during startup')
+                                texts = {}
+                                for role in ('supervisor', 'broker'):
+                                    with (root / (role + '.log')).open(encoding='utf-8', errors='replace') as source_log:
+                                        source_log.seek(offsets[role])
+                                        texts[role] = source_log.read()
+                                if 'startup hold:' in texts['supervisor']:
+                                    raise RuntimeError('real Docker startup inventory held')
+                                if ('startup recovery complete' in texts['supervisor'] and
+                                        all('ACTIVATION_CHILD ' in texts[role] for role in texts)):
+                                    for role in texts:
+                                        lines = [line.split('ACTIVATION_CHILD ', 1)[1] for line in texts[role].splitlines()
+                                                 if line.startswith('ACTIVATION_CHILD ')]
+                                        observed = json.loads(lines[0])
+                                        module = runtime / 'proctor' / (role + '.py')
+                                        expected_child = {'module': str(module), 'sha256': hashlib.sha256(module.read_bytes()).hexdigest(),
+                                                          'ledger': identity}
+                                        if observed != expected_child:
+                                            raise RuntimeError('private child identity mismatch')
+                                    return
+                                time.sleep(.1)
+                            raise RuntimeError('private process startup timeout')
+                        def idle(self):
+                            if not self.healthy():
+                                raise RuntimeError('private processes not healthy')
+                            check = db.connect_readonly(ledger)
+                            try:
+                                if any(check.execute('SELECT 1 FROM ' + table + ' LIMIT 1').fetchone()
+                                       for table in ('jobs', 'requests', 'outbox')):
+                                    raise RuntimeError('private registry is not idle')
+                            finally:
+                                check.close()
+                        def healthy(self):
+                            current = ledger.stat()
+                            return (len(processes) == 2 and all(p.poll() is None for p in processes)
+                                    and identity == [current.st_dev, current.st_ino])
+                        def stop(self):
+                            for proc in processes:
+                                if proc.poll() is None:
+                                    os.killpg(proc.pid, signal.SIGTERM)
+                            for proc in list(processes):
+                                try:
+                                    proc.wait(timeout=15)
+                                except subprocess.TimeoutExpired:
+                                    os.killpg(proc.pid, signal.SIGKILL)
+                                    proc.wait(timeout=15)
+                                processes.remove(proc)
+                    services = PrivateServices()
+                    services.start()
+                    first = processes[0]
+                    result = activate_staged(runtime / 'proctor', candidate / 'proctor', etc, state,
+                                             prior_release, staged_release, root / 'backups', services)
+                    if result['status'] != 'updated' or not services.healthy():
+                        raise RuntimeError('private activation did not complete')
+                    children = list(processes)
+                    if activate_staged(runtime / 'proctor', candidate / 'proctor', etc, state,
+                                       prior_release, staged_release, root / 'backups', services)['status'] != 'current' or processes != children:
+                        raise RuntimeError('activation repeat was not a no-op')
+                    verify_runtime(runtime, staged_release, env)
+                    activation_done = True
+                    print(f'Activated private runtime {prior_release} -> {staged_release}', flush=True)
                 cli = [str(runtime / 'proctor' / 'cli.py')] if staged_release is not None else ['-m', 'proctor.cli']
                 submitted = cmd('runuser', '-u', 'proctor', '--', '/usr/bin/python3', *cli, '--json', 'submit', 'proctor-sample', 'Add a mock regression test', '--accept', 'The sample regression passes', '--harness', 'mock', '--mock', 'good', '--quiet', cwd=runtime, env=env, capture_output=True)
                 payload = json.loads(submitted.stdout)
@@ -440,7 +602,7 @@ claude_binary = "/bin/false"
         finally:
             cleanup_containers(jid)
             cleanup_accounts(created, cmd)
-            workspace.safe = True
+            workspace.safe = prior_package is None or activation_done
     # Exclusive create occurs only after all evidence gates and cleanup succeed.
     fd = os.open(receipt_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     with os.fdopen(fd, 'w') as out:
@@ -457,6 +619,8 @@ def main():
     parser.add_argument('--i-understand-this-host-is-disposable', action='store_true')
     parser.add_argument('--rehearse-start-crash', action='store_true', help='crash before first detached start and verify recovery')
     parser.add_argument('--staged-release', metavar='SHA256', help='start a private staged runtime pinned to this flat Python release digest')
+    parser.add_argument('--activate-from-package', type=Path, help='reviewed prior flat proctor package (absolute path)')
+    parser.add_argument('--activate-from-release', metavar='SHA256', help='approved prior package digest')
     args = parser.parse_args()
     if not args.i_understand_this_host_is_disposable:
         parser.error('explicit disposable host acknowledgement required')
@@ -466,10 +630,20 @@ def main():
         parser.error('run with sudo on a fresh disposable Linux host')
     if args.receipt.exists() or args.receipt.is_symlink():
         parser.error('receipt destination already exists')
+    if (args.activate_from_package is None) != (args.activate_from_release is None) or (args.activate_from_package is not None and args.staged_release is None):
+        parser.error('activation requires prior package, prior release, and staged release')
+    if args.activate_from_package is not None:
+        try:
+            validate_activation_inputs(args.activate_from_package, args.activate_from_release, args.staged_release)
+        except (ValueError, OSError) as exc:
+            parser.error(str(exc))
     if args.staged_release is None:
         run_host(args.receipt.absolute(), rehearse_start_crash=args.rehearse_start_crash)
-    else:
+    elif args.activate_from_package is None:
         run_host(args.receipt.absolute(), staged_release=args.staged_release)
+    else:
+        run_host(args.receipt.absolute(), staged_release=args.staged_release,
+                 prior_package=args.activate_from_package, prior_release=args.activate_from_release)
 
 
 if __name__ == '__main__':
