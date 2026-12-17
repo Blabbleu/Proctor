@@ -291,7 +291,8 @@ assert gate.conn.drift
             'test_fast_driver_rejects_barrier_container_drift',
             'test_fast_driver_success_sequence_and_verified_summary',
             'test_reopen_consumes_transfers_and_launches_two_baselines',
-            'test_integrated_one_shot_driver_scripted_transport',
+            'test_fast_integrated_one_shot_driver_scripted_transport',
+            'test_fast_integrated_one_shot_driver_joined_check_failure',
             'test_reopened_pair_reaches_existing_docker_barrier',
             'test_second_transfer_payload_drift_holds_before_either_launch',
             'test_changed_second_bundle_holds_before_either_launch',
@@ -925,9 +926,16 @@ with tempfile.TemporaryDirectory() as d:
 ''')
 
     @unittest.skipUnless(enough_real_disk(), 'requires 25 GiB real available disk under TMPDIR')
-    def test_integrated_one_shot_driver_scripted_transport(self):
+    def test_fast_integrated_one_shot_driver_scripted_transport(self):
+        self._integrated_one_shot(False)
+
+    @unittest.skipUnless(enough_real_disk(), 'requires 25 GiB real available disk under TMPDIR')
+    def test_fast_integrated_one_shot_driver_joined_check_failure(self):
+        self._integrated_one_shot(True)
+
+    def _integrated_one_shot(self, fail_joined):
         self.invoke('''
-import contextlib, json, os, subprocess, sys
+import contextlib, json, os, sqlite3, subprocess, sys
 from pathlib import Path
 from unittest import mock
 sys.path.insert(0,sys.argv[1])
@@ -936,7 +944,18 @@ from test_jobfill_service_boundary import preserved_failure_fixture
 import hosted_jobfill_pair as hosted
 import jobfill_pair_lab as lab
 from jobfill_lab_transport import LocalTransport
+fail_joined = FAIL_JOINED
 class Scripted(LocalTransport):
+    def runner(self, mounts, env, name, role=None):
+        runner, procenv, work = super().runner(mounts, env, name, role)
+        if fail_joined and name in self.created:
+            _, _, labels = self.options(self.created[name])
+            if labels['proctor.phase'] == 'validate-r0' and labels['proctor.job'] not in self.roles:
+                # Break the actual registered py_compile command only in the
+                # joined process, without altering its command or worktree.
+                procenv['PYTHONPYCACHEPREFIX'] = '/dev/null/invalid'
+        return runner, procenv, work
+
     def __call__(self,*args,**kwargs):
         if args[0]=='ps':
             assert not self.created
@@ -963,7 +982,8 @@ with preserved_failure_fixture() as directory:
             conn=hosted._connect(root)
             roles={jid:db.meta(db.job(conn,jid))['role'] for jid in context['jobs']}; conn.close()
             adapter=Scripted(root,roles,lab.OUTPUTS)
-            captured.update(context=context,adapter=adapter,roles=roles)
+            captured.update(context=context,adapter=adapter,roles=roles,
+                            source_refs=lab.command('git','-C',str(root/'source'),'show-ref'))
             stack.callback(adapter.close)
             stack.enter_context(mock.patch.object(supervisor,'docker',side_effect=adapter))
             return context
@@ -971,35 +991,83 @@ with preserved_failure_fixture() as directory:
             result=real_verify(*args); verified.append(result); return result
         stack.enter_context(mock.patch.object(hosted,'prepare',side_effect=prepare))
         stack.enter_context(mock.patch.object(hosted,'_verify_joined_reopened',side_effect=verify))
-        result=hosted.run_docker_once(root,disposable_ack='I own this disposable Docker daemon',wait_seconds=30)
+        result=None
+        try:
+            result=hosted.run_docker_once(root,disposable_ack='I own this disposable Docker daemon',wait_seconds=30)
+        except Exception as exc:
+            from proctor.supervisor import Blocked
+            if not fail_joined or not isinstance(exc, Blocked):
+                raise
+            assert 'lab check evidence invalid or incomplete' in str(exc), str(exc)
+            assert isinstance(exc.__cause__, ValueError) and 'check failed' in str(exc.__cause__), repr(exc.__cause__)
+        else:
+            assert not fail_joined, 'failed joined check returned a summary: '+repr(result)
         ctx=captured['context']; adapter=captured['adapter']; roles=captured['roles']
-        assert verified==[True] and result['verified'] is True
-        assert result['jobs']==ctx['jobs'] and result['landing_allowed'] is False
         assert len(adapter.starts)==7 and len(set(adapter.starts))==7
         uid=424241 if os.geteuid()!=424241 else 424242
         assert all(spec[spec.index('--user')+1] == str(uid)+':'+str(os.getegid()) for spec in adapter.created.values())
-        assert result['baseline_containers']==adapter.starts[:2]
-        assert result['worker_containers']==adapter.starts[2:4]
-        assert result['sibling_check_containers']==adapter.starts[4:6]
-        assert result['joined_container']==adapter.starts[6]
         conn=hosted._connect(root)
         try:
-            for jid,commit in zip(ctx['jobs'],result['sibling_commits']):
-                checks=[tuple(r) for r in conn.execute("SELECT name,commit_sha,exit_code,status,required FROM checks WHERE job_id=? AND stage='validate-r0'",(jid,))]
-                assert checks==[('registered',commit,0,'pass',1)]
-                changed=lab.command('git','--git-dir',str(root/'private'/jid/'mirror.git'),'diff','--name-only',ctx['base'],commit).decode().splitlines()
-                assert changed==[roles[jid]+'.py']
-            checks=[tuple(r) for r in conn.execute("SELECT name,commit_sha,exit_code,status,required FROM checks WHERE job_id=? AND stage='validate-r0'",(result['joined_job'],))]
-            assert checks==[('registered',result['joined_commit'],0,'pass',1)]
+            if fail_joined:
+                assert result is None and verified==[]
+                side=sqlite3.connect(root/'side.sqlite')
+                try:
+                    launches=side.execute('SELECT job,binding FROM lab_joined_launches').fetchall()
+                    assert len(launches)==1
+                    jid, raw=launches[0]; pin=json.loads(raw); commit=pin['candidate']
+                    assert jid not in ctx['jobs'] and pin['job']==jid and pin['stage']=='validate-r0'
+                    assert side.execute('SELECT count(*) FROM lab_joined_results WHERE job=?',(jid,)).fetchone()[0]==0
+                    assert side.execute('SELECT count(*) FROM lab_join_results').fetchone()[0]==2
+                finally: side.close()
+                joined=conn.execute('SELECT candidate_commit,state,step FROM jobs WHERE id=?',(jid,)).fetchone()
+                assert tuple(joined)==(commit,'validating','validate'), tuple(joined)
+                attempts=[tuple(r) for r in conn.execute('SELECT id,kind,status,exit_code FROM attempts WHERE job_id=?',(jid,))]
+                assert attempts==[(pin['attempt'],'validate-r0','ok',0)], attempts
+                assert not conn.execute('SELECT 1 FROM checks WHERE job_id=?',(jid,)).fetchall()
+                assert not conn.execute('SELECT 1 FROM requests WHERE job_id=?',(jid,)).fetchall()
+                assert adapter.children[adapter.starts[-1]].returncode==0
+                inv=adapter.invocations[-1]
+                assert inv[:3]==('validate-r0',jid,commit), inv
+                report=json.loads((root/'state/jobs'/jid/'out/validate-r0/checks.json').read_text())
+                registered=ctx['project']['checks'][0]
+                assert report['commit']==commit and report['prepare_ok'] is True
+                assert report['lab_launch']=={k:pin[k] for k in ('job','attempt','stage','candidate','launch_id')}
+                assert len(report['checks'])==1
+                check=report['checks'][0]
+                assert (check['name'],check['command'],check['required'],check['exit'],check['status']) == (registered['name'],registered['command'],True,1,'fail'), check
+                log=(root/'state/jobs'/jid/'out/validate-r0/logs/registered.log').read_text()
+                assert '/dev/null/invalid' in log and 'Not a directory' in log, log
+                sibling_commits=[]
+                for sibling in ctx['jobs']:
+                    sha=conn.execute('SELECT candidate_commit FROM jobs WHERE id=?',(sibling,)).fetchone()[0]
+                    sibling_commits.append(sha)
+                    checks=[tuple(r) for r in conn.execute("SELECT name,commit_sha,exit_code,status,required FROM checks WHERE job_id=? AND stage='validate-r0'",(sibling,))]
+                    assert checks==[('registered',sha,0,'pass',1)], checks
+                assert lab.command('git','--git-dir',str(root/'join.git'),'show','-s','--format=%P',commit).decode().split()==sibling_commits
+            else:
+                assert verified==[True] and result['verified'] is True
+                assert result['jobs']==ctx['jobs'] and result['landing_allowed'] is False
+                assert result['baseline_containers']==adapter.starts[:2]
+                assert result['worker_containers']==adapter.starts[2:4]
+                assert result['sibling_check_containers']==adapter.starts[4:6]
+                assert result['joined_container']==adapter.starts[6]
+                for jid,commit in zip(ctx['jobs'],result['sibling_commits']):
+                    checks=[tuple(r) for r in conn.execute("SELECT name,commit_sha,exit_code,status,required FROM checks WHERE job_id=? AND stage='validate-r0'",(jid,))]
+                    assert checks==[('registered',commit,0,'pass',1)]
+                    changed=lab.command('git','--git-dir',str(root/'private'/jid/'mirror.git'),'diff','--name-only',ctx['base'],commit).decode().splitlines()
+                    assert changed==[roles[jid]+'.py']
+                checks=[tuple(r) for r in conn.execute("SELECT name,commit_sha,exit_code,status,required FROM checks WHERE job_id=? AND stage='validate-r0'",(result['joined_job'],))]
+                assert checks==[('registered',result['joined_commit'],0,'pass',1)]
+                gitdir=str(root/'join.git')
+                assert lab.command('git','--git-dir',gitdir,'show','-s','--format=%P',result['joined_commit']).decode().split()==result['sibling_commits']
+                for name in ('title','company'):
+                    assert lab.command('git','--git-dir',gitdir,'show',result['joined_commit']+':'+name+'.py').decode()==lab.OUTPUTS[name]
+                assert str(root) not in json.dumps(result)
         finally: conn.close()
-        gitdir=str(root/'join.git')
-        assert lab.command('git','--git-dir',gitdir,'show','-s','--format=%P',result['joined_commit']).decode().split()==result['sibling_commits']
-        for name in ('title','company'):
-            assert lab.command('git','--git-dir',gitdir,'show',result['joined_commit']+':'+name+'.py').decode()==lab.OUTPUTS[name]
         assert lab.command('git','-C',str(root/'source'),'rev-parse','refs/heads/main').decode().strip()==ctx['base']
+        assert lab.command('git','-C',str(root/'source'),'show-ref')==captured['source_refs']
         assert not lab.command('git','-C',str(root/'source'),'status','--porcelain')
-        assert str(root) not in json.dumps(result)
-''',timeout=180)
+'''.replace('FAIL_JOINED', repr(fail_joined)),timeout=180)
 
     @unittest.skipUnless(enough_real_disk(), 'requires 25 GiB real available disk')
     def test_reopened_pair_reaches_existing_docker_barrier(self):
