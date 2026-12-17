@@ -57,11 +57,6 @@ def fixture_root_rm(path):
         raise RuntimeError('unsafe fixture cleanup path')
     shutil.rmtree(path)
 s.root_rm = fixture_root_rm
-settings = s.settings
-settings.setdefault('runner', {})['uid'] = os.getuid()
-settings['runner']['min_free_disk_gb'] = 0.001
-settings['harness'] = {'claude_binary': '/nonexistent/claude'}
-
 (root / 'state/xfer').mkdir(exist_ok=True)
 (root / 'state/repos').mkdir(exist_ok=True)
 
@@ -76,8 +71,7 @@ def owner_git(owner, cwd, *args, **kwargs):
     return subprocess.run(['git', '-C', cwd, *args], text=True, timeout=20, **kwargs)
 
 try:
-    with mock.patch('proctor.supervisor.load_settings', return_value=settings), \
-         mock.patch('grp.getgrnam', side_effect=KeyError('proctor')), \
+    with mock.patch('grp.getgrnam', side_effect=KeyError('proctor')), \
          mock.patch('proctor.supervisor.proctor_gid', return_value=12345), \
          mock.patch('proctor.supervisor.docker', side_effect=adapter), \
          mock.patch('proctor.supervisor.docker_daemon_id', return_value='offline-daemon'), \

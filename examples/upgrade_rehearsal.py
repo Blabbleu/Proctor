@@ -15,6 +15,7 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
+import tomllib
 from contextlib import ExitStack
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -30,19 +31,52 @@ HISTORICAL_RELEASES = (
 )
 
 
-def verify_attempt_releases(conn, job, expected):
+def verify_attempt_releases(conn, job, expected, expected_policy=None):
     attempts = [row[0] for row in conn.execute(
         'SELECT id FROM attempts WHERE job_id=? ORDER BY id', (job,))]
-    events = []
+    label = 'attempt release and policy' if expected_policy is not None else 'attempt release'
     try:
-        for (data,) in conn.execute("SELECT data FROM events WHERE job_id=? AND kind='runtime'", (job,)):
-            item = json.loads(data)
-            events.append((item['attempt'], item['release_sha256']))
+        events = [json.loads(data) for (data,) in conn.execute(
+            "SELECT data FROM events WHERE job_id=? AND kind='runtime'", (job,))]
+        identities = [item['attempt'] for item in events]
+        if (not attempts or len(set(attempts)) != len(attempts)
+                or len(events) != len(attempts) or len(set(identities)) != len(identities)
+                or set(identities) != set(attempts)
+                or any(item['release_sha256'] != expected or
+                       (expected_policy is not None and item['policy_sha256'] != expected_policy)
+                       for item in events)):
+            raise ValueError
     except (ValueError, TypeError, KeyError):
-        raise RuntimeError('attempt release evidence malformed') from None
-    if not attempts or len(events) != len(attempts) or sorted(events) != sorted((a, expected) for a in attempts):
-        raise RuntimeError('attempt release evidence mismatch')
+        raise RuntimeError(label + ' evidence mismatch') from None
     return attempts
+
+
+def verify_final_attempts(conn, jobs, expected_policy):
+    return {job: verify_attempt_releases(conn, job, release, expected_policy)
+            for job, release in jobs}
+
+
+def prepare_fixture_settings(path, uid):
+    """Put fixture-only execution settings on disk before policy is pinned."""
+    path = Path(path)
+    text = path.read_text()
+    settings = tomllib.loads(text)
+    if 'runner' in settings or 'harness' in settings or type(uid) is not int or uid <= 0:
+        raise RuntimeError('unexpected fixture settings')
+    path.write_text(text + '\n[runner]\nuid = %d\nmin_free_disk_gb = 0.001\n'
+                    '[harness]\nclaude_binary = "/nonexistent/claude"\n' % uid)
+
+
+def installed_policy(project_update, current, etc, state):
+    """Read the active package's effective policy, never runtime events."""
+    try:
+        projects, settings = project_update.effective(Path(current), Path(etc), Path(state))
+        inventory = sorted(p.name for p in (Path(etc) / 'projects').iterdir() if p.is_dir())
+        if inventory != ['example'] or sorted(projects) != inventory or projects['example']['id'] != 'example':
+            raise ValueError('registration mismatch')
+        return project_update.fingerprint([projects['example'], settings])
+    except Exception as exc:
+        raise RuntimeError('installed policy could not be verified') from exc
 
 
 def load_historical_pair(repo, old_dir, new_dir):
@@ -136,6 +170,7 @@ def main():
         with (current / 'commands.py').open('ab') as f:
             f.write(b'\n# synthetic earlier release for offline rehearsal\n')
     shutil.copytree(ROOT / 'config', etc)
+    prepare_fixture_settings(etc / 'settings.toml', os.getuid())
     project = etc / 'projects/example/project.toml'
     text = project.read_text().replace('/srv/projects/example', str(root / 'source'))
     text = text.replace('[orchestrator]\nenabled = false', '[orchestrator]\nenabled = true')
@@ -172,6 +207,10 @@ def main():
             raise RuntimeError('historical package release identity mismatch')
         if old == new:
             raise RuntimeError('release identities must differ')
+        expected_policy = installed_policy(project_update, current, etc, state) if checked else None
+        def check_policy():
+            if checked and installed_policy(project_update, current, etc, state) != expected_policy:
+                raise RuntimeError('installed policy continuity changed')
         if real_probe:
             from upgrade_probe import run
             report = run(root, env, current, candidate, etc, state, conn, old, new, project_update,
@@ -231,6 +270,7 @@ def main():
             raise RuntimeError('repeat activation was not a no-op')
         if json.loads(cli('--json', 'version'))['release_sha256'] != new:
             raise RuntimeError('CLI did not report target release')
+        check_policy()
         if checked:
             handoffs.append(handoff())
         first = submit('offline first')
@@ -252,7 +292,8 @@ def main():
         first_checks = json.loads(command('/usr/bin/python3', '-IB',
                                             str(ROOT / 'examples/upgrade_checked_baseline.py'),
                                             str(root), str(root / 'live'), first, str(ROOT / 'examples')))
-        first_attempts = verify_attempt_releases(conn, first, new) if historical else []
+        check_policy()
+        first_attempts = verify_attempt_releases(conn, first, new, expected_policy) if checked else []
         cli('--json', 'orch', 'reject', first, '--reason', 'offline fixture review')
         planner = state / 'orch/example/state.json'
         planner_before = planner.read_bytes()
@@ -330,6 +371,7 @@ def main():
             raise RuntimeError('reverse or planner retention failed')
         if json.loads(cli('--json', 'version'))['release_sha256'] != old:
             raise RuntimeError('CLI did not report reversed release')
+        check_policy()
         history_after = job_history(first)
         (root / 'first-history-after-reverse.json').write_text(json.dumps(history_after, indent=2))
         history_retained = history_before == history_after
@@ -341,7 +383,8 @@ def main():
         second_checks = json.loads(command('/usr/bin/python3', '-IB',
                                              str(ROOT / 'examples/upgrade_checked_baseline.py'),
                                              str(root), str(root / 'live'), second, str(ROOT / 'examples')))
-        second_attempts = verify_attempt_releases(conn, second, old) if historical else []
+        check_policy()
+        second_attempts = verify_attempt_releases(conn, second, old, expected_policy) if checked else []
         row = conn.execute('SELECT state FROM jobs WHERE id=?', (second,)).fetchone()
         same = identity == (ledger.stat().st_dev, ledger.stat().st_ino)
         if not same or not row or row[0] != 'ready_for_review' or first == second:
@@ -371,14 +414,21 @@ def main():
             report['package_provenance'] = [
                 {'commit': commit, 'proctor_tree': tree, 'release_sha256': digest}
                 for (commit, tree), digest in zip(HISTORICAL_PAIR, HISTORICAL_RELEASES)]
-            report['attempt_releases'] = {first: {'release_sha256': new, 'attempts': first_attempts},
-                                          second: {'release_sha256': old, 'attempts': second_attempts}}
         if checked:
             probe_stack.close()
             report.update(handoffs=handoffs, ledger=ledger_identity, generations=generations,
                           pre_reverse_recovery_healthy=recovered, service_hooks='private processes',
                           outbox_hold=outbox_hold, probe_cleanup_complete=True,
                           old_commands_sha256=old_commands, new_commands_sha256=new_commands)
+        if checked:
+            check_policy()
+            final_attempts = verify_final_attempts(conn, [(first, new), (second, old)], expected_policy)
+            if final_attempts != {first: first_attempts, second: second_attempts}:
+                raise RuntimeError('attempt inventory changed after verification')
+            report['policy_sha256'] = expected_policy
+            report['attempt_releases'] = {
+                first: {'release_sha256': new, 'policy_sha256': expected_policy, 'attempts': final_attempts[first]},
+                second: {'release_sha256': old, 'policy_sha256': expected_policy, 'attempts': final_attempts[second]}}
         (root / 'summary.json').write_text(json.dumps(report, indent=2, sort_keys=True) + '\n')
         print(json.dumps(report, sort_keys=True))
     finally:

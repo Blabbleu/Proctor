@@ -128,10 +128,32 @@ runpy.run_path(script, run_name="__main__")
             self.assertNotEqual(checks['base_commit'], checks['candidate_commit'])
         root = Path(report['artifact_root'])
         self.assertEqual(json.loads((root / 'summary.json').read_text()), report)
+        self.assertNotIn('package_provenance', report)
+        self.assertIn('policy_sha256', report)
+        self.assertIn('attempt_releases', report)
+        from proctor import project_update
+        projects, settings = project_update.effective(root / 'live/proctor', root / 'etc', root / 'state')
+        self.assertEqual(set(projects), {'example'})
+        policy = project_update.fingerprint([projects['example'], settings])
+        self.assertEqual(report['policy_sha256'], policy)
         with closing(sqlite3.connect((root / 'state/db/proctor.db').as_uri() + '?mode=ro', uri=True)) as conn:
             self.assertEqual(conn.execute('select count(*) from jobs').fetchone()[0], 2)
             self.assertEqual(conn.execute("select count(*) from events where kind='error'").fetchone()[0], 0)
             self.assertEqual(conn.execute('pragma integrity_check').fetchone()[0], 'ok')
+            for job, release in ((report['first_job'], report['new_release']),
+                                 (report['post_reverse_job'], report['old_release'])):
+                attempts = [row[0] for row in conn.execute(
+                    'SELECT id FROM attempts WHERE job_id=? ORDER BY id', (job,))]
+                events = [json.loads(row[0]) for row in conn.execute(
+                    "SELECT data FROM events WHERE job_id=? AND kind='runtime'", (job,))]
+                self.assertTrue(attempts)
+                self.assertEqual(len(events), len(attempts))
+                self.assertEqual(sorted(event['attempt'] for event in events), attempts)
+                for event in events:
+                    self.assertEqual(event['policy_sha256'], policy)
+                    self.assertEqual(event['release_sha256'], release)
+                self.assertEqual(report['attempt_releases'][job],
+                                 {'release_sha256': release, 'policy_sha256': policy, 'attempts': attempts})
 
     def test_real_healthy_process_upgrade_repeat_and_reversal(self):
         tmp = self.enterContext(tempfile.TemporaryDirectory())
