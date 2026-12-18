@@ -2,6 +2,15 @@
 
 A project belongs to an **instance**, not to a Proctor release. Register it once. The repository, project IDs, effective checks, routing, budgets, orchestrator files, approval decisions, job history, artifacts and Git refs live outside the Python package. The existing CLI, service paths and ledger stay put. No worktree or project needs an updater of its own.
 
+## Compatibility at a glance
+
+| Situation | Path |
+| --- | --- |
+| Initial installation of the guarded CLI on an older runtime | Coordinated **offline** setup, separately reviewed; the online updater cannot bootstrap itself. |
+| Compatible, guarded releases in the same installation layout | Supported Python-only update after the policy, ledger, idle, storage and service checks pass. |
+| Different layout, ledger format, policy defaults or incompatible capabilities | Separate reviewed migration; no updater flag converts these. |
+| Busy work, insufficient storage or unresolved compatibility evidence | Temporary hold or refusal; preserve state and resolve the cause before a new decision. |
+
 ## What changes when
 
 1. A trusted operator selects a tested, compatible release for the instance. There is **no automatic pull from a branch** and no new permission for a planner or worker.
@@ -75,4 +84,10 @@ Old project files need no changes. A top-level integer `schema_version = 1` is e
 
 Before a stop, ordinary failures restore admissions. After the stop, treat a `hold` receipt or any interruption as a maintenance incident. Check `/var/backups/update-*/receipt.json`, process generations, package digests, temporary CLI, `proctor_updating_*` triggers and runner identities before touching anything. The CLI and DB fences are separate; a kill or power loss can leave only one installed. Do not remove them just to get a green status. Under exclusive control, preserve the current ledger, reconcile all outstanding work and complete the verified release or recover the last compatible binaries before reopening. Do not automatically roll back on a failed health check.
 
-For a healthy release, the receipt's `previous` directory is a candidate for a new **reverse** plan, not permission to downgrade. Rehearse the old binaries against all post-update writes, check the old reader can still handle them, then use the same plan/apply procedure with reversed digests. **Never copy a pre-update database over newer history.** The restricted backup contains the ledger, registry and planner files; it is not a backup of repositories, external approval stores or the whole host. Retain those separately.
+The restricted backup directory normally contains `/var/backups/update-*/receipt.json`, `/var/backups/update-*/ledger.sqlite` and `/var/backups/update-*/policies.tar`. The receipt's `previous` points to the separate release location beside the installed package, **not** inside the backup directory. Early failures can leave a directory, staged files, an incomplete snapshot or archive, or no receipt; the presence of any one artifact does not prove backup or switch completion.
+
+If stopping began but did not finish, do not assume either service is stopped, either fence is installed, or the exchange occurred. Preserve the evidence and establish actual service, package, CLI and ledger-fence state under exclusive control. Decide whether to complete the verified release or recover compatible binaries only after reconciling outstanding work and obtaining the appropriate review; keep admissions closed until the chosen path is verified. A receipt alone is not authority to restore or reopen.
+
+Verify retained artifacts using a trusted offline copy: check the receipt and release digests, SQLite integrity and foreign keys, and archive contents against trusted source evidence. Verify ownership, group, mode, setgid, group-write permissions, ACLs and extended attributes on the copy and its extracted files; default tar extraction or umask can drop setgid or group write. A byte match alone does not prove usable permissions. Keep the originals unchanged; this verification is not a restoration procedure.
+
+For a healthy release, the receipt's `previous` directory is a candidate for a new **reverse** plan, not permission to downgrade. Rehearse the old binaries against all post-update writes, check the old reader can still handle them, then use the same plan/apply procedure with reversed digests. **Never restore a pre-update database over the current ledger or newer history.** The restricted backup contains the ledger, registry and planner files; it is not a backup of repositories, external approval stores or the whole host. Retain those separately.
