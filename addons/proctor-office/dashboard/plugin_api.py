@@ -500,11 +500,53 @@ def storage_reserved(path, inst, layout, settings_text):
     except (OSError,sqlite3.Error,ValueError,TypeError,KeyError,UnicodeError,OverflowError,RecursionError):
         return None
 
+def storage_native_authenticated(request):
+    """Return the bound native identity, or False when it cannot be verified."""
+    try:
+        grant=getattr(request.state,'native_http_principal',None)
+        if type(grant) is not dict or not all(
+            isinstance(grant.get(k),str) and grant[k].strip()
+            for k in ('subject','profile_id','instance_id')
+        ): return False
+        if (grant.get('purpose')!='native-http' or grant.get('scope')!='profile' or
+            type(grant.get('capabilities')) is not frozenset or
+            grant['capabilities']!=frozenset({'http:owner'})):
+            return False
+        # The gateway binds get_hermes_home() to the redeemed profile for the
+        # request. Use its registry's key semantics, not a Proctor instance key.
+        from hermes_constants import get_hermes_home, hermes_home_key
+        profile=grant['profile_id']
+        home=get_hermes_home()
+        if (not Path(profile).is_absolute() or not isinstance(home,(str,Path)) or
+            not str(home).strip() or not Path(home).is_absolute()):
+            return False
+        key=hermes_home_key(profile)
+        if not isinstance(key,str) or not key.strip() or key!=hermes_home_key(home):
+            return False
+        runner=getattr(request.app.state,'gateway_runner',None)
+        descriptor=getattr(runner,'session_runtime_descriptor',None)
+        if type(descriptor) is not dict or descriptor.get('state')!='ready' or descriptor.get('instance_id')!=grant['instance_id']:
+            return False
+        served=descriptor.get('served_profiles')
+        if type(served) is not list or not all(
+            type(entry) is dict and set(entry)=={'profile_id','home'} and
+            isinstance(entry['profile_id'],str) and entry['profile_id'].strip() and
+            Path(entry['profile_id']).is_absolute() and
+            entry['home']==entry['profile_id'] for entry in served
+        ): return False
+        if served.count({'profile_id':profile,'home':profile})!=1: return False
+        return (grant['subject'],profile,grant['instance_id'])
+    except Exception:
+        # Missing Hermes, a malformed runtime or a changing descriptor cannot
+        # establish authentication. No credentials are handled here.
+        return False
+
 @router.get('/storage')
 def storage(request: Request, response: Response, instance: str):
     session=getattr(request.state,'session',None)
-    if not all(isinstance(v,str) and v.strip() for v in
-               (getattr(session,'user_id',None),getattr(session,'provider',None))):
+    native=session is None and storage_native_authenticated(request)
+    if not native and not all(isinstance(v,str) and v.strip() for v in
+                              (getattr(session,'user_id',None),getattr(session,'provider',None))):
         raise HTTPException(401,'Authentication required.',headers={'Cache-Control':'no-store'})
     response.headers['Cache-Control']='no-store'
     try:
@@ -532,6 +574,8 @@ def storage(request: Request, response: Response, instance: str):
                 raise HTTPException(409,'Supervisor or settings changed. Refresh before continuing.')
             if confirmed!=(threshold,runtime,config_ctime,settings_text):
                 raise HTTPException(409,'Supervisor or settings changed. Refresh before continuing.')
+        if native and storage_native_authenticated(request)!=native:
+            raise HTTPException(401,'Authentication required.')
         status='unknown' if available is None or threshold is None else 'low' if available/2**30 < threshold/2**30 else 'ok'
         reason={'unknown':'Storage capacity or the running supervisor threshold could not be verified.',
                 'low':'Available capacity is below the supervisor threshold.',

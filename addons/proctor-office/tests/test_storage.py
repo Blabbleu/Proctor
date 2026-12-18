@@ -65,6 +65,263 @@ class Storage(unittest.TestCase):
                 self.assertIn(r.status_code, (401, 403)); discover.assert_not_called()
                 self.assertEqual(r.headers.get('cache-control'), 'no-store')
 
+    def test_native_storage_capacity(self):
+        profile = '/synthetic/hermes/profile'
+        principal = dict(subject='desktop', profile_id=profile, instance_id='gateway-1',
+                         purpose='native-http', scope='profile', capabilities=frozenset({'http:owner'}))
+        descriptor = dict(state='ready', instance_id='gateway-1',
+                          served_profiles=[dict(profile_id=profile, home=profile)])
+        app = FastAPI(); app.include_router(self.m.router)
+        app.state.gateway_runner = SimpleNamespace(session_runtime_descriptor=descriptor)
+        @app.middleware('http')
+        async def native(request, call_next):
+            request.state.native_http_principal = principal
+            return await call_next(request)
+        constants = SimpleNamespace(get_hermes_home=lambda: Path(profile),
+                                    hermes_home_key=lambda p: str(Path(p).resolve()))
+        with patch.dict(sys.modules, {'hermes_constants': constants}), TestClient(app) as client, \
+             patch.object(self.m, 'discover', return_value=(self.path, self.inst)), \
+             patch.object(self.m, 'installation', return_value=self.layout), \
+             patch.object(self.m, 'storage_runtime', return_value=True), \
+             patch.object(self.m, 'trusted_workflow_stat', return_value=True), \
+             patch.object(self.m.os, 'statvfs', return_value=SimpleNamespace(f_bavail=3*2**30, f_bfree=4*2**30, f_blocks=5*2**30, f_frsize=1)):
+            r = client.get('/storage?instance=fixture')
+        self.assertEqual(r.status_code, 200, r.text)
+        self.assertEqual(r.headers.get('cache-control'), 'no-store')
+        body = r.json()
+        self.assertEqual(set(body), {'instance', 'observed_at', 'status', 'reason', 'available_bytes',
+                                     'threshold_bytes', 'reserved_bytes', 'preview_eligible_bytes', 'last_recovered_bytes'})
+        self.assertEqual(body['instance'], 'fixture')
+        self.assertEqual(body['status'], 'ok')
+        self.assertIsInstance(body['observed_at'], (int, float))
+        self.assertIsInstance(body['reason'], str)
+        self.assertEqual(body['available_bytes'], 3*2**30)
+        self.assertEqual(body['threshold_bytes'], 2*2**30)
+        for key in ('reserved_bytes', 'preview_eligible_bytes', 'last_recovered_bytes'):
+            self.assertIsNone(body[key])
+        self.assertNotIn(str(self.root), r.text)
+
+    @contextmanager
+    def native_fixture(self):
+        profile = '/synthetic/hermes/profile'
+        principal = dict(subject='desktop', profile_id=profile, instance_id='gateway-1',
+                         purpose='native-http', scope='profile', capabilities=frozenset({'http:owner'}))
+        descriptor = dict(state='ready', instance_id='gateway-1',
+                          served_profiles=[dict(profile_id=profile, home=profile)])
+        state = SimpleNamespace(principal=principal, session=None, hosted=False, home=profile)
+        app = FastAPI(); app.include_router(self.m.router)
+        app.state.gateway_runner = SimpleNamespace(session_runtime_descriptor=descriptor)
+        @app.middleware('http')
+        async def native(request, call_next):
+            request.state.native_http_principal = state.principal
+            request.state.hosted_http_authenticated = state.hosted
+            if state.session is not None: request.state.session = state.session
+            return await call_next(request)
+        @app.get('/owner-test')
+        def owner_test(request: self.m.Request):
+            return {'owner': self.m.owner_access(request, self.etc, self.inst)}
+        constants = SimpleNamespace(get_hermes_home=lambda: Path(state.home),
+                                    hermes_home_key=lambda p: str(Path(p).resolve()))
+        with patch.dict(sys.modules, {'hermes_constants': constants}), TestClient(app) as client:
+            yield state, app, constants, client
+
+    def test_native_rejects_bad_grants_before_discovery(self):
+        with self.native_fixture() as (state, app, constants, client):
+            good = state.principal
+            bad = [None, True, 'owner', {}, [], SimpleNamespace(**good)]
+            for key in ('subject', 'profile_id', 'instance_id'):
+                bad.extend([dict(good, **{key: value}) for value in (None, '', '  ', 123)])
+                missing = dict(good); del missing[key]; bad.append(missing)
+            bad += [dict(good, purpose='interactive'), dict(good, purpose='native-profile-registry'),
+                    dict(good, scope='host'), dict(good, scope=None),
+                    dict(good, capabilities={'http:owner'}),
+                    dict(good, capabilities=frozenset()),
+                    dict(good, capabilities=frozenset({'http:owner', 'extra'})),
+                    dict(good, profile_id='relative/profile')]
+            for principal in bad:
+                with self.subTest(principal=principal), patch.object(self.m, 'discover') as discover:
+                    state.principal = principal
+                    state.hosted = True
+                    r = client.get('/storage?instance=fixture', headers={
+                        'Authorization':'Bearer spoof', 'X-Hermes-Gateway-Ticket':'spoof',
+                        'X-User-Id':'fixture', 'X-Auth-Provider':'basic'})
+                    self.assertEqual(r.status_code, 401, r.text)
+                    self.assertEqual(r.headers.get('cache-control'), 'no-store')
+                    discover.assert_not_called()
+
+    def test_native_rejects_unavailable_malformed_or_different_gateway_before_discovery(self):
+        with self.native_fixture() as (state, app, constants, client):
+            runner = app.state.gateway_runner
+            good = runner.session_runtime_descriptor
+            profile = state.principal['profile_id']
+            bad = [None, [], {}, dict(good, state='draining'),
+                   dict(good, instance_id='old-gateway'), dict(good, served_profiles=None),
+                   dict(good, served_profiles=[]), dict(good, served_profiles=[{}]),
+                   dict(good, served_profiles=[dict(profile_id=profile, home='/other')]),
+                   dict(good, served_profiles=[dict(profile_id='/other', home='/other')]),
+                   dict(good, served_profiles=good['served_profiles']+[dict(profile_id='relative', home='relative')]),
+                   dict(good, served_profiles=good['served_profiles']*2)]
+            for descriptor in bad:
+                with self.subTest(descriptor=descriptor), patch.object(self.m, 'discover', side_effect=self.m.HTTPException(409, 'unexpected discovery')) as discover:
+                    runner.session_runtime_descriptor = descriptor
+                    r = client.get('/storage?instance=fixture')
+                    self.assertEqual(r.status_code, 401, r.text)
+                    self.assertEqual(r.headers.get('cache-control'), 'no-store')
+                    discover.assert_not_called()
+            runner.session_runtime_descriptor = good
+            state.home = '/synthetic/hermes/different'
+            with patch.object(self.m, 'discover') as discover:
+                self.assertEqual(client.get('/storage?instance=fixture').status_code, 401)
+                discover.assert_not_called()
+            state.home = profile
+            with patch.object(constants, 'hermes_home_key', return_value=None), \
+                 patch.object(self.m, 'discover', side_effect=self.m.HTTPException(409, 'unexpected discovery')) as discover:
+                r = client.get('/storage?instance=fixture')
+                self.assertEqual(r.status_code, 401)
+                discover.assert_not_called()
+            with patch.object(constants, 'get_hermes_home', side_effect=RuntimeError('unavailable')), \
+                 patch.object(self.m, 'discover') as discover:
+                self.assertEqual(client.get('/storage?instance=fixture').status_code, 401)
+                discover.assert_not_called()
+            with patch.dict(sys.modules, {'hermes_constants': None}), \
+                 patch.object(self.m, 'discover') as discover:
+                r = client.get('/storage?instance=fixture')
+                self.assertEqual(r.status_code, 401)
+                self.assertEqual(r.headers.get('cache-control'), 'no-store')
+                discover.assert_not_called()
+            app.state.gateway_runner = None
+            with patch.object(self.m, 'discover') as discover:
+                self.assertEqual(client.get('/storage?instance=fixture').status_code, 401)
+                discover.assert_not_called()
+
+    def test_native_only_without_session_and_never_owner_access(self):
+        with self.native_fixture() as (state, app, constants, client):
+            self.assertEqual(client.get('/owner-test').json(), {'owner': False})
+            for session in (False, '', {}, SimpleNamespace(user_id='', provider='basic'),
+                            SimpleNamespace(user_id='fixture', provider=None)):
+                state.session = session
+                with self.subTest(session=session), patch.object(self.m, 'discover') as discover:
+                    r = client.get('/storage?instance=fixture')
+                    self.assertEqual(r.status_code, 401)
+                    self.assertEqual(r.headers.get('cache-control'), 'no-store')
+                    discover.assert_not_called()
+            # A valid dashboard session continues to work without a native grant
+            # or even a gateway descriptor.
+            state.session = SimpleNamespace(user_id='fixture-user', provider='basic')
+            state.principal = None
+            app.state.gateway_runner = None
+            with patch.object(self.m, 'discover', return_value=(self.path, self.inst)), \
+                 patch.object(self.m, 'installation', return_value=self.layout), \
+                 patch.object(self.m, 'storage_runtime', return_value=True), \
+                 patch.object(self.m, 'trusted_workflow_stat', return_value=True), \
+                 patch.object(self.m.os, 'statvfs', return_value=SimpleNamespace(f_bavail=3*2**30, f_bfree=4*2**30, f_blocks=5*2**30, f_frsize=1)):
+                self.assertEqual(client.get('/storage?instance=fixture').status_code, 200)
+
+    def test_native_storage_rejects_inactive_and_stale_proctor_instance(self):
+        with self.native_fixture() as (state, app, constants, client):
+            stale = dict(self.inst, key='other')
+            scenarios = [[(self.path, stale)], [(self.path, self.inst), (self.path, stale)],
+                         [(self.path, dict(self.inst, status='stored'))],
+                         [(self.path, self.inst), (self.path, dict(self.inst, status='stored'))]]
+            for values in scenarios:
+                with self.subTest(values=values), \
+                     patch.object(self.m, 'discover', side_effect=values), \
+                     patch.object(self.m, 'installation', return_value=self.layout), \
+                     patch.object(self.m, 'storage_runtime', return_value=True), \
+                     patch.object(self.m, 'trusted_workflow_stat', return_value=True), \
+                     patch.object(self.m.os, 'statvfs', return_value=SimpleNamespace(f_bavail=3*2**30, f_bfree=4*2**30, f_blocks=5*2**30, f_frsize=1)):
+                    r = client.get('/storage?instance=fixture')
+                    self.assertEqual(r.status_code, 409, r.text)
+                    self.assertEqual(r.headers.get('cache-control'), 'no-store')
+
+    def test_native_storage_synthetic_runtime_profiles(self):
+        # Exercise the real runtime verifier and threshold parser, using only
+        # the same synthetic proc/systemd/filesystem boundary as the session test.
+        profiles = [
+            ('proctor', '/etc/proctor', '/var/lib/proctor', '/opt/proctor/proctor/supervisor.py', 'proctor.db'),
+            ('swe', '/etc/swe-pilot', '/var/lib/swe-pilot', '/opt/swe-pilot/swe_pilot/supervisor.py', 'swe.db'),
+        ]
+        with self.native_fixture() as (state, app, constants, client):
+            for user, etc, root, script, name in profiles:
+                with self.subTest(user=user):
+                    unit = user+'-supervisor.service'; path = Path(root)/'db'/name
+                    layout = (Path(etc), '/usr/local/bin/'+user, user)
+                    inst = dict(unit=unit, status='running', key='fixture')
+                    output = f'Id={unit}\nMainPID=123\nActiveState=active\nSubState=running\n'
+                    proc = self.root/'proc'; (proc/'123'/'fd').mkdir(parents=True, exist_ok=True)
+                    ledger = self.root/'ledger'; ledger.write_text('fixture')
+                    fd = proc/'123'/'fd'/'5'; fd.unlink(missing_ok=True); fd.symlink_to(ledger)
+                    (proc/'123'/'cmdline').write_bytes(b'/usr/bin/python3\0'+script.encode()+b'\0')
+                    prefix = user.upper().encode()
+                    (proc/'123'/'environ').write_bytes(prefix+b'_ETC='+etc.encode()+b'\0'+prefix+b'_STATE='+root.encode()+b'\0')
+                    (proc/'123'/'stat').write_text('123 (python) '+' '.join(['0']*19+['10000']))
+                    (proc/'uptime').write_text('200 0')
+                    original_stat = Path.stat; original_resolve = Path.resolve
+                    original_read_bytes = Path.read_bytes; original_read_text = Path.read_text
+                    real_scandir = os.scandir
+                    def fake_resolve(p, *a, **kw):
+                        return p if p == path else original_resolve(p, *a, **kw)
+                    def fake_stat(p, *a, **kw):
+                        if p == path: return ledger.stat()
+                        if str(p) == '/proc/123': return SimpleNamespace(st_uid=1234)
+                        return original_stat(p, *a, **kw)
+                    def local(p): return proc / str(p).removeprefix('/proc/')
+                    def read_bytes(p): return original_read_bytes(local(p))
+                    def read_text(p, *a, **kw): return original_read_text(local(p), *a, **kw)
+                    def scandir(p): return real_scandir(local(Path(p)))
+                    config_root = self.m.storage_config_root
+                    with patch.dict(self.m.os.environ, {}, clear=True), \
+                         patch.object(self.m.subprocess, 'run', return_value=SimpleNamespace(returncode=0, stdout=output)), \
+                         patch.object(self.m.pwd, 'getpwnam', return_value=SimpleNamespace(pw_uid=1234)), \
+                         patch.object(Path, 'stat', fake_stat), patch.object(Path, 'resolve', fake_resolve), \
+                         patch.object(Path, 'read_bytes', read_bytes), patch.object(Path, 'read_text', read_text), \
+                         patch.object(self.m.os, 'scandir', scandir), \
+                         patch.object(self.m.time, 'time', return_value=20000000000), \
+                         patch.object(self.m.os, 'sysconf', return_value=100), \
+                         patch.object(self.m, 'storage_config_root', side_effect=lambda _: config_root(self.etc)), \
+                         patch.object(self.m, 'trusted_workflow_stat', return_value=True), \
+                         patch.object(self.m, 'discover', return_value=(path, inst)), \
+                         patch.object(self.m.os, 'statvfs', return_value=SimpleNamespace(f_bavail=3*2**30, f_bfree=4*2**30, f_blocks=5*2**30, f_frsize=1)):
+                        r = client.get('/storage?instance=fixture')
+                    self.assertEqual(r.status_code, 200, r.text)
+                    self.assertEqual(r.headers.get('cache-control'), 'no-store')
+                    self.assertEqual(r.json()['instance'], 'fixture')
+                    self.assertEqual(r.json()['status'], 'ok')
+                    self.assertEqual(r.json()['available_bytes'], 3*2**30)
+                    self.assertEqual(r.json()['threshold_bytes'], 2*2**30)
+                    for field in ('reserved_bytes', 'preview_eligible_bytes', 'last_recovered_bytes'):
+                        self.assertIsNone(r.json()[field])
+                    for private in (root, etc, str(self.root), state.home):
+                        self.assertNotIn(private, r.text)
+
+    def test_native_gateway_drift_during_storage_read_fails_closed(self):
+        with self.native_fixture() as (state, app, constants, client):
+            def discover():
+                app.state.gateway_runner.session_runtime_descriptor['state'] = 'draining'
+                return self.path, self.inst
+            with patch.object(self.m, 'discover', side_effect=discover), \
+                 patch.object(self.m, 'installation', return_value=self.layout), \
+                 patch.object(self.m, 'storage_runtime', return_value=True), \
+                 patch.object(self.m, 'trusted_workflow_stat', return_value=True), \
+                 patch.object(self.m.os, 'statvfs', return_value=SimpleNamespace(f_bavail=3*2**30, f_bfree=4*2**30, f_blocks=5*2**30, f_frsize=1)):
+                r = client.get('/storage?instance=fixture')
+                self.assertEqual(r.status_code, 401, r.text)
+                self.assertEqual(r.headers.get('cache-control'), 'no-store')
+
+    def test_native_principal_drift_during_storage_read_fails_closed(self):
+        with self.native_fixture() as (state, app, constants, client):
+            def discover():
+                state.principal['subject'] = 'different-desktop'
+                return self.path, self.inst
+            with patch.object(self.m, 'discover', side_effect=discover), \
+                 patch.object(self.m, 'installation', return_value=self.layout), \
+                 patch.object(self.m, 'storage_runtime', return_value=True), \
+                 patch.object(self.m, 'trusted_workflow_stat', return_value=True), \
+                 patch.object(self.m.os, 'statvfs', return_value=SimpleNamespace(f_bavail=3*2**30, f_bfree=4*2**30, f_blocks=5*2**30, f_frsize=1)):
+                r = client.get('/storage?instance=fixture')
+                self.assertEqual(r.status_code, 401, r.text)
+                self.assertEqual(r.headers.get('cache-control'), 'no-store')
+
     def test_capacity_threshold_and_null_unavailable_fields(self):
         r, disk = self.request()
         self.assertEqual(r.status_code, 200, r.text)
