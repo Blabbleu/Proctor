@@ -2595,7 +2595,8 @@ function WorkflowsView({rest, inst, scope, mount, online}) {
       const result=await rest('/workflows?'+new URLSearchParams({instance:inst.key}));
       if (Number(result?.status || result?.statusCode) >= 400) throw Object.assign(Error('HTTP '+(result.status || result.statusCode)),{status:result.status || result.statusCode});
       if (typeof result?.supported !== 'boolean' || !Array.isArray(result.workflows)) throw Error('Unexpected workflows response');
-      if (result.mode==='plan-only' && result.workflows.some(w=>Array.isArray(w?.nodes) && w.nodes.some(n=>n?.eligibility==='submitted' || n?.job_id!=null))) throw Error('Contradictory plan-only response');
+      if (result.workflows.some(w=>Array.isArray(w?.nodes) && w.nodes.some(n=>n && Object.prototype.hasOwnProperty.call(n,'capacity_wait') && typeof n.capacity_wait !== 'boolean'))) throw Error('Unexpected capacity wait');
+      if (result.workflows.some(w=>Array.isArray(w?.nodes) && w.nodes.some(n=>((result.mode==='plan-only' || n?.eligibility==='plan-only') && n?.capacity_wait===true) || (result.mode==='plan-only' && (n?.eligibility==='submitted' || n?.job_id!=null))))) throw Error('Contradictory plan-only response');
       return result;
     },retry:false,networkMode:'always'});
   const errorText=String(q.error?.message || q.error || '');
@@ -2621,6 +2622,7 @@ function WorkflowsView({rest, inst, scope, mount, online}) {
           h('strong',null,n.id), ' · ', label(n.eligibility), ' · ', label(n.role),
           h('p',null,'Dependencies: ',Array.isArray(n.depends_on) && n.depends_on.length ? n.depends_on.join(', ') : 'None'),
           n.reason && h('p',null,n.reason), n.job_id && h('p',null,'Job: ',n.job_id),
+          n.capacity_wait === true && h('p',null,'Recorded disk capacity wait (advisory; not a current measurement).'),
           h('p',null,'Node pin metadata: '+(identity ? nodePinLabel[identity.metadata[n.id]] : 'unknown'))
         )))}) )
   );

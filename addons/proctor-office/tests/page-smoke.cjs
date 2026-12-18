@@ -480,6 +480,50 @@ print(json.dumps({'status':r.status_code,'body':r.json()}))
     assert.equal(await page.getByRole('button',{name:/^Advance/}).count(),0);
     assert.equal(workflowPosts.length,0);
     const card=page.locator('.pc-workflow');
+    const waitCopy='Recorded disk capacity wait (advisory; not a current measurement).';
+    identityFixture={...workflow,nodes:[{...workflow.nodes[0],capacity_wait:true},{...workflow.nodes[1],capacity_wait:false},{id:'legacy',role:'worker',depends_on:[],eligibility:'eligible'}]};
+    await page.getByRole('button',{name:'Refresh workflows'}).click();
+    await card.getByText(waitCopy,{exact:true}).waitFor({timeout:3000});
+    const nodes=card.locator('.pc-workflow-node');
+    assert.equal(await nodes.nth(0).getByText(waitCopy,{exact:true}).count(),1);
+    assert.equal(await nodes.nth(1).getByText(waitCopy,{exact:true}).count(),0);
+    assert.equal(await nodes.nth(2).getByText(waitCopy,{exact:true}).count(),0);
+    assert.match(await nodes.nth(0).innerText(),/eligible.*frontend/);
+    assert.match(await nodes.nth(1).innerText(),/blocked.*reviewer/);
+    assert.match(await nodes.nth(1).innerText(),/Waiting for build/);
+    assert.equal(await page.getByRole('button',{name:/advance/i}).count(),0);
+    for(const invalid of [null, 'true', 1, {}, []]) {
+      identityFixture={...workflow,nodes:[{...workflow.nodes[0],capacity_wait:invalid}]};
+      await page.getByRole('button',{name:'Refresh workflows'}).click();
+      for(let i=0;i<120 && await page.getByRole('button',{name:'Refresh workflows'}).isDisabled();i++) await page.waitForTimeout(25);
+      assert.equal(await page.getByRole('button',{name:'Refresh workflows'}).isDisabled(),false,'malformed wait refetch completed');
+      await page.getByText('Workflow read failed. Refresh and check the gateway connection.').waitFor({timeout:3000});
+      assert.equal(await card.count(),0,'malformed wait must hide old workflow');
+    }
+    identityFixture={...workflow,nodes:[{...workflow.nodes[0],eligibility:'submitted',job_id:'synthetic-job',capacity_wait:true}]};
+    workflowMode='enabled'; await page.getByRole('button',{name:'Refresh workflows'}).click();
+    await card.getByText(waitCopy,{exact:true}).waitFor({timeout:3000});
+    assert.match(await card.innerText(),/submitted/);
+    assert.match(await card.innerText(),/Job: synthetic-job/);
+    workflowMode='404'; await page.getByRole('button',{name:'Refresh workflows'}).click();
+    await page.getByText(/backend upgrade/i).waitFor({timeout:3000});
+    assert.equal(await card.count(),0,'failed refetch hides the recorded wait');
+    identityFixture={...workflow,nodes:[{...workflow.nodes[0],eligibility:'plan-only',capacity_wait:true}]};
+    workflowMode='legacy-conflict';
+    await page.getByRole('button',{name:'Refresh workflows'}).click();
+    await page.getByText('Workflow read failed. Refresh and check the gateway connection.').waitFor({timeout:3000});
+    assert.equal(await card.count(),0,'plan-only wait is contradictory');
+    identityFixture={...workflow,nodes:[{...workflow.nodes[0],eligibility:'plan-only',capacity_wait:false}]};
+    await page.getByRole('button',{name:'Refresh workflows'}).click();
+    await card.getByText('Release workflow').waitFor({timeout:3000});
+    assert.equal(await card.getByText(waitCopy,{exact:true}).count(),0,'false is not a wait, including plan-only');
+    identityFixture={...workflow,nodes:[{...workflow.nodes[0],eligibility:'plan-only',capacity_wait:true}]};
+    workflowMode='enabled'; await page.getByRole('button',{name:'Refresh workflows'}).click();
+    await page.getByText('Workflow read failed. Refresh and check the gateway connection.').waitFor({timeout:3000});
+    assert.equal(await card.count(),0,'plan-only node cannot claim a wait');
+    console.log('PASS workflow capacity wait, validation, refetch and plan-only');
+    identityFixture=undefined; workflowMode='enabled';
+    await page.getByRole('button',{name:'Refresh workflows'}).click();
     await card.getByText('Skill identity: unknown',{exact:true}).waitFor();
     assert.equal(await card.getByText('Node pin metadata: unknown',{exact:true}).count(),2);
     const pin='a'.repeat(64), other='b'.repeat(64), secret='SYNTHETIC_PRIVATE_CONTENT';
@@ -496,7 +540,7 @@ print(json.dumps({'status':r.status_code,'body':r.json()}))
     assert.ok((await card.innerText()).includes('1.2.3'));
     assert.ok(!(await card.innerText()).includes(secret));
     const submittedIdentityFixture=identityFixture;
-    identityFixture={...identityFixture,nodes:workflow.nodes,skill_identity:makeIdentity(pin,{version:'1.2.3',manifest_sha256:pin},'match',{build:'not_submitted',ship:'not_submitted'})};
+    identityFixture={...identityFixture,nodes:[{...workflow.nodes[0],capacity_wait:true},workflow.nodes[1]],skill_identity:makeIdentity(pin,{version:'1.2.3',manifest_sha256:pin},'match',{build:'not_submitted',ship:'not_submitted'})};
     const eligibleIdentityFixture=identityFixture;
     workflowMode='enabled'; await page.getByRole('button',{name:'Refresh workflows'}).click();
     await page.getByText('Mode: enabled').waitFor();
@@ -542,7 +586,7 @@ print(json.dumps({'status':r.status_code,'body':r.json()}))
     await card.getByText('Skill identity: match',{exact:true}).waitFor({timeout:3000});
     const assertNoWorkflow=async phase=>{
       const text=await page.locator('.pc-workflows').innerText();
-      for(const stale of ['Release workflow',pin,'Skill identity: match','Node pin metadata: match']) assert.ok(!text.includes(stale),phase+' must hide '+stale);
+      for(const stale of ['Release workflow',pin,'Skill identity: match','Node pin metadata: match',waitCopy]) assert.ok(!text.includes(stale),phase+' must hide '+stale);
     };
     // Start an old read, then lose console verification while the same console stays mounted.
     workflowGate=new Promise(resolve=>{releaseWorkflow=resolve});
@@ -589,7 +633,10 @@ print(json.dumps({'status':r.status_code,'body':r.json()}))
     await assertNoAdvance('late obsolete response');
 
     // A -> B -> A on the same mounted console: old A cannot authorize new A.
-    identityFixture=eligibleIdentityFixture; workflowMode='enabled'; workflowGate=new Promise(resolve=>{releaseWorkflow=resolve});
+    identityFixture=eligibleIdentityFixture; workflowMode='enabled';
+    await page.getByRole('button',{name:'Refresh workflows'}).click();
+    await card.getByText(waitCopy,{exact:true}).waitFor({timeout:3000});
+    workflowGate=new Promise(resolve=>{releaseWorkflow=resolve});
     const releaseOldA=releaseWorkflow, beforeOldA=workflowReads;
     await page.getByRole('button',{name:'Refresh workflows'}).click();
     for(let i=0;i<80 && workflowReads===beforeOldA;i++) await page.waitForTimeout(25);
@@ -600,6 +647,7 @@ print(json.dumps({'status':r.status_code,'body':r.json()}))
     await page.locator('.pc-instance').getByText(/stored/i).waitFor();
     await page.getByRole('tab',{name:'Workflows',exact:true}).click();
     await card.getByText('Skill identity: unknown',{exact:true}).waitFor();
+    assert.equal(await card.getByText(waitCopy,{exact:true}).count(),0,'instance switch hides old capacity wait');
     workflowGate=new Promise(resolve=>{releaseWorkflow=resolve});
     const beforeNewA=workflowReads;
     data.instance={key:'test-store',unit:'proctor-supervisor.service',status:'running'};
