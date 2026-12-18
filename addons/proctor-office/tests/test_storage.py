@@ -1,5 +1,8 @@
 import importlib.util
+import json
 import os
+import sqlite3
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -25,7 +28,7 @@ class Storage(unittest.TestCase):
             if self.session is not None: request.state.session = self.session
             return await call_next(request)
         self.client = TestClient(app); self.addCleanup(self.client.close)
-        self.root = Path(tempfile.mkdtemp())
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.etc = self.root/'etc'; self.etc.mkdir()
         self.state = self.root/'state'; self.state.mkdir()
         self.config = self.etc/'settings.toml'
@@ -341,3 +344,202 @@ class Storage(unittest.TestCase):
             r = self.client.get('/storage', params={'instance':'fixture'})
             self.assertEqual(r.status_code, 200); self.assertEqual(r.json()['status'],'unknown')
             self.assertIsNone(r.json()['available_bytes']); self.assertNotIn('/host/path',r.text)
+
+    def capacity_fixture(self):
+        # Use the real producer against a private ledger, never a hand-made schema.
+        # TMPDIR may be on untrusted /dev/shm; capacity trust walks every ancestor.
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory(dir=Path.home())))
+        self.etc = self.root/'etc'; self.etc.mkdir()
+        self.state = self.root/'state'; self.state.mkdir()
+        self.config = self.etc/'settings.toml'
+        self.path = self.state/'db'/'proctor.db'
+        self.layout = (self.etc, 'unused', 'unused')
+        profile=(self.path,self.layout,b'',b'')
+        profile_patch=patch.dict(self.m.STORAGE_PROFILES, {'proctor-supervisor.service': profile})
+        profile_patch.start(); self.addCleanup(profile_patch.stop)
+        group_patch=patch.object(self.m.grp,'getgrnam',return_value=SimpleNamespace(gr_gid=os.getgid()))
+        group_patch.start(); self.addCleanup(group_patch.stop)
+        repo = ROOT.parents[1]
+        sys.path.insert(0, str(repo))
+        self.addCleanup(lambda: sys.path.remove(str(repo)))
+        from proctor import common, db, disk_capacity
+        policy = {'enabled': True, 'isolated_lab': True, 'worker_gib': 3,
+                  'validation_gib': 2, 'integration_gib': 1}
+        self.config.write_text('[runner]\nmin_free_disk_gb = 2\n[workflow_disk_capacity]\n'
+                               'enabled = true\nisolated_lab = true\nworker_gib = 3\n'
+                               'validation_gib = 2\nintegration_gib = 1\n')
+        self.path.parent.mkdir()
+        # db.connect is the real service WAL producer; keep it open through reads.
+        old_umask=os.umask(0o002)
+        try:
+            conn = db.connect(self.path)
+            db.init(conn)
+        finally:
+            os.umask(old_umask)
+        self.addCleanup(conn.close)
+        for item in (self.state,self.path.parent,self.path,Path(str(self.path)+'-wal'),Path(str(self.path)+'-shm')):
+            os.chmod(item, 0o770 if item.is_dir() else 0o660)
+        conn.execute('BEGIN IMMEDIATE')
+        conn.execute("INSERT INTO jobs(id,project,title,goal,acceptance,harness,state,idem_key,created_at,meta) VALUES (?,?,?,?,?,?,?,?,?,?)",
+                     ('job','one','title','goal','[]','mock','queued','key',1,
+                      json.dumps({'origin':'orchestrator','workflow_reservation':'nonce'})))
+        with patch.object(common,'STATE',self.state), patch.object(disk_capacity,'available_bytes',return_value=100*2**30):
+            disk_capacity.reserve(conn, {'workflow_disk_capacity':policy}, 'one','key','nonce','job')
+        conn.execute('COMMIT')
+        return conn
+
+    def capacity_request(self):
+        with patch.object(self.m, 'discover', return_value=(self.path,self.inst)), \
+             patch.object(self.m, 'installation', return_value=self.layout), \
+             patch.object(self.m, 'storage_runtime', return_value=('fixture',1,('ledger',))), \
+             patch.object(self.m, 'trusted_workflow_stat', return_value=True), \
+             patch.object(self.m.pwd, 'getpwnam', return_value=SimpleNamespace(pw_uid=os.getuid())), \
+             patch.object(self.m.os, 'statvfs', return_value=SimpleNamespace(f_bavail=3*2**30, f_bfree=4*2**30, f_blocks=5*2**30, f_frsize=1)):
+            return self.client.get('/storage', params={'instance':'fixture'})
+
+    def test_actual_capacity_producer_is_summed_read_only(self):
+        conn=self.capacity_fixture()
+        from proctor import common, disk_capacity
+        policy={'enabled':True,'isolated_lab':True,'worker_gib':3,'validation_gib':2,'integration_gib':1}
+        conn.execute('BEGIN IMMEDIATE')
+        conn.execute("INSERT INTO jobs(id,project,title,goal,acceptance,harness,state,idem_key,created_at,meta) VALUES (?,?,?,?,?,?,?,?,?,?)",
+                     ('job2','two','title','goal','[]','mock','queued','key2',1,
+                      json.dumps({'origin':'orchestrator','workflow_reservation':'nonce2'})))
+        with patch.object(common,'STATE',self.state), patch.object(disk_capacity,'available_bytes',return_value=100*2**30):
+            disk_capacity.reserve(conn,{'workflow_disk_capacity':policy},'two','key2','nonce2','job2')
+        conn.execute('COMMIT')
+        before=list(conn.iterdump())
+        response=self.capacity_request()
+        self.assertEqual(response.status_code,200,response.text)
+        self.assertEqual(response.json()['reserved_bytes'],12*2**30)
+        self.assertIsNone(response.json()['preview_eligible_bytes'])
+        self.assertIsNone(response.json()['last_recovered_bytes'])
+        self.assertEqual(list(conn.iterdump()),before)
+
+    def test_capacity_malformed_or_ambiguous_is_unknown(self):
+        conn=self.capacity_fixture()
+        for sql, undo in (("UPDATE workflow_disk_claims SET nonce='wrong'", "UPDATE workflow_disk_claims SET nonce='nonce'"),
+                    ("UPDATE workflow_disk_claims SET bytes=bytes+1", "UPDATE workflow_disk_claims SET bytes=bytes-1"),
+                    ("UPDATE jobs SET meta='{\"origin\":\"orchestrator\",\"workflow_reservation\":\"nonce\",\"workflow_reservation\":\"nonce\"}'", None),
+                    ("UPDATE workflow_disk_policy SET policy='{}'", None)):
+            with self.subTest(sql=sql):
+                meta=conn.execute('SELECT meta FROM jobs').fetchone()[0]
+                policy=conn.execute('SELECT policy FROM workflow_disk_policy').fetchone()[0]
+                conn.execute(sql)
+                self.assertIsNone(self.capacity_request().json()['reserved_bytes'])
+                if undo: conn.execute(undo)
+                conn.execute('UPDATE jobs SET meta=?',(meta,))
+                conn.execute('UPDATE workflow_disk_policy SET policy=?',(policy,))
+        conn.execute('CREATE TABLE workflow_disk_releases(job TEXT)')
+        self.assertIsNone(self.capacity_request().json()['reserved_bytes'])
+
+    def test_capacity_untrusted_and_mismatched_policy_unknown(self):
+        self.capacity_fixture()
+        self.config.write_text(self.config.read_text().replace('worker_gib = 3','worker_gib = 4'))
+        self.assertIsNone(self.capacity_request().json()['reserved_bytes'])
+        self.config.write_text(self.config.read_text().replace('worker_gib = 4','worker_gib = 3'))
+        with patch.object(self.m, 'storage_ledger_trusted', return_value=False):
+            self.assertIsNone(self.m.storage_reserved(self.path, self.inst, self.layout, self.config.read_text()))
+
+    def test_real_ledger_trust_sidecars_and_cross_instance(self):
+        self.capacity_fixture()
+        with patch.object(self.m.pwd,'getpwnam',return_value=SimpleNamespace(pw_uid=os.getuid())):
+            self.assertTrue(self.m.storage_ledger_trusted(self.path,self.layout))
+            sidecar=Path(str(self.path)+'-wal')
+            os.chmod(sidecar,0o666)
+            self.assertFalse(self.m.storage_ledger_trusted(self.path,self.layout))
+            os.chmod(sidecar,0o660)
+            with patch.object(self.m.grp,'getgrnam',return_value=SimpleNamespace(gr_gid=os.getgid()+1)):
+                self.assertFalse(self.m.storage_ledger_trusted(self.path,self.layout))
+                os.chmod(self.state,0o700); os.chmod(self.path.parent,0o700)
+                self.assertFalse(self.m.storage_ledger_trusted(self.path,self.layout))
+                for item in (self.path,sidecar,Path(str(self.path)+'-shm')): os.chmod(item,0o600)
+                os.chmod(self.state,0o770)
+                self.assertFalse(self.m.storage_ledger_trusted(self.path,self.layout))
+            os.chmod(self.path.parent,0o770)
+            for item in (self.path,sidecar,Path(str(self.path)+'-shm')): os.chmod(item,0o660)
+            os.chmod(self.root,0o770)
+            self.assertFalse(self.m.storage_ledger_trusted(self.path,self.layout))
+            os.chmod(self.root,0o700)
+            link=self.root/'extra-link'; os.link(self.path,link)
+            self.assertFalse(self.m.storage_ledger_trusted(self.path,self.layout))
+            link.unlink()
+            self.assertTrue(self.m.storage_ledger_trusted(self.path,self.layout))
+            self.assertIsNone(self.m.storage_reserved(self.path,dict(self.inst,unit='swe-supervisor.service'),self.layout,self.config.read_text()))
+            self.assertIsNone(self.m.storage_reserved(self.path,self.inst,(self.etc,'unused','other'),self.config.read_text()))
+
+    def test_capacity_rejects_oversized_nul_and_invalid_fields(self):
+        conn=self.capacity_fixture()
+        self.assertEqual(self.capacity_request().json()['reserved_bytes'],6*2**30)
+        # SQL NULL for a separate non-workflow job is distinct from invalid text.
+        conn.execute("INSERT INTO jobs(id,project,title,goal,acceptance,harness,state,idem_key,created_at,meta) VALUES (?,?,?,?,?,?,?,?,?,?)",
+                     ('other','two','title','goal','[]','mock','queued',None,1,'{}'))
+        self.assertEqual(self.capacity_request().json()['reserved_bytes'],6*2**30)
+        for table, column, where in [('jobs','id',"id='other'"),('jobs','project',"id='other'"),
+                                     ('jobs','idem_key',"id='other'"),('workflow_disk_claims','project','1'),
+                                     ('workflow_disk_claims','key','1'),('workflow_disk_claims','nonce','1'),
+                                     ('workflow_disk_claims','job','1')]:
+            for value in ('é'*129, 'x\0y', 'x'*100000):
+                with self.subTest(table=table,column=column,value_len=len(value)):
+                    original=conn.execute(f'SELECT {column} FROM {table} WHERE {where}').fetchone()[0]
+                    conn.execute(f'UPDATE {table} SET {column}=? WHERE {where}',(value,))
+                    self.assertIsNone(self.capacity_request().json()['reserved_bytes'])
+                    if table=='jobs' and column=='id':
+                        conn.execute('UPDATE jobs SET id=? WHERE id=?',(original,value))
+                    else:
+                        conn.execute(f'UPDATE {table} SET {column}=? WHERE {where}',(original,))
+        self.assertEqual(self.capacity_request().json()['reserved_bytes'],6*2**30)
+        conn.execute("UPDATE workflow_disk_claims SET bytes=?",('x'*100000,))
+        self.assertIsNone(self.capacity_request().json()['reserved_bytes'])
+        conn.execute("UPDATE workflow_disk_claims SET bytes=?",(6*2**30,))
+        self.assertEqual(self.capacity_request().json()['reserved_bytes'],6*2**30)
+
+    def test_capacity_job_count_and_metadata_byte_bounds(self):
+        conn=self.capacity_fixture()
+        conn.execute('BEGIN')
+        conn.executemany("INSERT INTO jobs(id,project,title,goal,acceptance,harness,state,idem_key,created_at,meta) VALUES (?,?,?,?,?,?,?,?,?,?)",
+                         ((f'other-{i}','two','title','goal','[]','mock','queued',None,1,'{}') for i in range(4095)))
+        conn.execute('COMMIT')
+        self.assertEqual(self.capacity_request().json()['reserved_bytes'],6*2**30)
+        conn.execute("INSERT INTO jobs(id,project,title,goal,acceptance,harness,state,idem_key,created_at,meta) VALUES (?,?,?,?,?,?,?,?,?,?)",
+                     ('one-too-many','two','title','goal','[]','mock','queued',None,1,'{}'))
+        self.assertIsNone(self.capacity_request().json()['reserved_bytes'])
+        conn.execute("DELETE FROM jobs WHERE id='one-too-many'")
+        conn.execute("UPDATE jobs SET meta=? WHERE id='other-0'",(json.dumps({'data':'é'*8192},ensure_ascii=False),))
+        self.assertIsNone(self.capacity_request().json()['reserved_bytes'])
+        conn.execute("UPDATE jobs SET meta='{}' WHERE id='other-0'")
+        self.assertEqual(self.capacity_request().json()['reserved_bytes'],6*2**30)
+
+    def test_capacity_split_device_matches_producer_refusal(self):
+        conn=self.capacity_fixture()
+        from proctor import common, disk_capacity
+        self.assertEqual(self.capacity_request().json()['reserved_bytes'],6*2**30)
+        real_stat=os.stat
+        class OtherDevice:
+            def __init__(self, wrapped): self.wrapped=wrapped
+            def __getattr__(self, name):
+                return self.wrapped.st_dev+1 if name=='st_dev' else getattr(self.wrapped,name)
+        def split_stat(path, *args, **kwargs):
+            result=real_stat(path,*args,**kwargs)
+            return OtherDevice(result) if Path(path)==self.state else result
+        with patch.object(os,'stat',side_effect=split_stat), patch.object(common,'STATE',self.state):
+            with self.assertRaises(disk_capacity.CapacityError):
+                disk_capacity._verify_ledger(conn)
+            self.assertIsNone(self.capacity_request().json()['reserved_bytes'])
+        self.assertEqual(self.capacity_request().json()['reserved_bytes'],6*2**30)
+
+    def test_case_variant_release_table_is_unknown(self):
+        conn=self.capacity_fixture()
+        self.assertEqual(self.capacity_request().json()['reserved_bytes'],6*2**30)
+        conn.execute('CREATE TABLE Workflow_Disk_Releases(job TEXT)')
+        self.assertIsNone(self.capacity_request().json()['reserved_bytes'])
+
+    def test_unverified_runtime_does_not_open_capacity_ledger(self):
+        self.capacity_fixture()
+        with patch.object(self.m,'discover',return_value=(self.path,self.inst)), \
+             patch.object(self.m,'installation',return_value=self.layout), \
+             patch.object(self.m,'trusted_workflow_stat',return_value=True), \
+             patch.object(self.m,'storage_runtime',return_value=False), \
+             patch.object(self.m,'storage_reserved') as reserve:
+            self.assertIsNone(self.client.get('/storage?instance=fixture').json()['reserved_bytes'])
+            reserve.assert_not_called()
