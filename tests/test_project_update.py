@@ -322,6 +322,111 @@ cli.main()
         with self.assertRaisesRegex(ValueError,'migration'):
             u.compare(*args,release_id(self.next))
 
+    def test_recovery_evidence_is_immutable_at_service_boundaries(self):
+        import subprocess
+        import tarfile
+        from proctor import project_update as u
+
+        for phase in ('idle', 'stop', 'start', 'healthy'):
+            for evidence in ('ledger.sqlite', 'policies.tar'):
+                with self.subTest(phase=phase, evidence=evidence):
+                    fixture = Update('runTest')
+                    fixture.setUp()
+                    try:
+                        old, new = release_id(fixture.current), release_id(fixture.next)
+                        calls = []
+                        class Services:
+                            def corrupt(s, where):
+                                calls.append(where)
+                                # The first idle runs before backup; corrupt on the second.
+                                if where != phase or (where == 'idle' and calls.count('idle') != 2):
+                                    return
+                                path = next((fixture.root/'backups').glob('update-*')) / evidence
+                                if evidence == 'ledger.sqlite':
+                                    with path.open('ab') as out:
+                                        out.write(b'corrupt recovery snapshot')
+                                else:
+                                    with tarfile.open(path, 'w'):
+                                        pass
+                                    subprocess.run(['tar', '-df', str(path), '-C', '/'], check=True)
+                            def idle(s): s.corrupt('idle')
+                            def stop(s): s.corrupt('stop')
+                            def start(s): s.corrupt('start')
+                            def healthy(s):
+                                s.corrupt('healthy')
+                                return True
+                        with self.assertRaises(ValueError):
+                            u.activate(fixture.current, fixture.next, fixture.etc, fixture.state,
+                                       old, new, fixture.root/'backups', Services())
+                        receipt = json.loads(next((fixture.root/'backups').glob('*/receipt.json')).read_text())
+                        if phase == 'idle':
+                            self.assertEqual(receipt['status'], 'aborted')
+                            self.assertNotIn('stop', calls)
+                            self.assertEqual(release_id(fixture.current), old)
+                            self.assertFalse(fixture.conn.execute("select name from sqlite_master where type='trigger'").fetchall())
+                        else:
+                            self.assertEqual(receipt['status'], 'hold')
+                            self.assertEqual((fixture.current/'cli.py').read_bytes(), u.STUB)
+                            with self.assertRaisesRegex(sqlite3.IntegrityError, 'maintenance'):
+                                fixture.conn.execute('delete from jobs')
+                    finally:
+                        fixture.doCleanups()
+
+    def test_recovery_evidence_corrupted_after_final_skill_recheck_holds(self):
+        from unittest.mock import patch
+        from proctor import project_update as u
+
+        class Services:
+            def idle(s): pass
+            def stop(s): pass
+            def start(s): pass
+            def healthy(s): return True
+
+        original_recheck = u.recheck_skills
+        def corrupt_after_recheck(current, other, approved, phase):
+            original_recheck(current, other, approved, phase)
+            if phase == 'before reopening':
+                ledger = next((self.root/'backups').glob('update-*')) / 'ledger.sqlite'
+                with ledger.open('ab') as out:
+                    out.write(b'corrupt recovery snapshot')
+
+        with patch.object(u, 'recheck_skills', side_effect=corrupt_after_recheck):
+            with self.assertRaisesRegex(ValueError, 'recovery evidence changed before reopening'):
+                u.activate(self.current, self.next, self.etc, self.state,
+                           release_id(self.current), release_id(self.next),
+                           self.root/'backups', Services())
+        receipt = json.loads(next((self.root/'backups').glob('*/receipt.json')).read_text())
+        self.assertEqual(receipt['status'], 'hold')
+        self.assertEqual((self.current/'cli.py').read_bytes(), u.STUB)
+        triggers = {row[0] for row in self.conn.execute("select name from sqlite_master where type='trigger'")}
+        self.assertEqual(triggers, {f'proctor_updating_{table}_{verb}'
+                                    for table in ('jobs', 'tokens', 'requests')
+                                    for verb in ('insert', 'update', 'delete')})
+
+    def test_recovery_evidence_replacement_and_symlink_are_rejected(self):
+        import os
+        from proctor import project_update as u
+        directory = self.root / 'evidence'
+        directory.mkdir()
+        for name in ('ledger.sqlite', 'policies.tar'):
+            (directory/name).write_bytes(b'fixture')
+        fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        self.addCleanup(os.close, fd)
+        original = u.evidence_snapshot(directory, fd)
+        for name in ('ledger.sqlite', 'policies.tar'):
+            path = directory/name
+            saved = directory/(name + '.saved')
+            path.rename(saved)
+            path.write_bytes(saved.read_bytes())
+            self.assertNotEqual(u.evidence_snapshot(directory, fd), original)
+            path.unlink()
+            path.symlink_to(saved.name)
+            with self.assertRaises(ValueError):
+                u.evidence_snapshot(directory, fd)
+            path.unlink()
+            saved.rename(path)
+            original = u.evidence_snapshot(directory, fd)
+
     def test_failed_backup_restores_cli_without_stop(self):
         from unittest.mock import Mock, patch
         from proctor import project_update as u
