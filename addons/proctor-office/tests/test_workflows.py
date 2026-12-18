@@ -40,6 +40,12 @@ class Workflows(unittest.TestCase):
                 c.execute('INSERT INTO jobs (id,project,title,goal,acceptance,harness,state,idem_key,created_at,meta) VALUES (?,?,?,?,?,?,?,?,?,?)',
                           ('synthetic-job','example','synthetic','synthetic','[]','mock','queued',f'workflow-{digest}-foundation',1,json.dumps({'workflow_skill_manifest_sha256':pin,'private':'SYNTHETIC_PRIVATE_CONTENT'})))
                 c.commit()
+            planner=state/'orch/example'; planner.mkdir(parents=True)
+            (planner/'.lock').touch()
+            policy=json.dumps({'start_gib':25,'floor_gib':10,'worker_gib':3,'validation_gib':2,'integration_gib':1},sort_keys=True,separators=(',',':'))
+            planner_file=planner/'state.json'
+            planner_file.write_text(json.dumps({'enabled_at':1,'workflow_capacity_waits':{f'workflow-{digest}-foundation':policy,f'workflow-{digest}-left':policy}}))
+            planner_before=planner_file.read_bytes(); planner_entries=set(planner.iterdir())
             before = db.read_bytes()
             inst = {'key':'fixture','unit':'proctor-supervisor.service','status':'running'}
             def invoke(fd, layout):
@@ -47,11 +53,27 @@ class Workflows(unittest.TestCase):
                 p=subprocess.run([sys.executable,'-B','-m','proctor.cli','--json','workflow','status',f'/proc/self/fd/{fd}'],cwd=source,env=env,pass_fds=(fd,),capture_output=True,timeout=10)
                 self.assertEqual(p.returncode,0,p.stderr.decode());return p.stdout
             with patch.object(self.m,'discover',return_value=(db,inst)), patch.object(self.m,'installation',return_value=(etc,'unused','unused')), patch.object(self.m,'workflow_runtime',return_value=True), patch.object(self.m,'workflow_status',side_effect=invoke), patch.object(self.m,'trusted_workflow_stat',return_value=True):
+                fd=os.open(wf/'diamond.json',os.O_RDONLY)
+                try: cli=json.loads(invoke(fd,None))
+                finally: os.close(fd)
+                cli_nodes={n['id']:n for n in cli['nodes']}
+                self.assertEqual(cli['definition_sha256'],digest)
+                self.assertIs(cli_nodes['left']['capacity_wait'],True); self.assertEqual(cli_nodes['left']['eligibility'],'blocked')
+                self.assertIs(cli_nodes['right']['capacity_wait'],False)
                 r=self.client.get('/workflows',params={'instance':'fixture'})
                 self.assertEqual(r.status_code,200,r.text); result=r.json()
                 self.assertTrue(result['supported'],result); self.assertFalse(result['can_advance'])
                 item,=result['workflows']; self.assertEqual(item['id'],'diamond'); self.assertEqual(item['project'],'example')
                 self.assertEqual(item['definition_sha256'],digest); self.assertEqual(item['nodes'][0]['eligibility'],'submitted')
+                nodes={n['id']:n for n in item['nodes']}
+                self.assertIs(nodes['foundation']['capacity_wait'],True)
+                self.assertEqual(nodes['foundation']['job_id'],'synthetic-job')
+                self.assertIs(nodes['left']['capacity_wait'],True)
+                self.assertEqual(nodes['left']['eligibility'],'blocked'); self.assertTrue(nodes['left']['reason']); self.assertIsNone(nodes['left']['job_id'])
+                self.assertIs(nodes['right']['capacity_wait'],False)
+                self.assertNotIn('workflow_capacity_waits',r.text); self.assertNotIn('start_gib',r.text); self.assertNotIn(policy,r.text)
+                self.assertEqual(self.client.get('/workflows',params={'instance':'wrong'}).status_code,409)
+                self.assertEqual(planner_file.read_bytes(),planner_before); self.assertEqual(set(planner.iterdir()),planner_entries)
                 identity=item['skill_identity']
                 self.assertEqual(identity,{'declared_sha256':pin,'checkout':{'version':json.loads((source/'skills/manifest.json').read_text())['version'],'manifest_sha256':pin},'comparison':'match','job_metadata':{'foundation':'match','left':'not_submitted','right':'not_submitted','join':'not_submitted'}})
                 self.assertNotIn('goal',r.text); self.assertNotIn('accept',r.text); self.assertNotIn('SYNTHETIC_PRIVATE_CONTENT',r.text)
@@ -66,6 +88,24 @@ class Workflows(unittest.TestCase):
                     self.assertNotIn('SYNTHETIC_PRIVATE_CONTENT',response.text)
                     item,=response.json()['workflows']
                     return item
+                def without_wait(fd,layout):
+                    payload=json.loads(invoke(fd,layout)); del payload['nodes'][0]['capacity_wait']
+                    return json.dumps(payload).encode()
+                with patch.object(self.m,'workflow_status',side_effect=without_wait):
+                    older=get_item()['nodes']
+                    self.assertNotIn('capacity_wait',older[0]); self.assertIs(older[1]['capacity_wait'],True)
+                def wrong_node(fd,layout):
+                    payload=json.loads(invoke(fd,layout)); del payload['skill_identity']; payload['nodes'][1]['id']='other'
+                    return json.dumps(payload).encode()
+                with patch.object(self.m,'workflow_status',side_effect=wrong_node):
+                    self.assertEqual(self.client.get('/workflows',params={'instance':'fixture'}).json()['workflows'],[])
+                for malformed in (None,0,1,'true',[],{}):
+                    def invalid_wait(fd,layout):
+                        payload=json.loads(invoke(fd,layout)); payload['nodes'][1]['capacity_wait']=malformed
+                        return json.dumps(payload).encode()
+                    with self.subTest(capacity_wait=malformed), patch.object(self.m,'workflow_status',side_effect=invalid_wait):
+                        bad=self.client.get('/workflows',params={'instance':'fixture'}).json()
+                        self.assertTrue(bad['supported']); self.assertEqual(bad['workflows'],[]); self.assertFalse(bad['can_advance'])
                 def altered(fd,layout,remove=False):
                     payload=json.loads(invoke(fd,layout))
                     if remove: del payload['skill_identity']
@@ -96,7 +136,8 @@ class Workflows(unittest.TestCase):
                 self.assertEqual(db.read_bytes(),before)
                 definition['skill_manifest_sha256']='b'*64
                 (wf/'diamond.json').write_text(json.dumps(definition))
-                drift=get_item()['skill_identity']
+                changed=get_item(); drift=changed['skill_identity']
+                self.assertTrue(all(n['capacity_wait'] is False for n in changed['nodes']))
                 self.assertEqual(drift['comparison'],'drift'); self.assertEqual(drift['checkout']['manifest_sha256'],pin)
                 self.assertTrue(all(v=='not_submitted' for v in drift['job_metadata'].values()))
                 del definition['skill_manifest_sha256']
@@ -104,6 +145,17 @@ class Workflows(unittest.TestCase):
                 unpinned=get_item()['skill_identity']
                 self.assertIsNone(unpinned['declared_sha256']); self.assertEqual(unpinned['comparison'],'unpinned')
                 self.assertTrue(all(v=='not_applicable' for v in unpinned['job_metadata'].values()))
+                self.assertEqual(db.read_bytes(),before)
+                definition['skill_manifest_sha256']=pin
+                (wf/'diamond.json').write_text(json.dumps(definition))
+                with closing(sqlite3.connect(db)) as c:
+                    c.execute('DELETE FROM jobs'); c.commit()
+                before=db.read_bytes()
+                eligible=get_item()['nodes'][0]
+                self.assertEqual((eligible['eligibility'],eligible['reason'],eligible['job_id']),('eligible',None,None))
+                self.assertIs(eligible['capacity_wait'],True)
+                self.assertEqual(db.read_bytes(),before)
+                self.assertEqual(planner_file.read_bytes(),planner_before); self.assertEqual(set(planner.iterdir()),planner_entries)
 
     def test_skill_identity_is_allowlisted_and_consistent(self):
         import copy, hashlib, json, os, tempfile
@@ -249,7 +301,7 @@ class Workflows(unittest.TestCase):
                 r=self.client.get('/workflows',params={'instance':'legacy'}); self.assertEqual(r.status_code,200)
                 result=r.json(); self.assertTrue(result['supported']); self.assertEqual(result['mode'],'plan-only')
                 self.assertFalse(result['can_advance']); self.assertIn('unsupported',result['reason'])
-                node=result['workflows'][0]['nodes'][0]; self.assertEqual(node['role'],'backend'); self.assertEqual(node['eligibility'],'plan-only'); self.assertIsNone(node['job_id'])
+                node=result['workflows'][0]['nodes'][0]; self.assertEqual(node['role'],'backend'); self.assertEqual(node['eligibility'],'plan-only'); self.assertIsNone(node['job_id']); self.assertNotIn('capacity_wait',node)
                 self.assertEqual(self.client.get('/workflows',params={'instance':'stale'}).status_code,409)
                 self.assertIn(self.client.post('/workflows/advance',json={}).status_code,(404,405))
                 self.assertEqual(before,db.read_bytes())

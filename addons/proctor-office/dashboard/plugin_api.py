@@ -555,19 +555,31 @@ def workflow_item(project,ident,fd,layout):
     if not isinstance(data,dict) or data.get('project')!=project or data.get('definition_sha256')!=digest: raise ValueError('inspection mismatch')
     entries=data.get('nodes')
     if not isinstance(entries,list) or not 1<=len(entries)<=32: raise ValueError('invalid nodes')
+    original=definition.get('nodes') if isinstance(definition,dict) else None
+    if not isinstance(original,list) or len(original)!=len(entries): raise ValueError('invalid definition nodes')
+    defined={}
+    for source in original:
+        if not isinstance(source,dict) or not isinstance(source.get('id'),str) or source['id'] in defined: raise ValueError('invalid definition nodes')
+        defined[source['id']]=source
     nodes=[]; seen=set()
     for n in entries:
         if not isinstance(n,dict): raise ValueError('invalid node')
         ident_node=n.get('id'); role=n.get('role'); deps=n.get('depends_on'); eligibility=n.get('eligibility'); job=n.get('job')
         valid_eligibility=('eligible','blocked','submitted','ambiguous') if 'skill_identity' in data else ('eligible','blocked','submitted')
         if not isinstance(ident_node,str) or not WORKFLOW_ID.fullmatch(ident_node) or ident_node in seen or not isinstance(role,str) or not WORKFLOW_ID.fullmatch(role) or not isinstance(deps,list) or len(deps)>32 or any(not isinstance(d,str) or not WORKFLOW_ID.fullmatch(d) for d in deps) or eligibility not in valid_eligibility: raise ValueError('invalid node')
+        source=defined.get(ident_node)
+        if source is None or role!=source.get('role') or deps!=source.get('depends_on'): raise ValueError('node mismatch')
         seen.add(ident_node); job_id=job.get('id') if isinstance(job,dict) else None
         if 'skill_identity' in data and ((eligibility=='submitted' and (not isinstance(job,dict) or job_id is None)) or (eligibility!='submitted' and job is not None)):
             raise ValueError('invalid node job')
         if job_id is not None and (not isinstance(job_id,str) or not re.fullmatch(r'[A-Za-z0-9_-]{1,96}',job_id,re.ASCII)): raise ValueError('invalid job')
         reason=n.get('reason')
         if reason is not None and not isinstance(reason,str): raise ValueError('invalid reason')
-        nodes.append(dict(id=ident_node,role=role,depends_on=deps,eligibility=eligibility,reason=clean_message(reason[:500]) if reason else None,job_id=job_id))
+        node=dict(id=ident_node,role=role,depends_on=deps,eligibility=eligibility,reason=clean_message(reason[:500]) if reason else None,job_id=job_id)
+        if 'capacity_wait' in n:
+            if type(n['capacity_wait']) is not bool: raise ValueError('invalid capacity wait')
+            node['capacity_wait']=n['capacity_wait']
+        nodes.append(node)
     item=dict(project=project,id=ident,title=ident,definition_sha256=digest,nodes=nodes)
     if 'skill_identity' in data: item['skill_identity']=workflow_skill_identity(data['skill_identity'],definition,nodes)
     return item
