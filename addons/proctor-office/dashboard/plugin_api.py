@@ -445,7 +445,7 @@ def storage_reserved(path, inst, layout, settings_text):
             'workflow_disk_policy':'CREATE TABLE workflow_disk_policy (id INTEGER PRIMARY KEY CHECK (id=1), policy TEXT NOT NULL)',
             'workflow_disk_claims':'CREATE TABLE workflow_disk_claims (project TEXT NOT NULL, key TEXT NOT NULL, nonce TEXT NOT NULL, job TEXT NOT NULL UNIQUE, bytes INTEGER NOT NULL CHECK (bytes > 0), PRIMARY KEY(project,key))',
         }
-        def normalized(s): return re.sub(r'\s+','',s).lower()
+
         def unique(pairs):
             result={}
             for key,value in pairs:
@@ -462,7 +462,9 @@ def storage_reserved(path, inst, layout, settings_text):
             if db.execute("SELECT 1 FROM sqlite_schema WHERE type='trigger' OR name='workflow_disk_releases' COLLATE NOCASE LIMIT 1").fetchone(): return None
             for name,ddl in schemas.items():
                 row=db.execute("SELECT type,CASE WHEN length(sql)<=4096 THEN sql END FROM sqlite_schema WHERE name=?",(name,)).fetchone()
-                if not row or row[0]!='table' or not isinstance(row[1],str) or normalized(row[1])!=normalized(ddl): return None
+                # Only accept the producer's stored DDL. Whitespace removal
+                # can merge a declared type with a following constraint.
+                if row!=('table',ddl): return None
             job_schema=db.execute("SELECT type FROM sqlite_schema WHERE name='jobs'").fetchone()
             if not job_schema or job_schema[0]!='table': return None
             rows=db.execute("SELECT id,CASE WHEN typeof(policy)='text' AND length(CAST(policy AS BLOB))<=4096 THEN policy END FROM workflow_disk_policy LIMIT 2").fetchall()

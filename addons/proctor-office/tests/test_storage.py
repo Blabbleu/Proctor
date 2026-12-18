@@ -673,6 +673,19 @@ class Storage(unittest.TestCase):
         self.assertIsNone(response.json()['last_recovered_bytes'])
         self.assertEqual(list(conn.iterdump()),before)
 
+    def test_capacity_requires_producer_schema_token_boundaries(self):
+        conn = self.capacity_fixture()
+        self.assertEqual(self.capacity_request().json()['reserved_bytes'], 6*2**30)
+        # SQLite accepts TEXTNOT as a type name. Removing whitespace from
+        # the DDL would hide the loss of the NOT NULL constraint.
+        ddl = conn.execute("SELECT sql FROM sqlite_schema WHERE name='workflow_disk_policy'").fetchone()[0]
+        conn.execute('ALTER TABLE workflow_disk_policy RENAME TO old_policy')
+        conn.execute(ddl.replace('TEXT NOT NULL', 'TEXTNOT NULL'))
+        conn.execute('INSERT INTO workflow_disk_policy SELECT * FROM old_policy')
+        column = conn.execute("PRAGMA table_info(workflow_disk_policy)").fetchall()[1]
+        self.assertEqual((column[2], column[3]), ('TEXTNOT', 0))
+        self.assertIsNone(self.capacity_request().json()['reserved_bytes'])
+
     def test_capacity_malformed_or_ambiguous_is_unknown(self):
         conn=self.capacity_fixture()
         for sql, undo in (("UPDATE workflow_disk_claims SET nonce='wrong'", "UPDATE workflow_disk_claims SET nonce='nonce'"),
