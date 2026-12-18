@@ -1,5 +1,6 @@
 """Proctor console: read-only ledger views and opt-in, scoped CLI job actions."""
 import json
+import grp
 import pwd
 import secrets
 import stat
@@ -372,7 +373,8 @@ def storage_threshold(layout, path, inst):
         raw=b''.join(chunks); after=os.fstat(fd)
         if len(raw)>256000 or (before.st_size,before.st_mtime_ns,before.st_ctime_ns)!=(after.st_size,after.st_mtime_ns,after.st_ctime_ns):
             raise ValueError('settings changed')
-        value=tomllib.loads(raw.decode('utf-8'))['runner']['min_free_disk_gb']
+        text=raw.decode('utf-8')
+        value=tomllib.loads(text)['runner']['min_free_disk_gb']
         if isinstance(value,bool) or not isinstance(value,(int,float)) or not math.isfinite(value) or value<0 or value>2**40:
             raise ValueError('invalid threshold')
         config_ctime=max(after.st_ctime,ancestors[-1].st_ctime)
@@ -382,22 +384,180 @@ def storage_threshold(layout, path, inst):
         with closing_fd(workflow_open(root,'settings.toml')) as check:
             if signature(after)!=signature(os.fstat(fd)) or signature(after)!=signature(os.fstat(check)):
                 raise ValueError('settings replaced or changed')
-        return value*2**30, runtime, config_ctime
+        return value*2**30, runtime, config_ctime, text
+
+
+def storage_ledger_trusted(path, layout):
+    """Require trusted ancestors and pre-existing WAL sidecars; never create one."""
+    try:
+        uid=pwd.getpwnam(layout[2]).pw_uid
+        gid=grp.getgrnam(layout[2]).gr_gid
+        # A writable service group is trusted only in its verified default
+        # state tree, never in arbitrary ancestors or another instance.
+        profile=next((p for p in STORAGE_PROFILES.values() if (path,layout)==(p[0],p[1])),None)
+        if profile is None: return False
+        if not path.is_absolute(): return False
+        current=Path('/')
+        for part in path.parts[1:-1]:
+            current=current/part
+            st=current.lstat()
+            group_ok=current in (path.parent.parent,path.parent) and st.st_gid==gid
+            if (not stat.S_ISDIR(st.st_mode) or st.st_uid not in (0,uid) or
+                st.st_mode & 0o002 or (st.st_mode & 0o020 and not group_ok)):
+                return False
+        for item in (path, Path(str(path)+'-wal'), Path(str(path)+'-shm')):
+            st=item.lstat()
+            if (not stat.S_ISREG(st.st_mode) or st.st_uid not in (0,uid) or st.st_mode & 0o002 or
+                (st.st_mode & 0o020 and st.st_gid!=gid) or st.st_nlink!=1):
+                return False
+        return True
+    except (OSError,KeyError): return False
+
+
+def storage_reserved(path, inst, layout, settings_text):
+    """A bounded WAL-aware snapshot of the supported, unreleased v1 claims.
+
+    Any release table is intentionally unsupported: its proofs require the
+    producer's full verifier, not just subtracting asserted released rows.
+    """
+    try:
+        if inst.get('unit')!='proctor-supervisor.service': return None
+        profile=STORAGE_PROFILES.get('proctor-supervisor.service')
+        if not profile or (path,layout)!=(profile[0],profile[1]): return None
+        raw=tomllib.loads(settings_text).get('workflow_disk_capacity')
+        allowed={'enabled','isolated_lab','start_gib','floor_gib','worker_gib','validation_gib','integration_gib'}
+        if not isinstance(raw,dict) or set(raw)-allowed or raw.get('enabled') is not True or raw.get('isolated_lab') is not True: return None
+        values={k:raw.get(k,default) for k,default in (('start_gib',25),('floor_gib',10),('worker_gib',None),('validation_gib',None),('integration_gib',None))}
+        if any(type(v) is not int or not 0<v<=1048576 for v in values.values()): return None
+        if values['floor_gib']<10 or values['start_gib']<25 or values['start_gib']<values['floor_gib']: return None
+        if not storage_ledger_trusted(path,layout): return None
+        # The producer measures STATE and requires the shared ledger on that
+        # same device. Recheck both identities after the snapshot as well.
+        def device_identity():
+            state_stat=os.stat(path.parent.parent)
+            ledger_stat=os.stat(path)
+            if state_stat.st_dev!=ledger_stat.st_dev: raise ValueError('split capacity filesystem')
+            return (state_stat.st_dev,state_stat.st_ino,ledger_stat.st_dev,ledger_stat.st_ino)
+        devices=device_identity()
+        expected_policy=json.dumps(values,sort_keys=True,separators=(',',':'))
+        amount=(values['worker_gib']+values['validation_gib']+values['integration_gib'])*2**30
+        schemas={
+            'workflow_disk_policy':'CREATE TABLE workflow_disk_policy (id INTEGER PRIMARY KEY CHECK (id=1), policy TEXT NOT NULL)',
+            'workflow_disk_claims':'CREATE TABLE workflow_disk_claims (project TEXT NOT NULL, key TEXT NOT NULL, nonce TEXT NOT NULL, job TEXT NOT NULL UNIQUE, bytes INTEGER NOT NULL CHECK (bytes > 0), PRIMARY KEY(project,key))',
+        }
+
+        def unique(pairs):
+            result={}
+            for key,value in pairs:
+                if key in result: raise ValueError('duplicate metadata key')
+                result[key]=value
+            return result
+        with closing(sqlite3.connect(path.absolute().as_uri()+'?mode=ro',uri=True,timeout=0.25,isolation_level=None)) as db:
+            db.setlimit(sqlite3.SQLITE_LIMIT_LENGTH,1048576)
+            db.execute('PRAGMA query_only=ON'); db.execute('PRAGMA trusted_schema=OFF')
+            deadline=time.monotonic()+0.5
+            db.set_progress_handler(lambda: int(time.monotonic()>deadline),1000)
+            db.execute('BEGIN')
+            if any(db.execute('PRAGMA '+key).fetchone()[0] for key in ('user_version','application_id')): return None
+            if db.execute("SELECT 1 FROM sqlite_schema WHERE type='trigger' OR name='workflow_disk_releases' COLLATE NOCASE LIMIT 1").fetchone(): return None
+            for name,ddl in schemas.items():
+                row=db.execute("SELECT type,CASE WHEN length(sql)<=4096 THEN sql END FROM sqlite_schema WHERE name=?",(name,)).fetchone()
+                # Only accept the producer's stored DDL. Whitespace removal
+                # can merge a declared type with a following constraint.
+                if row!=('table',ddl): return None
+            job_schema=db.execute("SELECT type FROM sqlite_schema WHERE name='jobs'").fetchone()
+            if not job_schema or job_schema[0]!='table': return None
+            rows=db.execute("SELECT id,CASE WHEN typeof(policy)='text' AND length(CAST(policy AS BLOB))<=4096 THEN policy END FROM workflow_disk_policy LIMIT 2").fetchall()
+            if rows!=[(1,expected_policy)]: return None
+            def bounded(column):
+                return (f"CASE WHEN typeof({column})='text' AND length(CAST({column} AS BLOB))<=256 "
+                        f"AND instr(CAST({column} AS BLOB),x'00')=0 THEN {column} END")
+            claims=db.execute('SELECT '+','.join(map(bounded,('project','key','nonce','job')))+",CASE WHEN typeof(bytes)='integer' THEN bytes END FROM workflow_disk_claims LIMIT 4097")
+            by_job={}; keys=set()
+            count=0
+            for project,key,nonce,job,size in claims:
+                count+=1
+                if count>4096: return None
+                if (any(not isinstance(v,str) or not 0<len(v)<=256 for v in (project,key,nonce,job))
+                    or type(size) is not int or size!=amount or job in by_job or (project,key) in keys): return None
+                by_job[job]=(project,key,nonce); keys.add((project,key))
+            if not count: return None
+            jobs=db.execute('SELECT '+','.join(map(bounded,('id','project','idem_key')))+
+                ",typeof(idem_key),CASE WHEN typeof(meta)='text' AND length(CAST(meta AS BLOB))<=16384 THEN CAST(meta AS BLOB) END FROM jobs LIMIT 4097")
+            seen=set()
+            for index,(job,project,key,key_type,meta) in enumerate(jobs):
+                if index>=4096: return None
+                if not isinstance(job,str) or not 0<len(job)<=256 or job in seen or meta is None: return None
+                if not isinstance(project,str) or not 0<len(project)<=256 or (key_type!='null' and not isinstance(key,str)): return None
+                seen.add(job)
+                data=json.loads(meta.decode('utf-8'),object_pairs_hook=unique,parse_constant=lambda _: (_ for _ in ()).throw(ValueError('constant')))
+                if not isinstance(data,dict): return None
+                claim=by_job.pop(job,None)
+                if claim is not None:
+                    if data.get('origin')!='orchestrator' or claim!=(project,key,data.get('workflow_reservation')): return None
+                elif (project,key) in keys: return None
+                elif (isinstance(key,str) and key.startswith('workflow-')) or 'workflow_reservation' in data: return None
+            if by_job or amount*count>2**63-1 or not storage_ledger_trusted(path,layout) or device_identity()!=devices: return None
+            return amount*count
+    except (OSError,sqlite3.Error,ValueError,TypeError,KeyError,UnicodeError,OverflowError,RecursionError):
+        return None
+
+def storage_native_authenticated(request):
+    """Return the bound native identity, or False when it cannot be verified."""
+    try:
+        grant=getattr(request.state,'native_http_principal',None)
+        if type(grant) is not dict or not all(
+            isinstance(grant.get(k),str) and grant[k].strip()
+            for k in ('subject','profile_id','instance_id')
+        ): return False
+        if (grant.get('purpose')!='native-http' or grant.get('scope')!='profile' or
+            type(grant.get('capabilities')) is not frozenset or
+            grant['capabilities']!=frozenset({'http:owner'})):
+            return False
+        # The gateway binds get_hermes_home() to the redeemed profile for the
+        # request. Use its registry's key semantics, not a Proctor instance key.
+        from hermes_constants import get_hermes_home, hermes_home_key
+        profile=grant['profile_id']
+        home=get_hermes_home()
+        if (not Path(profile).is_absolute() or not isinstance(home,(str,Path)) or
+            not str(home).strip() or not Path(home).is_absolute()):
+            return False
+        key=hermes_home_key(profile)
+        if not isinstance(key,str) or not key.strip() or key!=hermes_home_key(home):
+            return False
+        runner=getattr(request.app.state,'gateway_runner',None)
+        descriptor=getattr(runner,'session_runtime_descriptor',None)
+        if type(descriptor) is not dict or descriptor.get('state')!='ready' or descriptor.get('instance_id')!=grant['instance_id']:
+            return False
+        served=descriptor.get('served_profiles')
+        if type(served) is not list or not all(
+            type(entry) is dict and set(entry)=={'profile_id','home'} and
+            isinstance(entry['profile_id'],str) and entry['profile_id'].strip() and
+            Path(entry['profile_id']).is_absolute() and
+            entry['home']==entry['profile_id'] for entry in served
+        ): return False
+        if served.count({'profile_id':profile,'home':profile})!=1: return False
+        return (grant['subject'],profile,grant['instance_id'])
+    except Exception:
+        # Missing Hermes, a malformed runtime or a changing descriptor cannot
+        # establish authentication. No credentials are handled here.
+        return False
 
 @router.get('/storage')
 def storage(request: Request, response: Response, instance: str):
     session=getattr(request.state,'session',None)
-    if not all(isinstance(v,str) and v.strip() for v in
-               (getattr(session,'user_id',None),getattr(session,'provider',None))):
+    native=session is None and storage_native_authenticated(request)
+    if not native and not all(isinstance(v,str) and v.strip() for v in
+                              (getattr(session,'user_id',None),getattr(session,'provider',None))):
         raise HTTPException(401,'Authentication required.',headers={'Cache-Control':'no-store'})
     response.headers['Cache-Control']='no-store'
     try:
         path,inst=pinned(instance); layout=installation(path,inst)
         if not layout or inst.get('status')!='running':
             raise HTTPException(409,'The selected running supervisor is unavailable.')
-        available=None; threshold=None; runtime=None; config_ctime=None
+        available=None; threshold=None; runtime=None; config_ctime=None; settings_text=None; reserved=None
         try:
-            threshold,runtime,config_ctime=storage_threshold(layout,path,inst)
+            threshold,runtime,config_ctime,settings_text=storage_threshold(layout,path,inst)
             state=path.parent.parent
             fs=os.statvfs(state)
             if (type(fs.f_bavail) is not int or type(fs.f_bfree) is not int or type(fs.f_blocks) is not int or
@@ -405,6 +565,7 @@ def storage(request: Request, response: Response, instance: str):
                 type(fs.f_frsize) is not int or fs.f_frsize<=0 or
                 fs.f_bavail*fs.f_frsize>2**63-1): raise ValueError('invalid disk statistics')
             available=fs.f_bavail*fs.f_frsize
+            reserved=storage_reserved(path,inst,layout,settings_text)
         except (OSError,ValueError,TypeError,KeyError,AttributeError,UnicodeError,OverflowError): pass
         current_path,current=pinned(instance)
         if current_path!=path or current.get('status')!='running' or current.get('unit')!=inst.get('unit') or installation(current_path,current)!=layout:
@@ -413,14 +574,16 @@ def storage(request: Request, response: Response, instance: str):
             try: confirmed=storage_threshold(layout,current_path,current)
             except (OSError,ValueError,TypeError,KeyError,UnicodeError,OverflowError):
                 raise HTTPException(409,'Supervisor or settings changed. Refresh before continuing.')
-            if confirmed!=(threshold,runtime,config_ctime):
+            if confirmed!=(threshold,runtime,config_ctime,settings_text):
                 raise HTTPException(409,'Supervisor or settings changed. Refresh before continuing.')
+        if native and storage_native_authenticated(request)!=native:
+            raise HTTPException(401,'Authentication required.')
         status='unknown' if available is None or threshold is None else 'low' if available/2**30 < threshold/2**30 else 'ok'
         reason={'unknown':'Storage capacity or the running supervisor threshold could not be verified.',
                 'low':'Available capacity is below the supervisor threshold.',
                 'ok':'Available capacity meets the supervisor threshold.'}[status]
         return dict(instance=inst['key'],observed_at=time.time(),status=status,reason=reason,available_bytes=available,
-                    threshold_bytes=threshold,reserved_bytes=None,preview_eligible_bytes=None,last_recovered_bytes=None)
+                    threshold_bytes=threshold,reserved_bytes=reserved,preview_eligible_bytes=None,last_recovered_bytes=None)
     except HTTPException as exc:
         exc.headers=dict(exc.headers or {}, **{'Cache-Control':'no-store'})
         raise

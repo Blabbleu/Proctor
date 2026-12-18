@@ -365,6 +365,70 @@ class FixtureWorkerTests(unittest.TestCase):
         self.assertEqual((self.work / 'title.py').read_bytes(), BASE)
         self.assert_no_completion()
 
+    def test_ready_is_valid_at_first_visibility(self):
+        import contextlib
+        import sys
+        from unittest import mock
+        from examples import jobfill_fixture_worker as worker
+        with mock.patch.object(sys, 'path', [str(ROOT / 'examples'), *sys.path]):
+            from examples.jobfill_pair_lab import read_ready
+
+        control = self.root / 'control'
+        control.mkdir()
+        ready = self.out / 'ready'
+        argv = [str(WORKER), 'title', str(self.out), str(self.skill),
+                '--detached', str(control), 'job-1', 'attempt-1', '2']
+        seen = []
+
+        # Simulate a controller scheduled immediately after publication,
+        # before the worker can perform another operation (e.g. unlink).
+        def observe(frame, event, arg):
+            if frame.f_globals is not vars(worker):
+                return None
+            if not seen and event == 'line' and ready.exists():
+                info = ready.lstat()
+                self.assertTrue(stat.S_ISREG(info.st_mode))
+                self.assertLessEqual(info.st_size, 4096)
+                self.assertEqual(info.st_nlink, 1)
+                record, info = read_ready(ready)
+                seen.append(record)
+                release = {key: record[key] for key in ('job_id', 'attempt', 'role', 'nonce')}
+                (control / 'release').write_text(json.dumps(release))
+            return observe
+
+        with contextlib.chdir(self.work), mock.patch.object(sys, 'argv', argv):
+            previous = sys.gettrace()
+            try:
+                sys.settrace(observe)
+                worker.main()
+            finally:
+                sys.settrace(previous)
+        self.assertEqual(seen, [json.loads(ready.read_text())])
+        self.assertFalse((self.out / 'ready.tmp').exists())
+        self.assertEqual(json.loads((self.out / 'report.json').read_text()), {'status': 'done'})
+
+    def test_ready_publication_does_not_replace_late_arrival(self):
+        import contextlib
+        import sys
+        from unittest import mock
+        from examples import jobfill_fixture_worker as worker
+
+        control = self.root / 'control'
+        control.mkdir()
+        argv = [str(WORKER), 'title', str(self.out), str(self.skill),
+                '--detached', str(control), 'job-1', 'attempt-1', '2']
+        write = worker.write_exclusive
+        def collide(path, data):
+            write(path, data)
+            (self.out / 'ready').write_text('existing')
+        with contextlib.chdir(self.work), mock.patch.object(sys, 'argv', argv), \
+                mock.patch.object(worker, 'write_exclusive', collide):
+            with self.assertRaises(FileExistsError):
+                worker.main()
+        self.assertEqual((self.out / 'ready').read_text(), 'existing')
+        self.assertEqual(json.loads((self.out / 'ready.tmp').read_text())['job_id'], 'job-1')
+        self.assert_no_completion()
+
     def test_detached_refuses_stale_output_without_overwriting(self):
         control = self.root / 'control'
         control.mkdir()

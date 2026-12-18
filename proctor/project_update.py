@@ -396,6 +396,44 @@ def backup(source, directory, etc, state):
     return original
 
 
+def evidence_digest(directory_fd, name):
+    """Hash a stable regular recovery file without following its final symlink."""
+    try:
+        fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory_fd)
+        try:
+            before = os.fstat(fd)
+            check(stat.S_ISREG(before.st_mode) and before.st_nlink == 1, 'invalid recovery evidence')
+            digest = hashlib.sha256()
+            remaining = before.st_size
+            while remaining:
+                block = os.read(fd, min(remaining, 1024 * 1024))
+                check(block, 'recovery evidence changed')
+                digest.update(block)
+                remaining -= len(block)
+            check(not os.read(fd, 1), 'recovery evidence changed')
+            after = os.fstat(fd)
+            named = os.stat(name, dir_fd=directory_fd, follow_symlinks=False)
+            identity = lambda st: (st.st_dev, st.st_ino, st.st_mode, st.st_nlink,
+                                   st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+            check(identity(before) == identity(after) == identity(named), 'recovery evidence changed')
+            return identity(after), digest.digest()
+        finally:
+            os.close(fd)
+    except OSError as exc:
+        raise ValueError('recovery evidence unavailable') from exc
+
+
+def evidence_snapshot(directory, directory_fd):
+    try:
+        opened = os.fstat(directory_fd)
+        named = directory.lstat()
+        check(stat.S_ISDIR(named.st_mode) and (opened.st_dev, opened.st_ino) ==
+              (named.st_dev, named.st_ino), 'recovery directory changed')
+        return tuple(evidence_digest(directory_fd, name) for name in ('ledger.sqlite', 'policies.tar'))
+    except OSError as exc:
+        raise ValueError('recovery evidence unavailable') from exc
+
+
 def standard_metadata(path, mode):
     st = path.lstat()
     check(not stat.S_ISLNK(st.st_mode) and stat.S_IMODE(st.st_mode) == mode
@@ -506,10 +544,14 @@ def activate(current, candidate, etc, state, source, expected, backups, services
                 package_metadata(staged)
                 exchange(previous, current / 'cli.py')
                 original = backup(reader, directory, etc, state)
+                evidence_fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+                stack.callback(os.close, evidence_fd)
+                evidence = evidence_snapshot(directory, evidence_fd)
                 services.idle()
                 remaining = storage_preflight(current, candidate, etc, state, backups,
                                               staged=True, backup_done=True)
                 require_storage(remaining, 'storage preflight deferred before stop')
+                check(evidence_snapshot(directory, evidence_fd) == evidence, 'recovery evidence changed before stop')
                 fence(writer, True)
             gated = True
             note('fenced')
@@ -517,6 +559,7 @@ def activate(current, candidate, etc, state, source, expected, backups, services
             services.stop()
             with lock(state/'run/supervisor.lock'), exclusive(writer):
                 check(contents(reader) == original, 'ledger changed during drain')
+                check(evidence_snapshot(directory, evidence_fd) == evidence, 'recovery evidence changed before switch')
                 verify_files(directory, etc, state)
                 standard_metadata(slot, 0o755)
                 standard_metadata(previous, 0o644)
@@ -524,6 +567,7 @@ def activate(current, candidate, etc, state, source, expected, backups, services
                 package_metadata(current)
                 package_metadata(staged)
                 recheck_skills(current, staged, approved, 'before switch')
+                check(evidence_snapshot(directory, evidence_fd) == evidence, 'recovery evidence changed before switch')
                 exchange(current, staged)
                 exchange(previous, staged/'cli.py')
                 check(payload(staged) == source, 'old package drift')
@@ -532,12 +576,14 @@ def activate(current, candidate, etc, state, source, expected, backups, services
             check(services.healthy(), 'new runtime not healthy')
             with exclusive(writer):
                 check(contents(reader) == original, 'unexpected writes at startup')
+                check(evidence_snapshot(directory, evidence_fd) == evidence, 'recovery evidence changed before reopening')
                 verify_files(directory, etc, state)
                 check(fingerprint(effective(current, etc, state)) == info['policy_sha256'], 'policy changed at restart')
                 exchange(incoming, current/'cli.py')
                 try:
                     check(payload(current) == expected, 'installed package drift')
                     recheck_skills(current, staged, approved, 'before reopening')
+                    check(evidence_snapshot(directory, evidence_fd) == evidence, 'recovery evidence changed before reopening')
                     fence(writer, False)
                 except BaseException:
                     exchange(incoming, current/'cli.py')

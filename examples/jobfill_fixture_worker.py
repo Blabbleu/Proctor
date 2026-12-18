@@ -109,6 +109,10 @@ def main():
     role, out, skill = sys.argv[1], Path(sys.argv[2]), Path(sys.argv[3])
     detached = detached_args(sys.argv[4:], out) if len(sys.argv) == 9 else None
     try:
+        # Bind the control directory before native initialization can claim
+        # a detached worker's closed stdin slot. Resolve before editing.
+        import ctypes
+        rename = ctypes.CDLL(None, use_errno=True).renameat2
         digest = hashlib.sha256(skill.read_bytes()).hexdigest()
         if digest != SKILL_SHA256:
             raise SystemExit('fixture skill digest mismatch')
@@ -128,8 +132,12 @@ def main():
             ready.update(expected)
         marker = out / 'ready.tmp'
         write_exclusive(marker, json.dumps(ready))
-        os.link(marker, out / 'ready', follow_symlinks=False)
-        marker.unlink()
+        # The controller requires one link even on its first read. Publish in
+        # one Linux namespace operation, refusing any competing destination.
+        at_fdcwd, rename_noreplace = -100, 1
+        if rename(at_fdcwd, os.fsencode(marker), at_fdcwd, os.fsencode(out / 'ready'), rename_noreplace):
+            err = ctypes.get_errno()
+            raise OSError(err, os.strerror(err))
         if detached:
             wait_release(fd, expected, timeout)
         elif sys.stdin.readline() != 'release\n':
