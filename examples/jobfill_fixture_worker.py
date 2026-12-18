@@ -11,7 +11,6 @@ JOB_ID and ATTEMPT are 1-128 ASCII letters, digits, underscores, dots or dashes.
 A future harness must enforce the ownership and read-only mount boundary; this
 fixture does not establish isolation or protect against a hostile controller.
 """
-import ctypes
 import hashlib
 import json
 import math
@@ -110,6 +109,10 @@ def main():
     role, out, skill = sys.argv[1], Path(sys.argv[2]), Path(sys.argv[3])
     detached = detached_args(sys.argv[4:], out) if len(sys.argv) == 9 else None
     try:
+        # Bind the control directory before native initialization can claim
+        # a detached worker's closed stdin slot. Resolve before editing.
+        import ctypes
+        rename = ctypes.CDLL(None, use_errno=True).renameat2
         digest = hashlib.sha256(skill.read_bytes()).hexdigest()
         if digest != SKILL_SHA256:
             raise SystemExit('fixture skill digest mismatch')
@@ -131,7 +134,6 @@ def main():
         write_exclusive(marker, json.dumps(ready))
         # The controller requires one link even on its first read. Publish in
         # one Linux namespace operation, refusing any competing destination.
-        rename = ctypes.CDLL(None, use_errno=True).renameat2
         at_fdcwd, rename_noreplace = -100, 1
         if rename(at_fdcwd, os.fsencode(marker), at_fdcwd, os.fsencode(out / 'ready'), rename_noreplace):
             err = ctypes.get_errno()
